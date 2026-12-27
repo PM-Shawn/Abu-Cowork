@@ -165,9 +165,13 @@ export const handoffMethods = {
     params: z.strictObject({ conversationId: id, requestId: id, name: id, offset: uint }),
     result: handoffChunk,
   },
+  /**
+   * `attempt` grows each time the server starts the same tool use over. A step whose result is
+   * unknown is carried out again only for a greater one.
+   */
   'localStep.run': {
     params: mutation({
-      stepId: id, conversationId: id, runId: id.optional(), ...localStepFields,
+      stepId: id, conversationId: id, runId: id.optional(), ...localStepFields, attempt: uint.optional(),
     }),
     result: localStepResult,
   },

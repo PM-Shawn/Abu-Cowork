@@ -61,8 +61,8 @@ import { refreshCloudCopy } from '@/core/cloud/handoff';
 import { focusComposer, focusComposerAfterPageChange } from './composerFocus';
 import { ConversationBranchOrigin } from './ConversationBranchOrigin';
 import { getComposerDraftKey, getComposerDraftScopeForEnterpriseMode, readComposerDraft } from '@/stores/composerDraftStore';
-import UserQuestionDock, { type ArrivedQuestion, type ComposerAnswer } from './UserQuestionDock';
-import { findDockedQuestion } from './dockedQuestion';
+import UserQuestionDock, { type ArrivedQuestion } from './UserQuestionDock';
+import { answersCloudQuestion, findDockedQuestion } from './dockedQuestion';
 import AgentStatusStrip from './AgentStatusStrip';
 import TeamMemberBar from './TeamMemberBar';
 import TeamConfirmationsStrip from './TeamConfirmationsStrip';
@@ -119,6 +119,7 @@ import TakeBackBar from '@/components/cloud/TakeBackBar';
 import CloudSendNotice from '@/components/cloud/CloudSendNotice';
 import CloudMessageNotice from '@/components/cloud/CloudMessageNotice';
 import CloudTaskStatus, { CloudTaskFailure } from '@/components/cloud/CloudTaskStatusCard';
+import type { ComposerAnswer } from '@/components/cloud/CloudTaskWait';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { RpcErrorCode, type ConversationSnapshot } from '@abu/protocol';
 import { isConnectionLoss } from '@/core/cloud/bridge';
@@ -1232,7 +1233,7 @@ export default function ChatView({
       if (!conversationId) return false;
       const current = useCloudTaskStore.getState().conversations[conversationId];
       if (mirror && (mirrorDisabledReason || current !== mirror || cloudConnection.getSnapshot() !== snapshot)) return false;
-      const answering = !mirror && (current?.waitingFor === 'question' || cloudState?.waitingFor === 'question');
+      const answering = !mirror && (answersCloudQuestion(current, text) || answersCloudQuestion(cloudState, text));
       const attachedFiles = cloudOptions?.files ?? [];
       if (retryOf && !currentQueue()) return false;
       const hasAttachments = (images?.length ?? 0) > 0 || attachedFiles.length > 0 || !!imageEditDraft;
@@ -1243,7 +1244,7 @@ export default function ChatView({
         return false;
       }
       if (answering) {
-        if (current !== cloudState || cloudConnection.getSnapshot() !== snapshot || !composerAnswerRef.current?.(text)) return false;
+        if (current !== cloudState || cloudConnection.getSnapshot() !== snapshot || !await composerAnswerRef.current?.(text)) return false;
         onAccepted?.();
         return;
       }
@@ -1440,7 +1441,7 @@ export default function ChatView({
     cloudOptions?: CloudSendOptions,
     edited?: LocalOffer,
   ) => {
-    if (mirror || cloudState?.waitingFor === 'question') return sendToCloud(text, images, cloudOptions?.followUp ? cloudOptions : undefined, onAccepted, { imageEditDraft });
+    if (mirror || answersCloudQuestion(cloudState, text)) return sendToCloud(text, images, cloudOptions?.followUp ? cloudOptions : undefined, onAccepted, { imageEditDraft });
     // Goal mode: /goal is handled here, before any dispatch — never sent to the
     // model. Every form but `/goal <objective>` ends here and needs no model;
     // that one creates the goal below and sends the objective as the first
@@ -2607,7 +2608,6 @@ export default function ChatView({
             : !deletion && <ChatInput
                 variant="chat"
                 onSend={handleSend}
-                answeringCloudQuestion={cloudState?.waitingFor === 'question'}
                 disabledReason={mirrorDisabledReason}
               />}
           <div className="mt-2 flex items-center justify-center gap-3 overflow-hidden whitespace-nowrap">

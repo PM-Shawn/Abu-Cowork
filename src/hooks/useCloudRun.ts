@@ -8,13 +8,15 @@ import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTa
 
 const STOP_RESEND_MS = 8000;
 
+/** Whether the turn `loopId` is the one the listed cloud conversation works on now. */
+export function isCloudTurnActive(item: Pick<CloudConversationState, 'runId' | 'status'> | undefined, loopId: string | undefined): boolean {
+  if (!item || (item.runId && item.runId !== loopId)) return false;
+  return item.status === 'running' || item.status === 'retrying' || item.status === 'queued' || item.status === 'waiting';
+}
+
 /** Whether the turn `loopId` belongs to is the one the cloud conversation `cloudId` works on now. */
 export function useIsCloudTurnActive(cloudId: string | undefined, loopId: string | undefined): boolean {
-  return useCloudTaskStore((s) => {
-    const item = cloudId ? s.conversations[cloudId] : undefined;
-    if (!item || (item.runId && item.runId !== loopId)) return false;
-    return item.status === 'running' || item.status === 'retrying' || item.status === 'queued' || item.status === 'waiting';
-  });
+  return useCloudTaskStore((s) => isCloudTurnActive(cloudId ? s.conversations[cloudId] : undefined, loopId));
 }
 
 /** Whether the current connection has read the conversation, which a change of it on the server needs. */

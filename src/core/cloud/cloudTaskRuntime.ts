@@ -932,8 +932,8 @@ export function startCloudTaskWatch(
     if (metadata) metadata.latest = change;
     store.applyRunState(change, serverId);
     if (!received && current(snapshot)) checkMetadata(payload.conversationId, snapshot);
-    // A compaction changes no file: it has no results to bring back.
-    if (payload.state !== 'finished' || payload.compaction) return;
+    // A stopped or failed run leaves files as well. A compaction changes none.
+    if (!['finished', 'stopped', 'failed'].includes(payload.state) || payload.compaction) return;
     const deps = createCloudTaskDeps(connection);
     const localId = deps && conversationShowing(payload.conversationId, deps);
     if (!localId || !deps) return;

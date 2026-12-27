@@ -163,6 +163,16 @@ describe('QueuedMessagesStrip', () => {
     expect(screen.getByText('再说声晚安')).toBeInTheDocument();
   });
 
+  it('names the files of a waiting message, in the cloud as well', () => {
+    enqueueUserInput(CONV, '[Attachment: `/work/数字.pdf`]\n\n核对数字');
+    const { rerender } = render(<QueuedMessagesStrip conversationId={CONV} />);
+    expect(screen.getByText('数字.pdf 核对数字')).toBeInTheDocument();
+    clearInputQueue(CONV);
+    const item: WaitingRow = { id: 'q', text: '[Attachment: `/workspace/.abu-attachments/q/报表.xlsx`]\n\n看看', timestamp: 1, paused: true, actions: [] };
+    rerender(<QueuedMessagesStrip conversationId={CONV} localReadOnly remote={[item]} />);
+    expect(screen.getByText('报表.xlsx 看看')).toBeInTheDocument();
+  });
+
   describe('a message of this computer put back', () => {
     const key = getComposerDraftKey(CONV, getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode));
     beforeEach(() => {

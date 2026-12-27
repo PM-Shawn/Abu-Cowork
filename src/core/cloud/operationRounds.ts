@@ -339,9 +339,15 @@ export class OperationRound {
     return this.within(op, options => this.client.call(method, params, options));
   }
 
-  /** Before a request that starts a run: the server has what the run works with. */
+  /**
+   * Before a request that starts a run: the server has what the run works with. `prepareRuns` limits
+   * the wait, and it ends at once when the person takes the record back.
+   */
   prepareRun(op: Operation): Promise<void> {
-    return this.within(op, () => this.prepareRuns());
+    return this.within(op, ({ signal }) => new Promise<void>((resolve, reject) => {
+      signal!.addEventListener('abort', () => reject(new CloudRequestWithdrawnError()), { once: true });
+      this.prepareRuns().then(resolve, reject);
+    }), null);
   }
 
   /** Sends bytes for the record, for as long as they take. */
@@ -413,14 +419,14 @@ export class OperationRound {
     return value;
   }
 
-  private async within<T>(op: Operation, send: (options: CallOptions) => Promise<T>): Promise<T> {
+  private async within<T>(op: Operation, send: (options: CallOptions) => Promise<T>, limit: number | null = ANSWER_WAIT_MS): Promise<T> {
     this.check();
     const loop = this.loops.get(op.subject)!;
     // The person took the record back between two requests of it.
     if (loop.overtaken) throw new TryAgain();
     const waiting = new AbortController();
     loop.waiting = waiting;
-    const timer = setTimeout(() => waiting.abort(), ANSWER_WAIT_MS);
+    const timer = limit === null ? undefined : setTimeout(() => waiting.abort(), limit);
     try {
       const value = await send({ signal: waiting.signal });
       this.check();

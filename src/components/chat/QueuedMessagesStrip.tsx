@@ -27,6 +27,7 @@ import type { CloudCopy, CloudRequest } from '@/stores/cloudTaskStore';
 import CloudWaitNote, { type SeenWait } from '@/components/cloud/CloudWaitNote';
 import MayHaveRun from '@/components/cloud/MayHaveRun';
 import { sendAgainQuestion } from '@/components/cloud/sendAgain';
+import { withAttachmentNames } from '@/utils/fileReference';
 import { announceChatTurnScrollIntent } from './chatTurnScrollIntent';
 import { useI18n } from '@/i18n';
 import { discardImageEdit } from '@/core/media/mediaJobs';
@@ -184,7 +185,7 @@ function QueuedMessagesStrip({
             >
               <Icon icon={steers ? AppIcons.queued : AppIcons.clock} size="sm" className="text-label-tertiary" />
               <span className="shrink-0 text-ui-sm text-label">{label}</span>
-              <span className="truncate text-ui-sm text-label-secondary">{qi.text}</span>
+              <span className="truncate text-ui-sm text-label-secondary">{withAttachmentNames(qi.text)}</span>
               {row && (again || row.actions.includes('send')) && (
                 <IconButton
                   size="sm"

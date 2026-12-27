@@ -60,6 +60,11 @@ const SCRIPTS: Record<string, CloudStep[]> = {
     { tool: 'write_file', input: { path: '报告.md', content: '云端写的报告\n' } },
     { reply: '报告写好了。' },
   ],
+  写到一半: [
+    { tool: 'write_file', input: { path: '草稿.md', content: '写好的一半\n' } },
+    { tool: 'run_command', input: { command: 'sleep 120' } },
+    { reply: '全部写好了。' },
+  ],
   写一份结果: [
     { tool: 'write_file', input: { path: 'result.md', content: '云端的结果\n' } },
     { reply: '结果写好了。' },
@@ -193,6 +198,20 @@ test.describe('S6 结果回到电脑', () => {
     app = reopened.app;
     await eventually(() => fs.existsSync(path.join(folder, '报告.md')), 'the results reach the folder once the computer connects', TASK_TIMEOUT);
     expect(read(folder, '报告.md')).toBe('云端写的报告\n');
+  });
+
+  test('S6 Given a task that has written a file, When he stops it, Then the file is in the folder of this computer', async () => {
+    const page = await prepare();
+    const folder = makeFolder(dataRoot!.rootDir, '报告', { '提纲.md': '提纲\n' });
+    await sendWithFolder(page, folder, '写到一半');
+    // The model is asked for the step after the file once the file is written.
+    await eventually(() => mock!.requests.some(request => JSON.stringify(request.body).includes('"role":"tool"')),
+      'the task writes its file', TASK_TIMEOUT);
+    await page.getByRole('button', { name: '停止', exact: true }).click();
+    await eventually(() => runStates().includes('stopped'), 'the task stops on the server', TASK_TIMEOUT);
+    await eventually(() => fs.existsSync(path.join(folder, '草稿.md')), 'the file reaches the folder', TASK_TIMEOUT);
+    expect(read(folder, '草稿.md')).toBe('写好的一半\n');
+    await expect(writeBackCard(page).getByRole('button', { name: /^已编辑 草稿\.md/ })).toBeVisible();
   });
 
   test('S6 Given the folder was moved or renamed, Then the conversation asks where to put the results, and they go into the folder he picks', async () => {

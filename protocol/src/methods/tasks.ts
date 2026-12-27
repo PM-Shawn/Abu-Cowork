@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { liveEvent, watchResult } from '../liveOutput.ts';
 import { conversationNow, inputAttachment, inputRecord, inputState } from '../inputs.ts';
-import { ack, base64, clientRequestId, id, jsonObject, jsonValue, mutation, sha256, timestamp, transfer, uint } from './common.ts';
+import { ack, base64, clientRequestId, expertName, id, jsonObject, jsonValue, mutation, sha256, timestamp, transfer, uint } from './common.ts';
 import { filePath } from './files.ts';
 
 export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
@@ -205,7 +205,7 @@ export const commandKind = z.enum([
   'goal.set', 'goal.edit', 'goal.pause', 'goal.resume', 'goal.clear', 'goal.continue',
   'approval.decide', 'question.answer', 'outcome.resolve', 'results.applied', 'mirror.first',
   'toCloud', 'toCloud.revoke', 'moveBack.request', 'moveBack.cancel', 'moveBack.revoke', 'moveBack.complete', 'reclaim', 'release',
-  'input.decide', 'input.revoke', 'continue', 'retryNow', 'rerun',
+  'input.decide', 'input.revoke', 'continue', 'retryNow', 'rerun', 'expert.stop',
 ]);
 export type CommandKind = z.output<typeof commandKind>;
 /** The outcome of a request this device sent: what the request was answered, or the refusal it got. */
@@ -440,6 +440,11 @@ export const taskMethods = {
       z.strictObject({ ok: z.literal(true), stopped: z.boolean(), ...answered }),
     ]),
   },
+  // Stops one expert of run `runId`. The run and its other experts go on. `stopped`: false when the run has ended by now.
+  'tasks.stopExpert': {
+    params: mutation({ conversationId: id, runId: id, expert: expertName }),
+    result: ack.extend({ stopped: z.boolean() }),
+  },
   'goals.continue': { params: conversationMutation, result: ack },
   // `/goal` in a cloud conversation. `replacesGoalId` names the unfinished goal the person
   // agreed to replace; `objectiveSent` says whether the objective went to the conversation as
@@ -483,8 +488,15 @@ export const taskMethods = {
     params: mutation({ approvalId: id, revision: uint, allow: z.boolean() }),
     result: ack,
   },
+  /**
+   * A text is the choice of a single question, or a JSON array with the choices of each of several.
+   * `chatReply`: written in the message field instead of chosen. null: closed without an answer.
+   */
   'questions.answer': {
-    params: mutation({ questionId: id, revision: uint, answer: z.string() }),
+    params: mutation({
+      questionId: id, revision: uint,
+      answer: z.union([z.string(), z.strictObject({ chatReply: z.string().trim().min(1) })]).nullable(),
+    }),
     result: ack,
   },
   'outcomes.resolve': {

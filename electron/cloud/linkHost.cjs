@@ -638,7 +638,7 @@ function createCloudHost(options) {
         const server = pairedTarget(request, ['header', 'sha256']);
         const header = require('../../protocol/src/index.ts').bulkHeaderSchema.parse(request.header);
         if (header.kind !== 'upload' || Buffer.byteLength(header.transferId) > 1024) throw hostError('invalid', 'Invalid skill upload');
-        return links().upload(server, header, () => options.deviceSkills.openForUpload(request.sha256));
+        return transferHost().sendOpened(server, header, () => options.deviceSkills.openForUpload(request.sha256));
       }
       case 'turnCopies.chooseFolder':
       case 'turnCopies.assess':

@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalize } from 'json-canonicalize';
@@ -10,7 +11,8 @@ import {
 import { startOpenAiMock, type MockRequest, type OpenAiMock } from '../openAiMock';
 import {
   buildCloudServer, buildConnectorImage, buildTaskImage, chooseRunLocation, CloudServer, cloudTaskFinished,
-  cloudTaskModel, cloudTaskStatus, eventually, openAbu, pairAndCarry, patchPersistedStores, requireDocker, sendMessage,
+  cloudTaskModel, cloudTaskStatus, eventually, makeFolder, openAbu, pairAndCarry, patchPersistedStores, REPORT_CONNECTOR,
+  requireDocker, sendMessage,
 } from './cloudHelpers';
 
 const title = '提交周报';
@@ -19,7 +21,7 @@ const tool = `${connector}__submit_report`;
 const input = { week: '本周' };
 const userText = `${tool} ${canonicalize(input)}`;
 let root: ElectronDataRoot;
-let app: ElectronApplication;
+let app: ElectronApplication | undefined;
 let server: CloudServer;
 let mock: OpenAiMock;
 let calls: ConnectorCalls | undefined;
@@ -150,4 +152,62 @@ test.describe('S9 不确定这一步有没有完成', () => {
       }
     });
   }
+
+  test('S9 再做一次：这台电脑执行到一半时应用退出，重新打开后再执行一次', async () => {
+    root = createElectronDataRoot();
+    // The program and its folder are on this computer, so the server offers the connector's tool as one of this computer.
+    const folder = makeFolder(root.rootDir, '周报提交', {});
+    const program = path.join(root.rootDir, 'report-connector.mjs');
+    fs.copyFileSync(REPORT_CONNECTOR, program);
+    const [called, ready] = [path.join(folder, 'called'), path.join(folder, 'ready')];
+    const step = { tool: '', input };
+    mock = await startOpenAiMock(cloudTaskModel({ [title]: [step, { reply: '周报处理结束。' }] }));
+    server = new CloudServer(root.rootDir, { port: 27887 });
+    await server.start();
+    const opened = await openAbu(root);
+    app = opened.app;
+    await configureLocalMockProvider(opened.page, mock.baseUrl, { supportsTools: true, permissionMode: 'autonomous' });
+    await patchPersistedStores(opened.page, {
+      'abu-mcp-store': { created: 1, state: { servers: {
+        [connector]: {
+          config: { name: connector, transport: 'stdio', command: process.execPath, args: [program, folder], env: {}, enabled: true },
+          status: 'disconnected', tools: [],
+        },
+      } } },
+      'abu-cloud-remote-control': { created: 1, state: { allowRemoteControl: true } },
+    });
+    await eventually(() => fs.existsSync(ready), 'the connector runs on this computer', 60_000);
+    await pairAndCarry(opened.page, server);
+    const offered = () => server.query<{ tools: string }>('SELECT tools FROM device_connectors')[0]?.tools ?? '';
+    await eventually(() => offered().includes(tool), 'the server knows the tool of this computer', 60_000);
+    const [{ id: deviceId }] = server.query<{ id: string }>('SELECT id FROM devices');
+    step.tool = `device_${tool}_${createHash('sha256').update(JSON.stringify([deviceId, tool])).digest('hex').slice(0, 12)}`;
+
+    await chooseRunLocation(opened.page, '云端');
+    await sendMessage(opened.page, title);
+    await eventually(() => fs.existsSync(called), 'this computer carries out the step', 90_000);
+    fs.rmSync(ready);
+    await closeAbuElectron(app);
+    app = undefined;
+    await eventually(() => externalOps()[0]?.state === 'uncertain', 'nobody knows whether the step took effect', 90_000);
+    fs.rmSync(called);
+    fs.writeFileSync(path.join(folder, 'answer'), '2');
+
+    const reopened = await openAbu(root);
+    app = reopened.app;
+    const { page } = reopened;
+    await eventually(() => fs.existsSync(ready), 'the connector runs again', 60_000);
+    const showSidebar = page.getByRole('button', { name: /^显示侧栏/ });
+    if (await showSidebar.isVisible()) await showSidebar.click();
+    await page.getByRole('region', { name: '等你处理' }).getByRole('button').filter({ hasText: title }).first().click();
+    const card = cloudTaskStatus(page).getByRole('group', { name: '不确定这一步有没有完成' });
+    await expect(card).toBeVisible({ timeout: 60_000 });
+    expect(fs.existsSync(called)).toBe(false);
+    await pressWhenSettled(card.getByRole('button', { name: '再做一次' }));
+    await pressWhenSettled(page.getByRole('alertdialog', { name: '确定再做一次？' }).getByRole('button', { name: '再做一次' }));
+    await cloudTaskFinished(server, title);
+    expect(fs.existsSync(called)).toBe(true);
+    expect(externalOps()).toEqual([{ state: 'completed', resolution: null }]);
+    expect(toolResults(mock.requests).at(-1)).toEqual([expect.stringContaining('第 2 次提交完成')]);
+  });
 });

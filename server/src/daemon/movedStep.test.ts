@@ -7,7 +7,7 @@ import { portableStep } from './movedStep';
 import { beginOperation, completeOperation, markUncertain, pendingItems, resolveOutcome } from './waits';
 
 let fixture: ReturnType<typeof testStore>;
-const run = { conversationId: 'c1', runId: 'r1' };
+const run = { conversationId: 'c1', runId: 'r1', stopped: [] as string[] };
 const t = getI18n();
 
 beforeEach(() => {
@@ -34,10 +34,10 @@ function expert(state: Partial<Omit<SubagentLoopState, 'turn'>> & { calls?: Tool
 }
 
 /** The calls of the last message of the ledger after the move. */
-function moved(calls: ToolCall[], records: object, dispatched: Record<string, SubagentLoopState> = {}): ToolCall[] {
+function moved(calls: ToolCall[], records: object, dispatched: Record<string, SubagentLoopState> = {}, stopped: string[] = []): ToolCall[] {
   const loop = { loopId: 'r1', execution: { plannedSteps: [] }, turn: { assistantMessageId: 'reply', calls, records },
     conversation: { messages: [{ id: 'reply', role: 'assistant', content: '', timestamp: 1, isStreaming: true }] } };
-  const step = portableStep(fixture.store, run, { loop, dispatched } as unknown as Parameters<typeof portableStep>[2], '')!;
+  const step = portableStep(fixture.store, { ...run, stopped }, { loop, dispatched } as unknown as Parameters<typeof portableStep>[2], '')!;
   const message = JSON.parse(step.ledger);
   expect(message).toMatchObject({ id: 'reply', isStreaming: false });
   expect(message.toolCallsForContext).toEqual(message.toolCalls);
@@ -81,6 +81,20 @@ it('lists the steps of every turn of an expert with their results, and the ones 
     '- http_fetch {"url":"second"}\nSECOND_RESULT',
     `${t.cloudRun.expertStepsLeft}\n- http_fetch {"url":"third"}`,
   ].join('\n\n'));
+});
+
+it('says that an expert the person stopped was interrupted, whether or not it had begun', () => {
+  const batch = call('b', 'run_agent_batch', { tasks: ['Read', 'Check', 'Write'].map(task => ({ task })) });
+  const ended = { result: { stopReason: 'completed', text: 'Read it all.' } as SubagentLoopState['result'] };
+  const working = expert({ resultBuffer: 'Half checked.', calls: [call('left')] });
+  const [{ result }] = moved([batch], {}, { 'b:0': expert(ended), 'b:1': working }, ['b:0', 'b:1', 'b:2']);
+  const [read, check, write] = result!.split('\n\n');
+  const interrupted = t.toolResult.agent.stopReasonLabel.aborted;
+  expect(read).toMatch(/Read\nRead it all\.$/u);
+  expect(check).toContain(interrupted);
+  expect(check).toMatch(/\nHalf checked\.$/u);
+  expect(write).toContain(interrupted);
+  expect(write).not.toContain(t.cloudRun.stepNotExecuted);
 });
 
 it('shows each task of a batch in its place: ended, stopped early, or not begun', () => {

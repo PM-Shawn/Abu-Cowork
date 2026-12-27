@@ -194,6 +194,24 @@ describe('waits', () => {
     expect(pendingItems(db, 'r1')).toEqual([]);
   });
 
+  it('keeps a closed question and one answered in the message field apart from one nobody answered', () => {
+    const db = setup();
+    const ask = (toolUseId: string, payload: Record<string, unknown> = {}) => {
+      enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'question', toolUseId, detail: {
+        ...question, payload: { questions: [{ header: 'Scope', question: 'Which folder?', multiSelect: false, options: [{ label: 'reports' }] }], ...payload },
+      } });
+      return { questionId: pendingItems(db, 'r1')[0].id, revision: 0, deviceId: 'laptop' };
+    };
+    answerQuestion(db, { ...ask('closed'), answer: null });
+    expect(lookupAnswers(db, 'r1', 'closed', question)).toEqual({ answers: null });
+    answerQuestion(db, { ...ask('written'), answer: { chatReply: 'Use both' } });
+    expect(lookupAnswers(db, 'r1', 'written', question)).toEqual({ answers: [], chatReply: 'Use both' });
+    const plan = ask('plan', { confirm: true });
+    expect(() => answerQuestion(db, { ...plan, answer: { chatReply: 'Go on' } }))
+      .toThrow(expect.objectContaining({ code: RpcErrorCode.invalidParams }));
+    expect(lookupAnswers(db, 'r1', 'plan', question)).toBeNull();
+  });
+
   it.each(['login', 'verification', 'payment'] as const)('requires the displayed browser before completing a %s wait', kind => {
     const db = setup();
     enterWait(db, { runId: 'r1', conversationId: 'c1', kind, toolUseId: 'step',
@@ -294,6 +312,20 @@ describe('waits', () => {
       enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'localStep', toolUseId: 'call-send', detail: { deviceId: 'd1', tool: 'send_mail', input: {}, reason: 'Mail' } });
       expect(pendingItems(db, 'r1')).toEqual([expect.objectContaining({ kind: 'localStep' })]);
       expect(beginOperation(db, op)).toEqual({ kind: 'execute', opId: expect.any(String) });
+    });
+
+    it('raises the revision each time a step starts over, waits for the computer included', () => {
+      const db = setup();
+      const opId = execute(db);
+      const revision = () => Number(db.db.prepare('SELECT revision FROM external_ops WHERE id = ?').get(opId)!.revision);
+      markUncertain(db, opId);
+      resolveOutcome(db, { opId, revision: revision(), choice: 'retry' });
+      expect(beginOperation(db, op)).toEqual({ kind: 'execute', opId });
+      const second = revision();
+      enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'localStep', toolUseId: 'call-send', detail: { deviceId: 'd1', tool: 'send_mail', input: {}, reason: 'Mail' } });
+      expect(pendingItems(db, 'r1')).toEqual([expect.objectContaining({ kind: 'localStep' })]);
+      expect(beginOperation(db, op)).toEqual({ kind: 'execute', opId });
+      expect(revision()).toBeGreaterThan(second);
     });
 
     it('refuses a result for an operation that is not running and a tool use recorded with another input', () => {

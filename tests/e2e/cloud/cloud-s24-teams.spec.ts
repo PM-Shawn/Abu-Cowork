@@ -53,6 +53,8 @@ const HERE = '列出周报提纲';
 const IN_CLOUD = '补上一段总结';
 const BACK_HERE = '最后换个标题';
 const DAILY = '写今天的小结';
+const CHECKED = '检查完再发出去';
+const SLOW = '跑一遍完整检查';
 
 const delegate = (agent: string, task: string): CloudStep => ({ tool: 'delegate_to_agent', input: { agent_name: agent, task } });
 
@@ -70,6 +72,8 @@ const SCRIPTS: Record<string, CloudStep[]> = {
   [IN_CLOUD]: [{ reply: '总结补上了。' }],
   [BACK_HERE]: [{ reply: '标题换好了。' }],
   [DAILY]: [delegate(WRITER, DRAFT), { reply: '小结写好了。' }],
+  [CHECKED]: [delegate(ANALYST, SLOW), delegate(ANALYST, FIGURES), delegate(WRITER, DRAFT), { reply: '已经发出去了。' }],
+  [SLOW]: [{ tool: 'run_command', input: { command: 'sleep 150' } }, { reply: '检查跑完了。' }],
 };
 
 let app: ElectronApplication | undefined;
@@ -186,6 +190,38 @@ test.describe('S24 专家团在云端工作', () => {
     const row = page.getByTestId('team-tab').getByTestId('team-member-row').filter({ hasText: ANALYST });
     await expect(row).toContainText('派活 1 次');
     await saveEvidence(page, 's24-team-done');
+  });
+
+  test('S24 Given a member at work in the cloud, When only that member is stopped, while it works or waits for an approval, Then the task goes on with the others', async () => {
+    const page = await pairedDesktop();
+    await chooseRunLocation(page, '云端');
+    await pickTeam(page, TEAM.name);
+    await sendMessage(page, CHECKED);
+
+    const bar = page.getByTestId('team-member-bar');
+    await expect(bar.getByRole('button', { name: ANALYST, exact: true })).toHaveAttribute('data-status', 'running', { timeout: TASK_TIMEOUT });
+    await bar.getByRole('button', { name: LEADER }).click();
+    const stop = page.getByTestId('team-tab').getByRole('button', { name: `停止 ${ANALYST} 这次的活`, exact: true });
+    await expect(stop).toHaveCount(1);
+    await eventually(() => requestsFor(SLOW).length === 1, 'the member asks for its first step', TASK_TIMEOUT);
+    await saveEvidence(page, 's24-member-stop');
+    await stop.click();
+
+    // The leader goes on, and its next hand-off waits for an approval.
+    const approval = page.locator('[data-approval-card]');
+    await expect(approval).toContainText(COMMAND, { timeout: TASK_TIMEOUT });
+    expect(requestsFor(SLOW)).toHaveLength(1);
+    await expect(stop).toHaveCount(1);
+    await stop.click();
+    await expect(approval).toHaveCount(0, { timeout: TASK_TIMEOUT });
+
+    await expect(transcript(page).getByText('已经发出去了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await cloudTaskFinished(server!, CHECKED);
+    await expect(stop).toHaveCount(0);
+    expect(requestsFor(FIGURES)).toHaveLength(1);
+    expect(requestsFor(DRAFT)).toHaveLength(1);
+    expect(server!.query('SELECT state FROM approvals')).toEqual([{ state: 'denied' }]);
+    await expect(bar.getByRole('button', { name: WRITER })).toHaveAttribute('data-status', 'completed');
   });
 
   test('S24 Given a team conversation of this computer, When it goes to the cloud and comes back, Then the same team answers each message', async () => {

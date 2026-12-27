@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isExcludedFromUpload } from '@/core/cloud/uploadExclusions';
 import { SENSITIVE_HOME_PATHS, WINDOWS_SENSITIVE_HOME_PATHS } from '@/core/tools/sensitivePaths';
+import { BULK_CLOSE_CHANGED } from '../../protocol/src/rpc';
 import { createPickedLocations } from './pickedLocations.cjs';
 import { CHUNK_BYTES, scan } from './scanWorker.cjs';
 import { createTemporaryNames } from './temporaryNames.cjs';
@@ -198,6 +199,64 @@ describe('cloud transfer host checks', () => {
     } finally {
       await bulkHost.dispose();
     }
+  });
+
+  it('goes on with the other transfers asked for at the same time after one whose file changed on the server', async () => {
+    const report = Buffer.from('report');
+    const sha256 = createHash('sha256').update(report).digest('hex');
+    let connections = 0;
+    const bulkHost = createTransferHost({
+      dataDir: path.join(dataDir, 'bulk'), records, publisher: noWrites, pairedServerId: () => server.serverId,
+      copies: copiesOf(path.join(dataDir, 'bulk'), records), picked: createPickedLocations(path.join(dataDir, 'bulk')),
+      // The server serves a connection in order and closes all of it when a file has changed.
+      openBulk: async () => {
+        connections += 1;
+        let ended: { reason: string } | null = null;
+        return {
+          closed: async () => ended,
+          close: async () => {},
+          async openStream() {
+            let id = '';
+            const sent: Buffer[] = [];
+            let parts: (Buffer | null)[] | undefined;
+            return {
+              write: async (bytes: Uint8Array) => {
+                if (id) sent.push(Buffer.from(bytes));
+                else id = JSON.parse(Buffer.from(bytes).toString()).transferId;
+              },
+              finish: async () => {},
+              read: async () => {
+                if (id === 'changes') ended = BULK_CLOSE_CHANGED;
+                if (ended) throw new Error('ConnectionLost');
+                parts ??= [id === 'skill' ? Buffer.from(`${JSON.stringify({ ok: Buffer.concat(sent).equals(report) })}\n`) : report, null];
+                return parts.shift() ?? null;
+              },
+            };
+          },
+        };
+      },
+    });
+    const download = (transferId: string, digest: string) => bulkHost.dispatch('writeBack.download', {
+      conversationId: 'c', sha256: digest, header: { transferId, kind: 'download', offset: 0 },
+    }, server);
+    try {
+      await fs.writeFile(path.join(dataDir, 'skill.md'), report);
+      const results = await Promise.allSettled([
+        download('changes', SHA),
+        download('stays', sha256),
+        bulkHost.sendOpened(server, { transferId: 'skill', kind: 'upload', offset: 0 }, () => fs.open(path.join(dataDir, 'skill.md'))),
+      ]);
+      expect(results).toEqual([
+        { status: 'rejected', reason: expect.objectContaining({ code: 'changed' }) },
+        { status: 'fulfilled', value: null },
+        { status: 'fulfilled', value: { ok: true } },
+      ]);
+      expect(connections).toBe(2);
+    } finally {
+      await bulkHost.dispose();
+    }
+    await expect(download('late', 'c'.repeat(64))).rejects.toMatchObject({ code: 'invalid' });
+    expect(connections).toBe(2);
   });
 
   it('closes the transfer and reports ENOSPC without waiting for the peer', async () => {

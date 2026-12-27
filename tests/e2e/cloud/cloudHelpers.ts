@@ -71,17 +71,20 @@ export function buildTaskImage(): void {
   });
 }
 
+/** The program of report-connector.ts, as `buildConnectorImage` bundles it. */
+export const REPORT_CONNECTOR = path.join(REPO_ROOT, '.agent', 'e2e-connector', 'report-connector.mjs');
+
 /**
  * Builds the connector image the server starts stdio connectors in, with the spec connector
  * report-connector.ts bundled to `/opt/abu-test/report-connector.mjs`.
  */
 export async function buildConnectorImage(): Promise<void> {
   const { build } = await import('esbuild');
-  const bundle = path.join(REPO_ROOT, '.agent', 'e2e-connector');
+  const bundle = path.dirname(REPORT_CONNECTOR);
   fs.rmSync(bundle, { recursive: true, force: true });
   await build({
     entryPoints: [path.join(REPO_ROOT, 'tests', 'e2e', 'cloud', 'report-connector.ts')],
-    outfile: path.join(bundle, 'report-connector.mjs'),
+    outfile: REPORT_CONNECTOR,
     bundle: true, platform: 'node', format: 'esm', target: 'node24', logLevel: 'silent',
   });
   execFileSync('docker', [
@@ -364,7 +367,10 @@ export async function pairAndCarry(page: Page, server: CloudServer, code = serve
   const dialog = await pairWithOwnAddress(page, server, code);
   await expect(dialog.getByRole('heading', { name: '要带到云端的东西' })).toBeVisible({ timeout: READY_TIMEOUT });
   await pressWhenSettled(dialog.getByRole('button', { name: '带到云端' }));
-  await pressWhenSettled(dialog.getByRole('button', { name: '完成' }));
+  // The server starts each connector once before it takes it.
+  const done = dialog.getByRole('button', { name: '完成' });
+  await expect(done).toBeVisible({ timeout: READY_TIMEOUT });
+  await pressWhenSettled(done);
   await expect(dialog).toBeHidden();
   await closeSettings(page);
 }

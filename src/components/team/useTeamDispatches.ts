@@ -8,7 +8,10 @@ import { usePluginStore } from '@/stores/pluginStore';
 import { resolveTeamRouteContext } from '@/core/team/teamRouteResolver';
 import type { TeamRouteContext } from '@/core/team/leaderRoute';
 import { servedTeamContext } from '@/core/cloud/conversationTeams';
+import { isCloudTurnActive } from '@/hooks/useCloudRun';
+import { useCloudConversationId } from '@/hooks/useConversationMove';
 import { useServedTeam } from '@/hooks/useServedTeam';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { collectMemberDispatches, summarizeByMember, type MemberDispatch, type MemberSummary } from './teamDispatches';
 
 /** The leader's or a member's definition by name; a bare stand-in when the roster changed. */
@@ -45,12 +48,16 @@ export function useTeamDispatches(conversationId: string): { team: TeamRouteCont
   const readOnly = useChatStore((s) => s.conversations[conversationId]?.readOnly);
   const executions = useTaskExecutionStore((s) => s.executions);
   const batches = useBatchProgressStore((s) => s.batches);
+  const cloudId = useCloudConversationId(conversationId);
+  const runId = useCloudTaskStore((s) => (cloudId ? s.conversations[cloudId]?.runId : undefined));
+  const status = useCloudTaskStore((s) => (cloudId ? s.conversations[cloudId]?.status : undefined));
   const dispatches = useMemo(() => {
     if (!team) return [];
-    const entries = collectMemberDispatches({ conversationId, executions: Object.values(executions), messages: messages ?? [], batches: Object.values(batches) });
-    // Only local hand-offs accept cancellation or instructions from this desktop.
+    const entries = collectMemberDispatches({ conversationId, executions: Object.values(executions), messages: messages ?? [], batches: Object.values(batches),
+      ...(status && { cloudTurnActive: (loopId: string) => isCloudTurnActive({ runId, status }, loopId) }) });
+    // Only local hand-offs accept instructions from this desktop.
     return readOnly ? entries.map(entry => ({ ...entry, live: false })) : entries;
-  }, [team, conversationId, executions, messages, batches, readOnly]);
+  }, [team, conversationId, executions, messages, batches, readOnly, runId, status]);
   const members = useMemo(() => summarizeByMember(team?.members.map((m) => m.name) ?? [], dispatches), [team, dispatches]);
   return { team, dispatches, members };
 }

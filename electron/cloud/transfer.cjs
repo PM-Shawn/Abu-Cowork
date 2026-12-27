@@ -314,9 +314,11 @@ function createTransferHost(options) {
   const saveFolders = new Set();
   /** The `abu-bulk/1` connection, with the server it goes to: `{ serverId, connection }`. */
   let bulk = null;
+  /** Set as the app quits: a transfer that still waits for its turn dials no more. */
+  let disposed = false;
 
   function requirePaired(server) {
-    if (pairedServerId() !== server.serverId) throw hostError('invalid', 'This computer is no longer paired with the server of the transfer');
+    if (disposed || pairedServerId() !== server.serverId) throw hostError('invalid', 'This computer is no longer paired with the server of the transfer');
   }
 
   /**
@@ -352,17 +354,49 @@ function createTransferHost(options) {
     if (ended) await (await ended.connection).close();
   }
 
+  /** Settles once the last transfer asked for has ended. */
+  let transfersEnded = Promise.resolve();
+
   /**
-   * A transfer that failed may have lost its connection (the computer slept): the next one
-   * dials again. The failure itself reaches the renderer, which resumes from its records.
+   * Runs a transfer after the ones asked for before it: the server serves one connection in
+   * order, and a transfer that fails takes the connection with it. It may have lost it (the
+   * computer slept), or the server closed it because the file changed. The next transfer dials
+   * again. The failure itself reaches the renderer, which resumes from its records.
    */
-  async function overBulk(work) {
-    try {
-      return await work();
-    } catch (error) {
-      await closeBulk();
-      throw error;
-    }
+  function overBulk(work) {
+    const result = transfersEnded.then(async () => {
+      try {
+        return await work();
+      } catch (error) {
+        await closeBulk();
+        throw error;
+      }
+    });
+    const ended = () => {};
+    transfersEnded = result.then(ended, ended);
+    return result;
+  }
+
+  /** Uploads the file `openFile` opens, which the main process chose by itself. */
+  function sendOpened(server, header, openFile) {
+    return overBulk(async () => {
+      const source = await openFile();
+      try {
+        const channel = await stream(server);
+        await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'upload', offset: header.offset }) + '\n'));
+        const buffer = Buffer.alloc(READ_CHUNK);
+        for (let position = header.offset; ;) {
+          const { bytesRead } = await source.read(buffer, 0, buffer.length, position);
+          if (bytesRead === 0) break;
+          await channel.write(buffer.subarray(0, bytesRead));
+          position += bytesRead;
+        }
+        await channel.finish();
+        return await readAck(channel);
+      } finally {
+        await source.close();
+      }
+    });
   }
 
   function uploadRecord(server, clientRequestId) {
@@ -1553,7 +1587,12 @@ function createTransferHost(options) {
     }
   }
 
-  return { dispatch, closeBulk, recoverLeftovers, dispose: closeBulk };
+  function dispose() {
+    disposed = true;
+    return closeBulk();
+  }
+
+  return { dispatch, sendOpened, closeBulk, recoverLeftovers, dispose };
 }
 
 module.exports = { asideName, createNativePublisher, createTransferHost, hostError };

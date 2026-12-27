@@ -64,18 +64,37 @@ describe('MessageGroup — a turn waiting for the answer to its question', () =>
     }
   });
 
-  it('keeps the recorded cloud answers and completion visible when work is folded', () => {
+  it('shows an answered question of a cloud task on the same card as one of this computer', () => {
+    const messages: Message[] = [
+      { id: 'user', role: 'user', content: 'Send report', timestamp: 1, loopId: LOOP_ID },
+      { id: 'tools', role: 'assistant', content: '', timestamp: 2, loopId: LOOP_ID, toolCalls: [
+        { id: 'q', name: TOOL_NAMES.ASK_USER_QUESTION, input: {}, result: 'User answered:\n1. [Week] Which week?\n   → This week',
+          userQuestionAnswers: { answers: [{ header: 'Week', question: 'Which week?', selected: ['This week'] }] } },
+      ] },
+    ];
+    const conversation: Conversation = { id: 'server', title: 'Report', messages, createdAt: 1, updatedAt: 2, status: 'running' };
+    useChatStore.setState({ activeConversationId: conversation.id, conversations: { [conversation.id]: conversation }, agentStates: new Map() });
+    const card = (cloudConversation: boolean) => {
+      const { container, unmount } = render(<MessageGroup conversationId="server" messages={messages} isLastGroup cloudConversation={cloudConversation} />);
+      expect(screen.getByText('This week')).toBeVisible();
+      const label = screen.getByText(getI18n().userQuestion.yourChoiceLabel).closest('.max-w-115')!.outerHTML;
+      expect(container.textContent).not.toContain('User answered:');
+      unmount();
+      return label;
+    };
+    expect(card(true)).toBe(card(false));
+  });
+
+  it('keeps the recorded completion of a cloud task visible when work is folded', () => {
     const t = getI18n();
     const messages: Message[] = [
       { id: 'user', role: 'user', content: 'Send report', timestamp: 1, loopId: LOOP_ID },
       { id: 'tools', role: 'assistant', content: '', timestamp: 2, loopId: LOOP_ID, toolCalls: [
-        { id: 'q', name: TOOL_NAMES.ASK_USER_QUESTION, input: {}, result: '用户已作答：\n1. [日期] 选择哪一周？\n   → 本周' },
         { id: 'o', name: TOOL_NAMES.HTTP_FETCH, input: {}, result: 'Confirmed elsewhere', userConfirmed: true },
       ] },
       { id: 'final', role: 'assistant', content: 'Finished', timestamp: 3, loopId: LOOP_ID },
     ];
     render(<MessageGroup conversationId="server" messages={messages} cloudConversation />);
-    expect(screen.getByText(/本周/)).toBeVisible();
     expect(screen.getByText(t.cloudRun.outcomeConfirmed)).toBeVisible();
   });
 

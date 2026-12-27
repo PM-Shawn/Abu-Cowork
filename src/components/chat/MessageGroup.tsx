@@ -36,8 +36,6 @@ import { usePreviewStore } from '@/stores/previewStore';
 import { useAppDraftStore } from '@/stores/appDraftStore';
 import { useMCPStore } from '@/stores/mcpStore';
 import { useI18n, format } from '@/i18n';
-import zhCN from '@/i18n/locales/zh-CN';
-import enUS from '@/i18n/locales/en-US';
 import { MessageErrorBoundary } from '@/components/common/ErrorBoundary';
 import { useCanRedoConversation, useRedoTurn, useRunsHere } from './redoTurn';
 import { retryTurn } from './retryTurn';
@@ -1458,19 +1456,11 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
                 seg.kind === 'steps' ? (seg.compactRows ?? []).map((row) => renderCompact(row.message)) : [],
               )}
             </div>
-            {/* The worker records answers in the run's language. Keep them visible across devices and folds. */}
-            {cloudConversation && allToolCalls.map((call) => {
-              if (call.isError || call.userQuestionAnswers) return null;
-              const result = toolResults.get(call.id) ?? call.result;
-              if (!result) return null;
-              const answered = call.name === TOOL_NAMES.ASK_USER_QUESTION
-                && [zhCN, enUS].some((dict) => result.startsWith(dict.toolResult.askUserQuestion.answersHeader + '\n'));
-              const completed = call.userConfirmed === true;
-              if (!answered && !completed) return null;
-              return <p key={call.id} className="mb-2 text-ui-sm whitespace-pre-wrap wrap-anywhere text-label-secondary">
-                {completed ? t.cloudRun.outcomeConfirmed : result}
-              </p>;
-            })}
+            {cloudConversation && allToolCalls.map((call) => call.userConfirmed && !call.isError && (
+              <p key={call.id} className="mb-2 text-ui-sm whitespace-pre-wrap wrap-anywhere text-label-secondary">
+                {t.cloudRun.outcomeConfirmed}
+              </p>
+            ))}
             {workFoldEnd != null && segments.slice(workFoldEnd).map((seg, i) => renderSegment(seg, workFoldEnd + i))}
             {activity && messages.at(-1)?.role === 'assistant' && <ThinkingStatusLine label={activity} className="mb-2" />}
             </SmoothHeight>

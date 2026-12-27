@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { watchResult } from './liveOutput.ts';
 import { recallLimits, searchLimits } from './toolLimits.ts';
-import { ack, base64, empty, id, jsonObject, jsonValue, sha256, uint } from './methods/common.ts';
+import { ack, base64, empty, expertName, id, jsonObject, jsonValue, sha256, uint } from './methods/common.ts';
 import { compactionOutcome, contextUsage, generatedTitle, goalState, handoffQueuedInput, permissionMode, proposalSignal, taskEvents } from './methods/tasks.ts';
 import { teamDefinition } from './methods/teams.ts';
 import { adminMethods } from './methods/admin.ts';
@@ -60,6 +60,8 @@ export const serverTool = z.strictObject({
 });
 
 const startParams = z.strictObject({
+  /** The experts the person stopped in an earlier attempt of the run. */
+  stoppedExperts: z.array(expertName).optional(),
   initialTitle: z.string().optional(),
   proposal: proposalSignal.optional(),
   runId: id,
@@ -152,6 +154,8 @@ export const workerMethods = {
   'worker.stopAtStepBoundary': { params: z.strictObject({ runId: id }), result: ack },
   'worker.cancelStopAtStepBoundary': { params: z.strictObject({ runId: id }), result: ack },
   'worker.abort': { params: z.strictObject({ runId: id }), result: ack },
+  // The person stopped one expert; the run and its other experts go on.
+  'worker.stopExpert': { params: z.strictObject({ runId: id, expert: expertName }), result: ack },
   'worker.browser.open': { params: browserLease, result: ack },
   'worker.browser.serve': { params: browserLease, result: ack },
   'worker.browser.input': { params: browserLease.extend({ input: adminMethods['browser.takeover.input'].params.shape.input }), result: ack },
@@ -276,7 +280,8 @@ export const daemonMethods = {
   },
   'questions.lookup': {
     params: z.strictObject({ toolUseId: id, toolName: id, inputDigest: sha256 }),
-    result: z.strictObject({ answers: z.array(questionAnswer) }).nullable(),
+    /** null: nobody has answered. `answers: null`: the person closed the question. */
+    result: z.strictObject({ answers: z.array(questionAnswer).nullable(), chatReply: z.string().optional() }).nullable(),
   },
   'env.exec': {
     params: execParams,
@@ -305,7 +310,8 @@ export const daemonMethods = {
     params: cdpParams, result: z.union([cdpResults.read, cdpResults.write]),
   },
   'ops.begin': {
-    params: z.strictObject({ toolUseId: id, toolName: id, inputDigest: sha256, argumentsDigest: sha256.optional(), userText: z.string().min(1) }),
+    params: z.strictObject({ toolUseId: id, toolName: id, inputDigest: sha256, argumentsDigest: sha256.optional(), userText: z.string().min(1),
+      expert: expertName.optional() }),
     result: z.discriminatedUnion('kind', [z.strictObject({ kind: z.literal('execute'), opId: id }),
       z.strictObject({ kind: z.literal('completed'), ...finishedOperation })]),
   },
@@ -319,7 +325,7 @@ export const daemonMethods = {
   'ops.complete': { params: z.strictObject({ opId: id, result: toolResult, isError: z.boolean().optional() }), result: ack },
   // For localStep the daemon saves the wait and deletes this toolUseId's started record
   // together, before acknowledging. Nothing reached the device; ops.begin can execute on resume.
-  'wait.enter': { params: z.strictObject({ kind: waitKind, toolUseId: id, detail: jsonObject }), result: ack },
+  'wait.enter': { params: z.strictObject({ kind: waitKind, toolUseId: id, detail: jsonObject, expert: expertName.optional() }), result: ack },
   'localStep.invoke': {
     params: z.strictObject(localStepFields),
     result: localStepResult,

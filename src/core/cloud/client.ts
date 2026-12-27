@@ -140,6 +140,14 @@ export class CloudRequestTimeoutError extends Error {
   }
 }
 
+/** A step of this computer may have run, and its result is not known. */
+export class StepOutcomeUnknownError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = 'StepOutcomeUnknownError';
+  }
+}
+
 type Params<M extends RpcMethod> = z.input<(typeof methods)[M]['params']>;
 type Result<M extends RpcMethod> = z.output<(typeof methods)[M]['result']>;
 /** What `callRecorded` gives: the answer or the refusal of the server, or why nothing was sent. */
@@ -468,7 +476,8 @@ export class CloudClient {
         const answer = Promise.resolve().then(() => handler(methods[method].params.parse(message.params) as never))
           .then(value => methods[method].result.parse(value))
           .then(value => ({ jsonrpc: '2.0' as const, id: message.id, result: value as never }),
-            (error: Error) => ({ jsonrpc: '2.0' as const, id: message.id, error: { code: RpcErrorCode.invalidParams, message: error.message } }));
+            (error: Error) => ({ jsonrpc: '2.0' as const, id: message.id, error: {
+              code: error instanceof StepOutcomeUnknownError ? RpcErrorCode.outcomeUnknown : RpcErrorCode.invalidParams, message: error.message } }));
         void answer.then(reply => { if (this.link === link) return link.send(encodeLine(reply)); });
         return;
       }

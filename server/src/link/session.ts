@@ -546,7 +546,8 @@ export class Session {
         return;
       }
       const pending = typeof message.id === 'string' ? this.requests.get(message.id) : undefined;
-      if (pending && 'error' in message) pending.reject(new RpcFailure(RpcErrorCode.invalidParams, message.error.message));
+      if (pending && 'error' in message) pending.reject(new RpcFailure(
+        message.error.code === RpcErrorCode.outcomeUnknown ? RpcErrorCode.outcomeUnknown : RpcErrorCode.invalidParams, message.error.message));
       else if (pending && 'result' in message) pending.resolve(message.result);
       return;
     }

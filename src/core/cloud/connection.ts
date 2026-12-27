@@ -90,6 +90,9 @@ export { OFFICIAL_ZONES };
 /** Waits between attempts while the server is offline: 1 s, 2 s, 5 s, 10 s, then every 30 s. */
 export const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000] as const;
 
+/** How long a request that can start a run waits for the lists of this computer to reach the server. */
+export const PREPARE_WAIT_MS = 60_000;
+
 export interface CloudConnectionDeps {
   onConnected?(client: CloudClient, server: PairedServer): () => void;
   register: typeof registerServer;
@@ -366,8 +369,15 @@ export class CloudConnection {
     return () => { this.runPreparations.delete(prepare); };
   }
 
+  /** After `PREPARE_WAIT_MS` the request goes with what the server has; the preparation goes on. */
   async prepareRuns(): Promise<void> {
-    await Promise.all([...this.runPreparations].map(prepare => prepare()));
+    let timer: ReturnType<typeof setTimeout>;
+    const waited = new Promise<void>(resolve => { timer = setTimeout(resolve, PREPARE_WAIT_MS); });
+    try {
+      await Promise.race([Promise.all([...this.runPreparations].map(prepare => prepare())), waited]);
+    } finally {
+      clearTimeout(timer!);
+    }
   }
 
   /** The server data this computer reads from now. Take it where the data is read, and keep it with that data. */

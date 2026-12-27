@@ -211,6 +211,7 @@ export function createConversationRunMirror(
           if (metadata?.fileReadOutcome) tc.fileReadOutcome = metadata.fileReadOutcome;
           if (metadata?.httpFetchOutcome) tc.httpFetchOutcome = metadata.httpFetchOutcome;
           if (metadata?.userConfirmed) tc.userConfirmed = true;
+          if (metadata?.userQuestionAnswers) tc.userQuestionAnswers = metadata.userQuestionAnswers;
           if (tc.name === 'run_command' && metadata?.sandboxRecovery) {
             tc.sandboxRecovery = metadata.sandboxRecovery;
             tc.isError = true;

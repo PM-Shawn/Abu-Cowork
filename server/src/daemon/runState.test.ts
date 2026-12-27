@@ -67,10 +67,16 @@ describe('RunStateStore', () => {
     expect(await states.load('c1', 'r1')).toEqual({ revision: 1, state: first });
   });
 
-  it('refuses a save for a run that is no longer running', async () => {
+  it.each(['stopped', 'finished', 'stoppedForHandoff'])('refuses a save for a run that is %s', async (state) => {
     const { store: db, states } = setup();
-    db.db.prepare("UPDATE runs SET state = 'stopped' WHERE id = 'r1'").run();
+    db.db.prepare("UPDATE runs SET state = ? WHERE id = 'r1'").run(state);
     await expect(states.save('c1', 'r1', 0, first)).rejects.toMatchObject({ code: WORKER_ERROR_CODES.revisionConflict });
+  });
+
+  it.each(['waiting', 'queued'])('saves what the other experts do while the page of one leaves the run %s', async (state) => {
+    const { store: db, states } = setup();
+    db.db.prepare("UPDATE runs SET state = ? WHERE id = 'r1'").run(state);
+    expect(await states.save('c1', 'r1', 0, first)).toBe(1);
   });
 
   it('reads the last complete state when power failed while the next one was being written', async () => {

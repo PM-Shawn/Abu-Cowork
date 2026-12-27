@@ -62,6 +62,12 @@ describe('waits', () => {
       await expect(answerQuestion(daemon({ 'questions.lookup': { answers } }, []), 'tool-1', question)).resolves.toEqual({ answers });
     });
 
+    it('hands on what the person wrote in the message field, and null for a question they closed', async () => {
+      const reply = { answers: [], chatReply: 'Ask me tomorrow' };
+      await expect(answerQuestion(daemon({ 'questions.lookup': reply }, []), 'tool-1', question)).resolves.toEqual(reply);
+      await expect(answerQuestion(daemon({ 'questions.lookup': { answers: null } }, []), 'tool-1', question)).resolves.toBeNull();
+    });
+
     it('waits for the person when no answer exists', async () => {
       const log: Recorded[] = [];
       await expect(answerQuestion(daemon({ 'questions.lookup': null, 'wait.enter': { ok: true } }, log), 'tool-1', question))

@@ -71,7 +71,9 @@ export interface HistoryFileChange {
   /** File path relative to the skill directory. */
   relPath: string;
   /**
-   * Absolute path to a file that can restore the *prior* content.
+   * Absolute path to a file that can restore the *prior* content. The log holds
+   * a snapshot inside the skill relative to it, so the log works at every place
+   * the skill is copied to (the server, another computer, a renamed folder).
    * - 'modified' → the `.backup.{ts}` file atomicWriteWithBackup wrote
    * - 'removed'  → the tombstone path from writeTombstone
    * - 'created'  → null (to revert a create, we just delete the file)
@@ -116,6 +118,18 @@ function tombstoneFilename(ts: number, relPath: string): string {
   return `${ts}-${safe}`;
 }
 
+/** `snapshotPath` as the log keeps it: relative to the skill when it is inside. */
+function storedSnapshot(skillDir: string, snapshotPath: string): string {
+  const root = `${normalizeSeparators(skillDir).replace(/\/+$/, '')}/`;
+  const full = normalizeSeparators(snapshotPath);
+  return full.startsWith(root) ? full.slice(root.length) : full;
+}
+
+/** The absolute path of a snapshot of the log. It is still package content: see {@link isOwnedSnapshot}. */
+function locatedSnapshot(skillDir: string, stored: string): string {
+  return /^(?:[\\/]|[A-Za-z]:)/.test(stored) ? stored : joinPath(skillDir, stored);
+}
+
 /** Short, URL-safe turn ID. Not security-sensitive; dedup is nice-to-have. */
 export function newTurnId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -135,7 +149,14 @@ export async function appendHistoryEntry(
   if (!(await exists(historyDir).catch(() => false))) {
     await mkdir(historyDir, { recursive: true });
   }
-  const full: HistoryEntry = { ...entry, ts: entry.ts ?? Date.now() };
+  const full: HistoryEntry = {
+    ...entry,
+    ts: entry.ts ?? Date.now(),
+    files: entry.files.map((file) => ({
+      ...file,
+      snapshotPath: file.snapshotPath === null ? null : storedSnapshot(skillDir, file.snapshotPath),
+    })),
+  };
   const line = JSON.stringify(full) + '\n';
 
   const indexPath = getIndexPath(skillDir);
@@ -173,7 +194,12 @@ export async function readHistory(skillDir: string): Promise<HistoryEntry[]> {
       // Minimal shape check — if critical fields are missing we'd rather
       // drop the row than let a malformed entry crash the UI later.
       if (parsed.turnId && typeof parsed.ts === 'number' && Array.isArray(parsed.files)) {
-        entries.push(parsed);
+        entries.push({
+          ...parsed,
+          files: parsed.files.map((file) => (
+            typeof file.snapshotPath === 'string' ? { ...file, snapshotPath: locatedSnapshot(skillDir, file.snapshotPath) } : file
+          )),
+        });
       }
     } catch {
       /* skip malformed line */

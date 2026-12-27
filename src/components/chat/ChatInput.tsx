@@ -187,7 +187,6 @@ export interface CloudSendOptions {
 
 interface ChatInputProps {
   variant: 'welcome' | 'chat';
-  answeringCloudQuestion?: boolean;
   /**
    * Deliver the composed message. Resolving to `false` means the send was not
    * accepted (no API key, conversation busy) and the composer restores the
@@ -791,7 +790,7 @@ const AttachmentStrip = memo(function AttachmentStrip({ images, files, reference
   );
 });
 
-export default function ChatInput({ variant, onSend, disabled: disabledByParent, disabledReason, scenarioPlaceholder, onInputChange, answeringCloudQuestion }: ChatInputProps) {
+export default function ChatInput({ variant, onSend, disabled: disabledByParent, disabledReason, scenarioPlaceholder, onInputChange }: ChatInputProps) {
   const disabled = disabledByParent || !!disabledReason;
   const isWelcome = variant === 'welcome';
   const activeConv = useActiveConversation();
@@ -994,8 +993,8 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   const cloudStatus = useCloudTaskStore(s => cloudId ? s.conversations[cloudId]?.status : undefined);
   const sendPhase = useCloudTaskStore(s => activeConvId ? s.sends[activeConvId]?.phase : undefined);
   const preparing = !cloudId && (sendPhase === 'preparing' || sendPhase === 'uploading');
-  const isRunning = !answeringCloudQuestion && (preparing || (cloudStatus && activeConv?.readOnly
-    ? ['running', 'queued', 'waiting', 'retrying'].includes(cloudStatus) : activeConv?.status === 'running'));
+  const isRunning = preparing || (cloudStatus && activeConv?.readOnly
+    ? ['running', 'queued', 'waiting', 'retrying'].includes(cloudStatus) : activeConv?.status === 'running');
   const isAdmissionPendingForDraft = draftRuntimeState.pendingAdmissions > 0;
   const isStreaming = !isWelcome && isRunning;
   // A managed provider names its models itself; show the id as given even

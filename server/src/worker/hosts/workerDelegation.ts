@@ -30,6 +30,7 @@ import type { BatchTaskRef } from '@/types/execution';
 import { getCurrentAgentRunContext } from '../../../../sidecar/src/agentRunContext';
 import type { createNodeContinuation } from './nodeContinuation';
 import type { EnvFiles } from './envFiles';
+import type { ExpertStops } from '../expertStops';
 import type { ExpertWork } from './expertWork';
 
 const inputSchema = z.object({
@@ -76,12 +77,13 @@ export interface WorkerExpertsOptions {
   /** Whether a browser page is with the person now. */
   withPerson(): boolean;
   expertWork: ExpertWork;
+  expertStops: ExpertStops;
 }
 
 interface ExpertTask { agent: SubagentDefinition; task: string; context?: string }
 
 /** The two calls that hand work to experts: one expert, or several side by side. */
-export function createWorkerExperts({ host, continuation, resources, route, settings, env, withPerson, expertWork }: WorkerExpertsOptions):
+export function createWorkerExperts({ host, continuation, resources, route, settings, env, withPerson, expertWork, expertStops }: WorkerExpertsOptions):
 Record<'delegate' | 'batch', ToolDefinition['execute']> {
   const team = route.team;
   const roster = team && teamRosterNames(team);
@@ -123,15 +125,17 @@ Record<'delegate' | 'batch', ToolDefinition['execute']> {
     async function run({ agent, task, context: taskContext }: ExpertTask, expertSignal: AbortSignal, batchTask?: BatchTaskRef): Promise<SubagentResult> {
       const agentRunId = batchTask ? scopedId(host.runId, assistantMessageId, toolCallId, String(batchTask.index))
         : scopedId(host.runId, assistantMessageId, toolCallId);
-      const progress = continuation.subagent(agentRunId, expertKey(toolCallId, batchTask?.index));
+      const name = expertKey(toolCallId, batchTask?.index);
+      const progress = continuation.subagent(agentRunId, name);
       const child = { restored: progress.restored, assertActive: progress.assertActive, save: progress.save, duringToolCall: expertWork.call };
       const legacy = legacyExpertTurn(child.restored);
-      return runSubagentLoop({
+      const preloadedSkills = (await resolvePreloadedSkills(agent, resources.skills)) ?? undefined;
+      return expertStops.during(name, expertSignal, signal => runSubagentLoop({
         toolUseId: host.toolUseId,
-        agent, task, context: taskContext, agentRunId, signal: expertSignal, authorizationScopeId: host.runId,
+        agent, task, context: taskContext, agentRunId, signal, authorizationScopeId: host.runId,
         parentConversationId: host.conversationId, parentLoopId: host.runId, parentUserMessageId: userTurn.origin.messageId,
         delegatedUserTurn: userTurn, parentConversationSummary: extractParentConversationSummary(parent!.messages),
-        preloadedSkills: (await resolvePreloadedSkills(agent, resources.skills)) ?? undefined,
+        preloadedSkills,
         allowedTools: route.type === 'skill' ? route.skill?.allowedTools : undefined,
         blockedTools: host.toolInvoker.getAllTools().map(tool => tool.name).filter(tool => !offered.has(tool)),
         modelIdentity: resolveRuntimeModelIdentity(settings, settings.activeModel, agent.model), settingsReader: { getSnapshot: () => settings },
@@ -155,7 +159,7 @@ Record<'delegate' | 'batch', ToolDefinition['execute']> {
           else router.completeChildStep(host.runId, parentStep!.id, id, event.result, event.error, event.resultContent);
           ctx.chatDelta.setExecutionStepsSnapshot(host.conversationId, host.runId, snapshotExecutionSteps(execution!.steps));
         },
-      });
+      }));
     }
     return { run, signal, toolCallId, assistantMessageId };
   }
@@ -186,7 +190,8 @@ Record<'delegate' | 'batch', ToolDefinition['execute']> {
           dispatchFailureReason(result.stopReason, missing));
       }
       if (missing.length) return `Error: Expert did not produce ${missing.join(', ')}\n${result.text}`;
-      const text = result.stopReason === 'completed' ? result.text : `Expert stopped (${result.stopReason}): ${result.text}`;
+      const text = result.stopReason === 'completed' ? result.text
+        : `${result.text}\n\n${format(t.delegateStoppedNote, { reason: t.stopReasonLabel[result.stopReason] })}`;
       return team && result.toolCallCount === 0 ? `${text}\n\n${t.delegateNoToolCallsNote}` : text;
     },
 
@@ -236,7 +241,7 @@ Record<'delegate' | 'batch', ToolDefinition['execute']> {
         const limit = workLimit(SUBAGENT_WALLCLOCK_TIMEOUT_MS, withPerson);
         const attempt = async () => {
           const result = await run(task, AbortSignal.any([signal, limit.signal]), { index, label: task.label, agent: task.agent.name });
-          if (result.stopReason === 'aborted' && !signal.aborted) throw new Error(t.orchestration.errTimeout);
+          if (result.stopReason === 'aborted' && limit.signal.aborted && !signal.aborted) throw new Error(t.orchestration.errTimeout);
           const missing = await missingFiles(task.expectedFiles);
           if (missing.length) {
             throw new Error(format(t.orchestration.errBatchExpectedFilesMissing, { i: index, agentName: task.agent.name, files: missing.join(', ') }));

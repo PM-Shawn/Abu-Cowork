@@ -45,6 +45,7 @@ import {
 import type { PortFrame } from '../../../../sidecar/src/portFrameCoalescer';
 import { loadMessages } from '../../../../sidecar/src/shims/conversationStorageRun';
 import type { DaemonChannel } from '../daemonChannel';
+import type { ExpertStops } from '../expertStops';
 import { answerQuestion } from '../waits';
 import { workerToolUseId } from '../toolUseId';
 import type { BrowserTakeover } from './browserTakeover';
@@ -111,6 +112,7 @@ export interface WorkerRunOptions {
   /** Subscribes to mid-run `worker.goal` updates pushed by the daemon; returns the unsubscribe. */
   onGoalUpdate?: (listener: (goal: GoalState | null) => void) => () => void;
   browserTakeover: BrowserTakeover;
+  expertStops: ExpertStops;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -532,7 +534,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         conversationId, userMessage, settings: entrySettings, modelIdentity, signal, runId,
       });
       experts = createWorkerExperts({ host, continuation, resources, route: orchestration.route, settings: entrySettings, env,
-        withPerson: () => options.browserTakeover.waiting, expertWork });
+        withPerson: () => options.browserTakeover.waiting, expertWork, expertStops: options.expertStops });
       resolveEntryModel(orchestration.route, entrySettings, modelIdentity);
       const provider = getActiveProvider(entrySettings)!;
       const userEntry: Message = {

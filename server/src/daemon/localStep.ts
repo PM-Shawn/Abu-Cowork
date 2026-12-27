@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { daemonMethods, type DeviceToolDefinition } from '@abu/protocol/worker';
-import { methods } from '@abu/protocol';
+import { daemonMethods, WORKER_ERROR_CODES, type DeviceToolDefinition } from '@abu/protocol/worker';
+import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import { mcpServerToolSpec } from '@/core/tools/definitions/mcpServerToolSpec';
 import { teamToolSpec } from '@/core/tools/definitions/teamToolSpec';
@@ -8,8 +8,10 @@ import { getI18n } from '@/i18n';
 import type { SessionRegistry } from '../link/session';
 import type { Store } from '../store/store';
 import type { EventLog } from '../link/events';
+import { RpcFailure } from '../link/rpcFailure';
 import { externalInputDigest } from '../worker/externalOps';
 import { resolveDeviceToolName } from './connectors';
+import { WorkerRequestFailure } from './workerProcess';
 
 export function builtinDeviceTools(store: Store, id: string, sessions?: SessionRegistry): DeviceToolDefinition[] {
   let owner = store.db.prepare(`SELECT devices.id,devices.name FROM conversations JOIN devices ON devices.id=conversations.origin_device_id
@@ -93,7 +95,7 @@ export async function invokeLocalStep(store: Store, sessions: SessionRegistry, c
     .get(runId, toolUseId, argsSha256);
   const result = await session.requestDevice('localStep.run', {
     clientRequestId: randomUUID(), stepId: runId ? JSON.stringify([runId, toolUseId]) : toolUseId, conversationId, deviceId, tool, input: params.input,
-    runId, toolUseId, argsSha256, reason: params.reason, ...(decision === 'allow' && params.approved?.toolUseId === toolUseId &&
+    runId, toolUseId, argsSha256, reason: params.reason, ...(operation && { attempt: Number(operation.revision) }), ...(decision === 'allow' && params.approved?.toolUseId === toolUseId &&
       params.approved.argsSha256 === argsSha256 ? { approved: { toolUseId, argsSha256 } } : {}),
   }, operation ? reply => {
     if (reply instanceof Error || 'deferred' in reply) {
@@ -109,7 +111,12 @@ export async function invokeLocalStep(store: Store, sessions: SessionRegistry, c
       .run(completed ? 'completed' : 'resolved', completed ? null : 'retry', completed ? JSON.stringify(deviceResult(session.device.name, reply.result)) : null,
         store.now(), operation.id, operation.revision, Number(operation.revision) + 1);
     if (changed.changes) onLate?.();
-  } : undefined);
+  } : undefined).then(undefined, (error: unknown) => {
+    if (!(error instanceof RpcFailure)) throw error;
+    // The computer says whether the step may have run. Any other refusal of it means that nothing took effect.
+    throw new WorkerRequestFailure(
+      error.code === RpcErrorCode.outcomeUnknown ? WORKER_ERROR_CODES.outcomeUnknown : WORKER_ERROR_CODES.requestDenied, error.message);
+  });
   if (!('result' in result)) return result;
   return { result: deviceResult(session.device.name, result.result) };
 }

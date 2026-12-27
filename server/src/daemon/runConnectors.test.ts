@@ -8,12 +8,10 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { build } from 'esbuild';
 import * as undici from 'undici';
-import { SSEClientTransport, SseError } from '@modelcontextprotocol/sdk/client/sse.js';
-import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -24,7 +22,7 @@ import { setTaskFolderGrant } from '../env/taskFolders';
 import { testDir, type TestDir } from '../testing/fixtures';
 import { connectorEnvironmentCount, PROBE_TIMEOUT_MS, reserveConnectorEnvironment, serverConnectorProbe, type Connector } from './connectors';
 import {
-  connectorCallAnswered, connectorSecrets, limitResponseSize, MAX_HTTP_RESPONSE_BYTES,
+  connectorSecrets, limitResponseSize, MAX_HTTP_RESPONSE_BYTES,
   openRunConnectors, removeLeftoverConnectors, sanitizeConnectorResult,
   type ConnectorDriver,
 } from './runConnectors';
@@ -369,24 +367,6 @@ describe('sanitizeConnectorResult', () => {
     const blocks = many as Array<{ type: string; text?: string }>;
     expect(blocks.filter(block => block.type === 'image')).toHaveLength(8);
     expect(blocks.filter(block => block.type === 'text')).toHaveLength(4);
-  });
-});
-
-describe('connectorCallAnswered', () => {
-  it('treats 4xx, protocol errors and Not connected as answered, and 5xx, -1 and disconnects as unknown', () => {
-    expect(connectorCallAnswered(new StreamableHTTPError(400, 'bad request'))).toBe(true);
-    expect(connectorCallAnswered(new StreamableHTTPError(403, 'forbidden'))).toBe(true);
-    expect(connectorCallAnswered(new StreamableHTTPError(422, 'unprocessable'))).toBe(true);
-    expect(connectorCallAnswered(new StreamableHTTPError(500, 'internal'))).toBe(false);
-    expect(connectorCallAnswered(new StreamableHTTPError(504, 'timeout'))).toBe(false);
-    expect(connectorCallAnswered(new StreamableHTTPError(-1, 'Unexpected content type: text/plain'))).toBe(false);
-    expect(connectorCallAnswered(new SseError(403, 'forbidden', {} as never))).toBe(true);
-    expect(connectorCallAnswered(new SseError(502, 'bad gateway', {} as never))).toBe(false);
-    expect(connectorCallAnswered(new McpError(ErrorCode.InvalidParams, 'bad'))).toBe(true);
-    expect(connectorCallAnswered(new McpError(ErrorCode.ConnectionClosed, 'closed'))).toBe(false);
-    expect(connectorCallAnswered(new McpError(ErrorCode.RequestTimeout, 'timeout'))).toBe(false);
-    expect(connectorCallAnswered(new Error('Not connected'))).toBe(true);
-    expect(connectorCallAnswered(new TypeError('fetch failed'))).toBe(false);
   });
 });
 

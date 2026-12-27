@@ -534,9 +534,8 @@ describe('cloud conversation waits', () => {
     [true, '↑↓ 移动 · Enter 选中或取消 · Tab 移到「提交」后按 Enter'],
   ] as const)('explains cloud keys for multiSelect=%s', (multiSelect, keys) => {
     waitForItem('question', { payload: { questions: [{ ...question, multiSelect }] } });
-    render(<CloudTaskStatus conversationId="local" composerAnswerRef={{ current: null }} />,
-      { wrapper: DesignSystemProvider });
-    expect(screen.getByText(/^↑↓/)).toHaveTextContent(keys + ' · 也可直接在下方输入并发送');
+    render(<CloudTaskStatus conversationId="local" />, { wrapper: DesignSystemProvider });
+    expect(screen.getByText(/^↑↓/).textContent).toBe(keys + ' · 也可直接在下方输入');
   });
 
   it('shows the question, description and options and sends one answer once', async () => {
@@ -552,6 +551,22 @@ describe('cloud conversation waits', () => {
     expect(call).toHaveBeenCalledExactlyOnceWith('questions.answer', { ...request, questionId: 'item', answer: 'PDF' });
     expect(on).toHaveBeenCalledWith({ serverId: 'server', deviceId: 'desktop', dataEpoch: 'epoch-1' });
     await act(async () => result.resolve({ ok: true }));
+  });
+
+  it.each(['button', 'Escape'] as const)('closes a question without an answer with its %s, once', async (way) => {
+    const reply = pendingReply();
+    waitForItem('question', { payload: { questions: [question] } });
+    show();
+    const close = async () => {
+      if (way === 'button') await press(getI18n().userQuestion.close);
+      else await act(async () => { fireEvent.keyDown(screen.getByRole('group', { name: question.question }), { key: 'Escape' }); });
+    };
+    await close();
+    expect(button(getI18n().userQuestion.close)).toHaveAttribute('aria-disabled', 'true');
+    await close();
+    expect(call).toHaveBeenCalledExactlyOnceWith('questions.answer', { ...request, questionId: 'item', answer: null });
+    await act(async () => reply.resolve({ ok: true }));
+    expect(screen.queryByRole('group', { name: question.question })).toBeNull();
   });
 
   it('sends a single multiple-choice answer as text', async () => {

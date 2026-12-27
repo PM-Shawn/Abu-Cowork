@@ -21,7 +21,12 @@ interface SavedProgress {
 }
 
 type MovedCall = ToolCall & { result: string };
-interface MovedRun { conversationId: string; runId: string }
+interface MovedRun {
+  conversationId: string;
+  runId: string;
+  /** The experts the person stopped, by `expertKey`. */
+  stopped: string[];
+}
 
 /**
  * The step a run waits in, as the last message of the moved conversation: each call with its result, or
@@ -63,9 +68,14 @@ function expertReply(store: Store, run: MovedRun, loop: RuntimeLoopState, expert
     ...(toolCalls.length && { toolCalls, toolCallsForContext: toolCalls }) };
 }
 
-/** The result of a call whose experts have not all ended; undefined when none of them has finished a step. */
+/** The result of a call whose experts have not all ended; undefined when none of them has ended or finished a step. */
 function expertsProgress(store: Store, run: MovedRun, call: ToolCall, experts: Record<string, SubagentLoopState>): string | undefined {
-  const progress = (key: string) => Object.hasOwn(experts, key) ? expertProgress(store, run, experts[key]) : undefined;
+  const progress = (key: string) => {
+    const expert = Object.hasOwn(experts, key) ? experts[key] : undefined;
+    // One that has had no attempt since the person stopped it ends here, as its next attempt would have ended it.
+    if (run.stopped.includes(key) && !expert?.result) return endedText('aborted', expert?.resultBuffer || getI18n().chat.subagent.taskCancelled);
+    return expert && expertProgress(store, run, expert);
+  };
   if (call.name === TOOL_NAMES.DELEGATE_TO_AGENT) return progress(expertKey(call.id));
   if (call.name !== TOOL_NAMES.RUN_AGENT_BATCH || !Array.isArray(call.input.tasks)) return undefined;
   const tasks = call.input.tasks as { task: string }[];
@@ -78,13 +88,15 @@ function expertsProgress(store: Store, run: MovedRun, call: ToolCall, experts: R
   }).join('\n\n');
 }
 
+function endedText(stopReason: NonNullable<SubagentLoopState['result']>['stopReason'], text: string): string {
+  if (stopReason === 'completed') return text;
+  const { orchestration, agent } = getI18n().toolResult;
+  return `${format(orchestration.batchStoppedSuffix, { reason: agent.stopReasonLabel[stopReason] })}\n${text}`;
+}
+
 function expertProgress(store: Store, run: MovedRun, expert: SubagentLoopState): string | undefined {
   const t = getI18n();
-  if (expert.result) {
-    const { stopReason, text } = expert.result;
-    if (stopReason === 'completed') return text;
-    return `${format(t.toolResult.orchestration.batchStoppedSuffix, { reason: t.toolResult.agent.stopReasonLabel[stopReason] })}\n${text}`;
-  }
+  if (expert.result) return endedText(expert.result.stopReason, expert.result.text);
   const calls = expertCalls(store, run, expert);
   const done = calls.filter(call => call.result !== undefined);
   if (!done.length) return undefined;

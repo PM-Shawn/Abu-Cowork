@@ -15,7 +15,7 @@
  * Settled (read-only) rendering lives in UserQuestionCard — not here.
  */
 
-import { memo, useState, useRef, useEffect, useCallback, useId, useMemo, useImperativeHandle, type Ref } from 'react';
+import { memo, useState, useRef, useEffect, useCallback, useId, useMemo } from 'react';
 import { useI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { resolveUserQuestion } from '@/core/agent/permissionBridge';
@@ -59,8 +59,6 @@ interface QuestionState {
   skipped: boolean;
 }
 
-export type ComposerAnswer = (text: string) => boolean;
-
 function isAnswered(state: QuestionState): boolean {
   return state.skipped || state.selected.size > 0 || (state.otherChecked && state.otherText.trim().length > 0);
 }
@@ -90,11 +88,10 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
     onArrivedWithoutFocus={onArrivedWithoutFocus} />;
 }
 
-export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocus, composerAnswerRef, busy = false }: {
-  composerAnswerRef?: Ref<ComposerAnswer>;
+export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocus, busy = false }: {
   payload: UserQuestionPayload;
   onAnswer: (result: UserQuestionResult) => void;
-  onCancel?: () => void;
+  onCancel: () => void;
   onArrivedWithoutFocus?: Props['onArrivedWithoutFocus'];
   busy?: boolean;
 }) {
@@ -247,19 +244,6 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
     else goNext();
   }, [questionStates, page, isLast, submitWith, goNext]);
 
-  useImperativeHandle(composerAnswerRef, () => (text) => {
-    if (busy || !q || !text.trim()) return false;
-    const next = [...questionStates];
-    next[page] = {
-      selected: q.multiSelect ? state.selected : new Set<string>(),
-      otherChecked: true, otherText: text.trim(), skipped: false,
-    };
-    setQuestionStates(next);
-    if (!isLast) goNext();
-    else if (!confirmMode) submitWith(next);
-    return true;
-  }, [busy, q, questionStates, page, state, isLast, goNext, confirmMode, submitWith]);
-
   // ── Keyboard ────────────────────────────────────────────────────────────
 
   const rowCount = (q?.options.length ?? 0) + 2; // options + Other + Skip
@@ -327,7 +311,7 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
       }
       case 'Escape':
         e.preventDefault();
-        onCancel?.();
+        onCancel();
         break;
     }
   };
@@ -337,10 +321,10 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
   const hint = q.multiSelect ? t.userQuestion.multiSelectHint : t.userQuestion.singleSelectHint;
   const submit = confirmMode ? t.userQuestion.confirmButton : t.userQuestion.submitButton;
   const navHint = total === 1
-    ? format(composerAnswerRef ? t.userQuestion.cloudSingleNavHint : t.userQuestion.singleNavHint, {
+    ? format(t.userQuestion.singleNavHint, {
       keys: format(q.multiSelect ? t.userQuestion.multipleChoiceKeys : t.userQuestion.singleChoiceKeys, { submit }),
     })
-    : (composerAnswerRef ? t.userQuestion.cloudNavHint : t.userQuestion.navHint);
+    : t.userQuestion.navHint;
   const optionCount = q.options.length;
 
   return (
@@ -372,7 +356,7 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
               <IconButton size="sm" icon={AppIcons.previous} label={t.userQuestion.prevQuestion} onClick={goPrev} disabled={page === 0} busy={busy} />
               <IconButton size="sm" icon={AppIcons.disclose} label={t.userQuestion.nextQuestion} onClick={goNext} disabled={isLast} busy={busy} />
             </>}
-            {!collapsed && onCancel && <IconButton size="sm" icon={AppIcons.close} label={t.userQuestion.close} onClick={onCancel} />}
+            {!collapsed && <IconButton size="sm" icon={AppIcons.close} label={t.userQuestion.close} onClick={onCancel} busy={busy} />}
             {!confirmMode && <IconButton size="sm" icon={collapsed ? AppIcons.expand : AppIcons.collapse}
               label={collapsed ? t.userQuestion.expandQuestion : t.userQuestion.collapseQuestion}
               aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)} />}

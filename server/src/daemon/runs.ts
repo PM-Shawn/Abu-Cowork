@@ -69,7 +69,7 @@ import { heldRunKey, holdRun, restoreHeldRun, type HeldRun } from './heldRuns';
 import type { SessionRegistry } from '../link/session';
 import {
   ACTIVE_STATES, activeConversationRun, dequeue, ending, endPrefix, enqueue, firstFreshInQueue, queuedInputsFor, runInputId,
-  needsEnvironmentCleanup, nextRuns, publishPrefix, queueHead, queuePositions, slotCount, type QueuePlace,
+  needsEnvironmentCleanup, nextRuns, publishPrefix, queueHead, queuePositions, slotCount, stoppedExperts, type QueuePlace,
 } from './queue';
 import { fitsTaskMemory, reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
@@ -82,7 +82,8 @@ import { createTurnRecords, type TurnRecords } from './turnRecords';
 import { openStartFile, readStartFile, savedInputIds, savedMessages, saveEndedInputs, startFilePath, startOfInput, writeStartFile, type StartFile } from './startFile';
 import {
   answerQuestion, beginOperation, cancelPending, completeOperation, currentWait, decideApproval, enterWait, lookupAnswers, lookupApproval,
-  lookupOperation, markReminded, markUncertain, operationState, pendingItems, resolveOutcome, startedOperations, waitsForPerson, type PendingItem,
+  lookupOperation, markReminded, markUncertain, operationState, pendingItems, refuseExpertWaits, resolveOutcome, startedOperations, waitsForPerson,
+  type PendingItem, type QuestionReply,
 } from './waits';
 import { proposalBefore, readTurnResult, saveTurnResult } from './turnResult';
 import { spawnWorker, WorkerRequestFailure, type WorkerProcess } from './workerProcess';
@@ -245,6 +246,8 @@ export interface RunRow {
   goal_round_tool_calls: number | null;
   /** The input the run was started for; null for a compaction. */
   input_id: string | null;
+  /** JSON list of the experts the person stopped; null while there is none. */
+  stopped_experts: string | null;
   /** JSON `TurnResult`; null when the turn left nothing. */
   end_result: string | null;
   /** A compaction of the conversation: `running` until it ends, then its outcome; null for every other run. */
@@ -320,6 +323,8 @@ interface Attempt {
   expertsWorking?: boolean;
   /** The person answered a wait while the worker was there: an expert that waited for it goes on in the next attempt. */
   answered?: boolean;
+  /** An expert the person stopped had a wait: it ends in the next attempt, also while other experts wait. */
+  expertRefused?: boolean;
   /** Called once the worker of a page whose run has ended has exited and its environment is set aside. */
   released?: () => void;
   logins: TaskBrowserLogins;
@@ -2416,7 +2421,9 @@ export class RunService {
     attempt.startSent = true;
     // The start names the mode saved now: a change made since the settings were sent is in it.
     attempt.permissionMode = this.permissionModeOf(conversationId)!;
+    const stopped = stoppedExperts(this.run(runId));
     await worker.request('worker.start', {
+      ...(stopped.length && { stoppedExperts: stopped }),
       ...(attempt.initialTitle !== undefined && { initialTitle: attempt.initialTitle }),
       ...(!resume && attempt.personInitiated && { proposal: proposalBefore(this.store, conversationId, runId) }),
       runId, conversationId,
@@ -2654,7 +2661,7 @@ export class RunService {
     if (!run.stop_at_step_boundary && (settled?.stopReason === 'suspended' || uncertain)) {
       this.store.detached(() => this.store.transaction(() => {
         this.goals.workerEnded(conversationId);
-        if ((attempt.answered || lostPage) && !pendingItems(this.store, runId).length) this.queueContinuation(this.run(runId));
+        if (attempt.expertRefused || ((attempt.answered || uncertain) && !pendingItems(this.store, runId).length)) this.queueContinuation(this.run(runId));
         else this.suspend(runId);
         this.pump();
         this.changed();
@@ -3178,7 +3185,7 @@ export class RunService {
         return beginOperation(this.store, {
           runId, conversationId, toolUseId: params.toolUseId as string, toolName: params.toolName as string,
           inputDigest: params.inputDigest as string, argumentsDigest: params.argumentsDigest as string | undefined,
-          userText: params.userText as string, confirmedText: attempt.outcomeConfirmed!,
+          userText: params.userText as string, confirmedText: attempt.outcomeConfirmed!, expert: params.expert as string | undefined,
         });
       case 'ops.lookup':
         return lookupOperation(this.store, {
@@ -3205,10 +3212,16 @@ export class RunService {
         const browser = params.kind === 'login' || params.kind === 'verification' || params.kind === 'payment';
         if (browser && (!attempt.worker || attempt.stopRequested || this.run(runId).stop_at_step_boundary || attempt.browserWait || typeof detail.site !== 'string' ||
           typeof detail.origin !== 'string' || typeof detail.targetId !== 'string')) throw new Error('Browser wait requires a live page');
-        enterWait(this.store, {
-          runId, conversationId, kind: params.kind as never, toolUseId: params.toolUseId as string, detail,
+        const expert = params.expert as string | undefined;
+        const refused = this.store.transaction(() => {
+          enterWait(this.store, {
+            runId, conversationId, kind: params.kind as never, toolUseId: params.toolUseId as string, detail, expert,
+          });
+          // The person stopped the expert before it came to this wait.
+          return expert !== undefined && stoppedExperts(this.run(runId)).includes(expert) && this.refuseExpert(runId, expert, null);
         });
-        if (browser) {
+        if (refused) attempt.expertRefused = true;
+        else if (browser) {
           const site = loginSite('https://' + detail.site);
           const wait = new BrowserTakeover(params.toolUseId as string, site, attempt.worker!, attempt.logins);
           attempt.browserWait = wait;
@@ -3350,7 +3363,7 @@ export class RunService {
     this.afterAnswer(runId);
   }
 
-  answerQuestion(input: { questionId: string; revision: number; answer: string; deviceId: string | null }): void {
+  answerQuestion(input: { questionId: string; revision: number; answer: QuestionReply; deviceId: string | null }): void {
     const { runId } = answerQuestion(this.store, input);
     this.afterAnswer(runId);
   }
@@ -3369,6 +3382,51 @@ export class RunService {
     if (run.state !== 'waiting') return;
     if (pendingItems(this.store, runId).length > 0) this.stageState(runId);
     else this.requeue(runId);
+  }
+
+  /** Refuses what an expert the person stopped waits for, and tells the computer whose step is among it. */
+  private refuseExpert(runId: string, expert: string, deviceId: string | null) {
+    const refused = refuseExpertWaits(this.store, runId, expert, deviceId);
+    for (const { id } of refused ?? []) publishDeviceStepDenied(this.store, this.options.events(), id);
+    return refused;
+  }
+
+  /**
+   * `tasks.stopExpert`: ends one expert while the run and its other experts go on. The worker ends one at work. One that
+   * waited for the person ends in the next attempt of the run, which is queued also while other experts wait. A page of
+   * another expert stays with the person first. False when the run is no longer the conversation's active one.
+   */
+  stopExpert(conversationId: string, runId: string, expert: string, deviceId: string): boolean {
+    return this.store.transaction(() => {
+      const run = this.activeRun(conversationId);
+      if (run?.id !== runId) {
+        requireNotMoving(this.store, conversationId);
+        return false;
+      }
+      const stopped = new Set(stoppedExperts(run)).add(expert);
+      this.store.db.prepare('UPDATE runs SET stopped_experts = ? WHERE id = ?').run(JSON.stringify([...stopped]), runId);
+      const attempt = this.attempts.get(runId);
+      const refused = this.refuseExpert(runId, expert, deviceId);
+      if (refused) {
+        const page = attempt?.browserWait;
+        const ownPage = page !== undefined && refused.some(({ toolUseId }) => toolUseId === page.toolUseId);
+        if (run.state === 'waiting' && (!attempt || ownPage)) this.queueContinuation(run);
+        else this.stageState(runId);
+        this.store.afterCommit(() => {
+          if (ownPage) page.closeDisplay();
+          if (attempt) attempt.expertRefused = true;
+        });
+      }
+      if (attempt?.startSent) this.store.afterCommit(() => this.track(this.sendExpertStop(attempt, expert)));
+      return true;
+    });
+  }
+
+  private async sendExpertStop(attempt: Attempt, expert: string): Promise<void> {
+    const worker = attempt.worker!;
+    await worker.request('worker.stopExpert', { runId: attempt.runId, expert }).then(undefined, (error: unknown) => {
+      if (worker.running()) throw error;
+    });
   }
 
   /** `tasks.stop`: a running run is aborted by its worker, a queued or waiting one ends now. */
@@ -3743,6 +3801,7 @@ export class RunService {
     if (started.length) {
       this.store.transaction(() => {
         for (const operation of started) markUncertain(this.store, operation.id);
+        for (const expert of stoppedExperts(run)) this.refuseExpert(run.id, expert, null);
       });
     }
   }
@@ -3886,6 +3945,11 @@ export function registerRunMethods(router: MethodRouter, get: () => RunService |
     }
     const queuedInputs = runs().stopConversation(conversationId, deviceId);
     return { ok: true, ...(queuedInputs.length && { queuedInputs }) };
+  });
+  router.guard('tasks.stopExpert', ({ conversationId }) => finished(conversationId));
+  router.registerCommand('tasks.stopExpert', about('expert.stop'), ({ conversationId, runId, expert }, { device: { deviceId } }) => {
+    requireHere(runs().store, conversationId);
+    return { ok: true, stopped: runs().stopExpert(conversationId, runId, expert, deviceId) };
   });
   router.registerCommand('goals.continue', about('goal.continue'), ({ conversationId }) => {
     runs().continueGoal(conversationId);

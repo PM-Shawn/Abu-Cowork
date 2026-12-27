@@ -1,11 +1,11 @@
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type Ref } from 'react';
+import { useEffect, useId, useImperativeHandle, useRef, useState, useSyncExternalStore, type Ref } from 'react';
 import { RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { ApprovalCard, ApprovalDetails, TechnicalText } from '@/components/chat/ApprovalCard';
 import { CommandDetails } from '@/components/chat/CommandApproval';
 import { COMMAND_LEVEL, isDangerLevel } from '@/components/chat/commandApprovalText';
 import { focusComposerFromWindow } from '@/components/chat/composerFocus';
-import { QuestionDock, type ArrivedQuestion, type ComposerAnswer } from '@/components/chat/UserQuestionDock';
+import { QuestionDock, type ArrivedQuestion } from '@/components/chat/UserQuestionDock';
 import { Button } from '@/components/ds/button';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { Disclosure } from '@/components/ds/disclosure';
@@ -83,6 +83,9 @@ function DecisionProgress() {
   return show ? <Spinner size="sm" label={t.common.loading} labelHidden /> : null;
 }
 
+/** Answers the open question with what was written in the message field; false when the server did not take it. */
+export type ComposerAnswer = (text: string) => Promise<boolean>;
+
 export default function CloudTaskWait({ conversation, kind, id, revision, detail, onArrivedWithoutFocus, composerAnswerRef }: {
   composerAnswerRef?: Ref<ComposerAnswer>;
   conversation: CloudConversationState;
@@ -122,24 +125,24 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
       useToastStore.getState().addToast({ type: 'info', title: t.cloud.alreadyHandled });
     });
   }, [conversation.id, id, kind, revision, snapshot, t.cloud.alreadyHandled]);
-  const respond = async (send: (call: CloudClient['call'], clientRequestId: string) => Promise<unknown>) => {
+  const respond = async (send: (call: CloudClient['call'], clientRequestId: string) => Promise<unknown>): Promise<boolean> => {
     const isCurrent = () => isCurrentCloudConnection(cloudConnection.getSnapshot(), snapshot.server, snapshot.revision);
     // The request in view was read on the data of this snapshot, and the answer goes to that data only.
     const line = lineOf(snapshot);
-    if (offline || busy || !line || !isCurrent()) return;
+    if (offline || busy || !line || !isCurrent()) return false;
     const { setPendingResponse } = useCloudTaskStore.getState();
-    if (!setPendingResponse(conversation, 'busy')) return;
+    if (!setPendingResponse(conversation, 'busy')) return false;
     try {
       await send(cloudConnection.on(line).call, crypto.randomUUID());
     } catch (error) {
       const disconnected = isConnectionLoss(error);
       if (!disconnected && !(error instanceof CloudRpcError)) throw error;
-      if (!isCurrent()) return;
+      if (!isCurrent()) return false;
       if (error instanceof CloudRpcError && error.code === RpcErrorCode.alreadyHandled) {
         if (!setPendingResponse(conversation, 'handled')) {
           useToastStore.getState().addToast({ type: 'info', title: t.cloud.alreadyHandled });
         }
-        return;
+        return false;
       }
       setPendingResponse(conversation, disconnected ? 'offline' : undefined);
       const { addToast } = useToastStore.getState();
@@ -148,10 +151,14 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
       } else if (error instanceof CloudRpcError && error.code !== RpcErrorCode.diskFull && error.code !== RpcErrorCode.noModelConfigured) {
         addToast({ type: 'error', title: t.cloud.moveFailed });
       }
-      return;
+      return false;
     }
     if (isCurrent()) setPendingResponse(conversation, 'handled');
+    return true;
   };
+  const answerQuestion = (answer: string | { chatReply: string } | null) => respond((call, clientRequestId) =>
+    call('questions.answer', { questionId: id, revision, answer, clientRequestId }));
+  useImperativeHandle(composerAnswerRef, () => (written) => answerQuestion({ chatReply: written }));
 
   if (handled) return <InlineMessage tone="info">{t.cloud.alreadyHandled}</InlineMessage>;
   if (kind === 'approval') {
@@ -215,17 +222,15 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
     return <>
       {notice}
       <QuestionDock
-        composerAnswerRef={composerAnswerRef}
         payload={questionPayload.parse(detail.payload)}
         busy={busy || offline}
         onArrivedWithoutFocus={onArrivedWithoutFocus}
         onAnswer={({ answers }) => {
-          const answer = answers.length === 1
+          void answerQuestion(answers.length === 1
             ? answers[0].selected.join(t.toolResult.listSeparator)
-            : JSON.stringify(answers.map((item) => item.selected));
-          void respond((call, clientRequestId) =>
-            call('questions.answer', { questionId: id, revision, answer, clientRequestId }));
+            : JSON.stringify(answers.map((item) => item.selected)));
         }}
+        onCancel={() => { void answerQuestion(null); }}
       />
     </>;
   }

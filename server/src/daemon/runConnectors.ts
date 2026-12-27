@@ -7,12 +7,13 @@ import { createParser } from 'eventsource-parser';
 import { fileTypeFromBuffer } from 'file-type';
 import { Agent, fetch as undiciFetch } from 'undici';
 import type { Client } from '@modelcontextprotocol/sdk/client';
-import { SSEClientTransport, SseError } from '@modelcontextprotocol/sdk/client/sse.js';
-import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { CallToolResultSchema, ErrorCode, McpError, type RequestId } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolResultSchema, type RequestId } from '@modelcontextprotocol/sdk/types.js';
 import { WORKER_ERROR_CODES, type ServerToolDefinition } from '@abu/protocol/worker';
 import { isAppOnlyTool } from '@/core/mcp/appResources';
+import { connectorCallAnswered } from '@/core/mcp/callOutcome';
 import { coerceNumericArgs, describeMcpTool, toToolResult, type McpCallResult, type McpToolDescription } from '@/core/mcp/toolDefinition';
 import type { ToolResult } from '@/types';
 import { throwFailures, withCleanup, type EnvDriver, type EnvHandle, type ExecSession } from '../env/driver';
@@ -235,10 +236,6 @@ export function connectorSecrets(connector: Connector): string[] {
   return [...target];
 }
 
-function isHttpClientError(code: unknown): boolean {
-  return typeof code === 'number' && code >= 400 && code < 500;
-}
-
 type SchemaPosition = 'schema' | 'map' | 'dependencies' | 'names';
 const schemaMaps = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
 const subschemas = new Set([
@@ -266,18 +263,6 @@ function redactStringValues(value: unknown, redact: (text: string) => string, po
   return Object.fromEntries(Object.entries(value).map(([key, item]) =>
     [key, redactStringValues(item, redact, childPosition(position, key, item))],
   ));
-}
-
-/** Transport and protocol failures: the connector refused (or the request was never sent) vs outcome unknown. */
-export function connectorCallAnswered(error: unknown): boolean {
-  if (error instanceof McpError) return error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout;
-  if (error instanceof StreamableHTTPError || error instanceof SseError) return isHttpClientError(error.code);
-  if (error instanceof Error) {
-    if (error.message === 'Not connected') return true;
-    const match = /^Error POSTing to endpoint \(HTTP (\d{3})\):/u.exec(error.message);
-    if (match) return isHttpClientError(Number(match[1]));
-  }
-  return false;
 }
 
 /**

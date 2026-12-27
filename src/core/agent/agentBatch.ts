@@ -128,6 +128,18 @@ export function clampConcurrency(n: unknown): number {
   return Math.floor(n);
 }
 
+/**
+ * The status of each task of a batch that works on the server, from the ones known to have ended. The tasks
+ * start in order, at most `concurrency` at a time, so the first of the others are at work and the rest wait.
+ */
+export function cloudTaskStatuses(
+  ended: readonly (BatchTaskTerminalStatus | undefined)[],
+  concurrency: unknown,
+): (BatchTaskTerminalStatus | 'running' | 'queued')[] {
+  let free = clampConcurrency(concurrency);
+  return ended.map((status) => status ?? (free-- > 0 ? 'running' : 'queued'));
+}
+
 /** Per-sub-agent wall-clock timeout; tunable, candidate for a future user setting. */
 export const SUBAGENT_WALLCLOCK_TIMEOUT_MS = 10 * 60 * 1000; // 10 min per sub-agent
 

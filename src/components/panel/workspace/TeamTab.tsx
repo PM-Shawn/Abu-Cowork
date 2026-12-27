@@ -14,9 +14,9 @@ import { useServedTeam } from '@/hooks/useServedTeam';
 import { usePreviewStore } from '@/stores/previewStore';
 import AgentAvatar from '@/components/common/AgentAvatar';
 import TeamAvatar from '@/components/team/TeamAvatar';
-import type { DispatchStatus } from '@/components/team/teamDispatches';
+import StopDispatchButton from '@/components/team/StopDispatchButton';
+import { stopTargetOf, type DispatchStatus } from '@/components/team/teamDispatches';
 import { memberDefByName, useTeamDispatches } from '@/components/team/useTeamDispatches';
-import { requestDispatchCancel } from '@/core/agent/dispatchCancel';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { appendToComposerDraft, getComposerDraftKey, getComposerDraftScopeForEnterpriseMode } from '@/stores/composerDraftStore';
 
@@ -174,6 +174,7 @@ export default function TeamTab({ conversationId }: { conversationId: string }) 
                       <ul className="mt-2 space-y-1">
                         {member.dispatches.map((d, index) => {
                           const stalled = stalledMinutes(d);
+                          const stop = stopTargetOf(d);
                           return (
                             <li key={d.key}>
                               <Pressable
@@ -193,18 +194,11 @@ export default function TeamTab({ conversationId }: { conversationId: string }) 
                                 <span className="shrink-0 text-label-tertiary">{format(t.workspace.agentTools, { count: d.stepCount })}</span>
                                 <Icon icon={AppIcons.disclose} size="sm" className="text-label-tertiary" />
                               </Pressable>
-                              {d.live && d.status === 'running' && (
+                              {stop && (
                                 <div className="mt-1">
-                                  <Button
-                                    variant="secondary"
-                                    size="sm"
-                                    icon={AppIcons.stop}
-                                    onClick={() => requestDispatchCancel(d.key)}
-                                    aria-label={format(t.workspace.teamStopDispatch, { member: shownName(member.agent) })}
-                                    title={format(t.workspace.teamStopDispatch, { member: shownName(member.agent) })}
-                                  >
+                                  <StopDispatchButton conversationId={conversationId} target={stop} member={shownName(member.agent)}>
                                     {t.workspace.teamStopDispatchShort}
-                                  </Button>
+                                  </StopDispatchButton>
                                 </div>
                               )}
                             </li>

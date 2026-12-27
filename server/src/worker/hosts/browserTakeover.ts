@@ -3,6 +3,7 @@ import type { CDPSession, Frame, Page } from 'playwright-core';
 import { Screencast, type ScreenContext, type ScreenSource } from '../../daemon/screencast';
 import { RpcError } from '../../../../sidecar/src/protocol';
 import type { DaemonChannel } from '../daemonChannel';
+import { currentExpert } from '../expertStops';
 import type { BrowserHandoffKind, WaitDetail } from '../waits';
 import { captureBrowserStorage } from './browserLoginState';
 import { PageChangedDuringObservation } from './nodeBrowserWorld';
@@ -20,6 +21,20 @@ interface Transfer {
   serving?: Promise<void>;
   closing?: Promise<void>;
 }
+/** Waits for `turn`, and fails as soon as `stopped` aborts. */
+async function untilStopped(turn: Promise<void>, stopped: AbortSignal | undefined): Promise<void> {
+  if (!stopped) return turn;
+  stopped.throwIfAborted();
+  const ended = Promise.withResolvers<never>();
+  const abort = () => ended.reject(stopped.reason);
+  stopped.addEventListener('abort', abort, { once: true });
+  try {
+    await Promise.race([turn, ended.promise]);
+  } finally {
+    stopped.removeEventListener('abort', abort);
+  }
+}
+
 /**
  * The takeover's answer, once `closeWindows` has closed the windows the takeover of page `targetId` leaves behind. A
  * failure of the takeover is thrown before a failure of closing them, which is then logged.
@@ -184,7 +199,8 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
     async wait(page: Page, kind: BrowserHandoffKind, toolUseId: string, detail: WaitDetail, screen: ScreenReader): Promise<boolean> {
       signal.throwIfAborted();
       // Experts working side by side can each reach a page that needs the person; the person gets one page at a time.
-      while (waiting) await waiting.released.promise;
+      const expert = currentExpert();
+      while (waiting) await untilStopped(waiting.released.promise, expert?.stopped);
       signal.throwIfAborted();
       const browser = page.context().browser();
       if (!browser?.isConnected() || page.isClosed()) throw new Error('The browser page is unavailable for handoff');
@@ -202,7 +218,7 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
       signal.addEventListener('abort', abort, { once: true });
       try {
         for (;;) {
-          await Promise.race([daemon.request('wait.enter', { kind, toolUseId, detail }), stopped.promise]);
+          await Promise.race([daemon.request('wait.enter', { kind, toolUseId, detail, ...(expert && { expert: expert.name }) }), stopped.promise]);
           signal.throwIfAborted();
           if (handoff.transfer) throw new Error('The browser transfer must close before the task resumes');
           const decision = await daemon.request('approvals.lookup', { toolUseId });

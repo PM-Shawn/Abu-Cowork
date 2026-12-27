@@ -1128,13 +1128,16 @@ describe('RunService', () => {
       expect(fixture.store.db.prepare("SELECT location, device_id FROM conversations WHERE id='a'").get()).toMatchObject({ location: 'device', device_id: first.device.deviceId });
     } finally { off(); await first.close(); await second.close(); }
   }, 60_000);
-  describe('a move to a computer while experts work', () => {
+  describe('a move to a computer or a stop of one expert while experts work', () => {
     const FETCH = (name: string) => ({ calls: [{ id: 'fetch', name: 'http_fetch', input: { url: `${PAGE_URL}/${name}`, extract: 'raw' } }] });
     const DELEGATE = { calls: [{ id: 'delegate', name: 'delegate_to_agent', input: { agent_name: 'reader', task: 'Read the figures' } }] };
 
-    /** A task whose experts `reader` and `checker` answer from their own lists; `main` answers the task itself. */
-    async function openTask(message: string, main: ModelAnswer[], expert: (name: string) => ModelAnswer[],
-      page: (url: string) => string | null = url => `BODY_OF_${url.split('/').at(-1)}`) {
+    /**
+     * A task whose experts `reader` and `checker` answer from their own lists; `main` answers the task itself. It is
+     * ready once it waits, or once `waits` of its steps wait for the person.
+     */
+    async function openTask(message: string, main: ModelAnswer[], expert: (name: string) => (ModelAnswer | (() => Promise<ModelAnswer>))[],
+      page: (url: string) => string | null = url => `BODY_OF_${url.split('/').at(-1)}`, waits?: number) {
       const used = new Map<string, number>();
       const fixture = await open({ page, answer: call => {
         const text = JSON.stringify(call.messages);
@@ -1142,7 +1145,8 @@ describe('RunService', () => {
         const name = ['reader', 'checker'].find(item => text.includes(`Body of ${item}.`)) ?? 'main';
         const index = used.get(name) ?? 0;
         used.set(name, index + 1);
-        return (name === 'main' ? main : expert(name))[index];
+        const answer = (name === 'main' ? main : expert(name))[index];
+        return typeof answer === 'function' ? answer() : answer;
       } });
       for (const name of ['reader', 'checker']) {
         const directory = path.join(fixture.store.dataDir, 'home', '.abu', 'agents', name);
@@ -1151,11 +1155,15 @@ describe('RunService', () => {
       }
       const router = new MethodRouter();
       registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      registerRunMethods(router, () => fixture.service);
       const { client, device: { deviceId }, close } = await openFileSession(fixture.store, { router, events: fixture.events });
       fixture.createConversation('a');
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message, hidden: false });
-      await until(fixture, stateIs(fixture, 'a', 'waiting', 'finished', 'failed'));
-      expect(runOf(fixture, 'a')).toMatchObject({ state: 'waiting' });
+      if (waits === undefined) {
+        await until(fixture, stateIs(fixture, 'a', 'waiting', 'finished', 'failed'));
+        expect(runOf(fixture, 'a')).toMatchObject({ state: 'waiting' });
+        // No event tells of a wait while another expert works.
+      } else await vi.waitFor(() => expect(pendingItems(fixture.store, runOf(fixture, 'a').id)).toHaveLength(waits), { timeout: 30_000, interval: 50 });
       const request = (requestId: string) => client.call('handoff.toDevice.request', { conversationId: 'a', deviceId, clientRequestId: requestId });
       return { fixture, client, deviceId, close, request, async move() {
         const ready = Promise.withResolvers<void>();
@@ -1228,6 +1236,119 @@ describe('RunService', () => {
       const task = await openTask('TASK_A', [DELEGATE], () => [FETCH('orders')], () => null);
       await expect(task.request(newRequestId())).rejects.toMatchObject({ code: RpcErrorCode.outcomeUnknown, message: getI18n().cloudRun.deviceOutcomeUnknown });
       expect(runOf(task.fixture, 'a')).toMatchObject({ state: 'waiting', waiting_for: 'outcome' });
+      await task.close();
+    }, 60_000);
+
+    const BATCH = { calls: [{ id: 'batch', name: 'run_agent_batch', input: { concurrency: 2, tasks: [
+      { agent_name: 'reader', task: 'Read the figures' }, { agent_name: 'checker', task: 'Check the figures' },
+    ] } }] };
+    type Task = Awaited<ReturnType<typeof openTask>>;
+    const waitsOf = ({ fixture }: Task) => pendingItems(fixture.store, runOf(fixture, 'a').id);
+    /** The experts whose steps wait for the person, in the order of their tasks. */
+    const waitingExperts = ({ fixture }: Task) => fixture.store.db.prepare("SELECT expert FROM approvals WHERE state = 'pending' ORDER BY expert")
+      .all().map(row => String(row.expert));
+    const stopExpert = ({ fixture, client }: Task, expert: string) => client.call('tasks.stopExpert',
+      { conversationId: 'a', runId: runOf(fixture, 'a').id, expert, clientRequestId: newRequestId() });
+    const allow = (task: Task) => {
+      const [{ id, revision }] = waitsOf(task);
+      task.fixture.service.decideApproval({ approvalId: id, revision, allow: true, deviceId: task.deviceId });
+    };
+    /** The sections of the two tasks in the result the task went on with. */
+    const sections = ({ fixture }: Task) => toolResults(fixture.model.calls.at(-1)!).run_agent_batch.split(/^### /mu).slice(1);
+    const interrupted = () => getI18n().toolResult.agent.stopReasonLabel.aborted;
+
+    it('stops one expert at work, and the other one and the task go on', async () => {
+      const held = heldAnswer();
+      const task = await openTask('TASK_A', [BATCH, 'Done.'], name => name === 'reader' ? [() => held.promise] : [{ calls: [RM] }, 'Checked.'], undefined, 1);
+      const { fixture } = task;
+      const [checker] = waitingExperts(task);
+      expect(checker).toMatch(/:1$/u);
+      expect(await stopExpert(task, checker.replace(/1$/u, '0'))).toMatchObject({ ok: true, stopped: true });
+      await until(fixture, stateIs(fixture, 'a', 'waiting', 'finished', 'failed'));
+      expect(waitingExperts(task)).toEqual([checker]);
+      allow(task);
+      await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+      expect(runOf(fixture, 'a').state).toBe('finished');
+      const [read, check] = sections(task);
+      expect(read).toContain(interrupted());
+      expect(check).toContain('Checked.');
+      expect(check).not.toContain(interrupted());
+      held.release('Late.');
+      await task.close();
+    }, 60_000);
+
+    it('stops one expert that waits for the person, and leaves the wait of the other one', async () => {
+      const task = await openTask('TASK_A', [BATCH, 'Done.'], () => [{ calls: [RM] }, 'Checked.']);
+      const { fixture } = task;
+      const [reader, checker] = waitingExperts(task);
+      const kept = waitsOf(task)[1];
+      expect(await stopExpert(task, reader)).toMatchObject({ stopped: true });
+      expect(waitingExperts(task)).toEqual([checker]);
+      await until(fixture, () => runOf(fixture, 'a').state !== 'waiting');
+      await until(fixture, stateIs(fixture, 'a', 'waiting', 'finished', 'failed'));
+      expect(waitsOf(task)).toMatchObject([{ id: kept.id, revision: kept.revision }]);
+      allow(task);
+      await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+      const [read, check] = sections(task);
+      expect(read).toContain(interrupted());
+      expect(check).toContain('Checked.');
+      expect(fixture.store.db.prepare('SELECT state FROM approvals WHERE expert = ?').get(reader)).toEqual({ state: 'denied' });
+      expect(await stopExpert(task, checker)).toMatchObject({ stopped: false });
+      await task.close();
+    }, 60_000);
+
+    it('keeps an expert stopped when the server restarts before it has ended', async () => {
+      const held = heldAnswer();
+      const task = await openTask('TASK_A', [BATCH, 'Done.'], name => name === 'reader' ? [() => held.promise, 'Read.'] : [{ calls: [RM] }, 'Checked.'], undefined, 1);
+      const { fixture } = task;
+      const [checker] = waitingExperts(task);
+      await stopExpert(task, checker.replace(/1$/u, '0'));
+      await fixture.restart();
+      await until(fixture, stateIs(fixture, 'a', 'waiting', 'finished', 'failed'));
+      allow(task);
+      await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+      const [read, check] = sections(task);
+      expect(read).toContain(interrupted());
+      expect(read).not.toContain('Read.');
+      expect(check).toContain('Checked.');
+      held.release('Late.');
+      await task.close();
+    }, 60_000);
+
+    it('tells the task that its only expert was stopped, and the task goes on', async () => {
+      const task = await openTask('TASK_A', [DELEGATE, 'Done.'], () => [{ calls: [RM] }, 'Read.']);
+      const { fixture } = task;
+      const [reader] = waitingExperts(task);
+      expect(reader).not.toContain(':');
+      await stopExpert(task, reader);
+      await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+      expect(runOf(fixture, 'a').state).toBe('finished');
+      const { agent } = getI18n().toolResult;
+      expect(toolResults(fixture.model.calls.at(-1)!).delegate_to_agent).toContain(format(agent.delegateStoppedNote, { reason: agent.stopReasonLabel.aborted }));
+      await task.close();
+    }, 60_000);
+
+    it('stops an expert whose step may have taken effect without asking about it any more', async () => {
+      const task = await openTask('TASK_A', [DELEGATE, 'Done.'], () => [FETCH('orders')], () => null);
+      const { fixture } = task;
+      const { expert } = fixture.store.db.prepare("SELECT expert FROM external_ops WHERE state = 'uncertain'").get()!;
+      await stopExpert(task, String(expert));
+      await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+      expect(runOf(fixture, 'a').state).toBe('finished');
+      expect(fixture.store.db.prepare('SELECT state, resolution FROM external_ops').get()).toEqual({ state: 'resolved', resolution: 'stop' });
+      await task.close();
+    }, 60_000);
+
+    it('refuses to stop an expert of a conversation that is moving to a computer', async () => {
+      const task = await openTask('TASK_A', [DELEGATE], () => [{ calls: [RM] }]);
+      const [reader] = waitingExperts(task);
+      const ready = Promise.withResolvers<void>();
+      const off = task.fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
+      const { id: runId } = runOf(task.fixture, 'a');
+      await task.request(newRequestId());
+      await ready.promise.finally(off);
+      await expect(task.client.call('tasks.stopExpert', { conversationId: 'a', runId, expert: reader, clientRequestId: newRequestId() }))
+        .rejects.toMatchObject({ code: RpcErrorCode.conversationBusy });
       await task.close();
     }, 60_000);
   });
@@ -1885,6 +2006,27 @@ describe('RunService', () => {
       await until(fixture, stateIs(fixture, 'a', 'finished'));
       expect(toolResults(fixture.model.calls[1]).ask_user_question).toContain('reports');
       expect(fixture.store.db.prepare('SELECT state FROM questions').all()).toEqual([{ state: 'answered' }]);
+    }, 60_000);
+
+    it('goes on after a question that was closed and one answered in the message field, and saves the answer with its step', async () => {
+      const ask = (id: string) => ({ calls: [{ id, name: 'ask_user_question', input: {
+        questions: [{ header: 'Scope', question: 'Which folder?', multiSelect: false, options: [{ label: 'reports' }, { label: 'drafts' }] }],
+      } }] });
+      const fixture = await open({ answer: script({ TASK_A: [ask('call-closed'), ask('call-written'), 'Done.'] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      const answers = [null, { chatReply: 'Use both' }];
+      for (const [index, answer] of answers.entries()) {
+        await until(fixture, () => pendingItems(fixture.store, runOf(fixture, 'a').id).length === 1 && fixture.model.calls.length === index + 1);
+        const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
+        fixture.service.answerQuestion({ questionId: item.id, revision: 0, answer, deviceId: 'laptop' });
+      }
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      const told = JSON.stringify(fixture.model.calls[2].messages);
+      expect(told).toContain('Use both');
+      expect(told).toContain('did not answer');
+      const saved = readFileSync(path.join(fixture.store.dataDir, 'conversations', 'a', 'messages.jsonl'), 'utf8');
+      expect(saved).toContain('"userQuestionAnswers":{"answers":[],"chatReply":"Use both"}');
     }, 60_000);
 
     it('ends a waiting run that the person stops, removes its continuation state and keeps the files it made', async () => {

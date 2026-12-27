@@ -153,11 +153,12 @@ export class RunStateStore {
     });
   }
 
-  /** Saves the next revision; a run that is not running or a revision other than the saved one is refused. */
+  /** Saves the next revision; a run that has ended or moved, or a revision other than the saved one, is refused. */
   save(conversationId: string, runId: string, expectedRevision: number, state: Record<string, unknown>): Promise<number> {
     return this.serialize(conversationId, async () => {
       const conflict = () => new WorkerRequestFailure(WORKER_ERROR_CODES.revisionConflict, 'Revision conflict');
-      const running = () => (this.store.db.prepare('SELECT state FROM runs WHERE id = ?').get(runId) as { state: string } | undefined)?.state === 'running';
+      // A run whose page waits for the person, or for a slot after that, saves what its other experts do.
+      const running = () => this.store.db.prepare("SELECT 1 FROM runs WHERE id = ? AND state IN ('running', 'waiting', 'queued')").get(runId) !== undefined;
       if (!running() || this.revision(runId) !== expectedRevision) throw conflict();
       const revision = expectedRevision + 1;
       const directory = conversationDirectory(this.store.dataDir, conversationId);

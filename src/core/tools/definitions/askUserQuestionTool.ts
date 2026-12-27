@@ -128,6 +128,7 @@ export const askUserQuestionTool: ToolDefinition = {
     if (result === null) {
       return t.cancelled;
     }
+    context?.reportMetadata?.({ userQuestionAnswers: result });
     // Written in the chat instead of chosen on the card: the text once, and
     // the model decides whether it answers the card or asks for something new.
     if (result.chatReply !== undefined) {

@@ -28,6 +28,7 @@ function setUp() {
         await round.change(record, { event: 'uploadBlocked', problem: 'tooManyUploads' });
         return true;
       }
+      if (op.kind === 'followUp') await round.prepareRun(op);
       const reply = await round.ask(op, op.method as 'tasks.stop');
       await round.conclude(reply.record, 'refusal' in reply ? { accepted: false, answer: { code: reply.refusal.code } }
         : { accepted: true, answer: reply.result, now: (reply.result as { now?: ReturnType<typeof nowOf> }).now });
@@ -46,13 +47,13 @@ function setUp() {
     /** While true, the application closes before the computer's own part of an answer. */
     interrupt: (value: boolean) => { interrupted = value; },
     sent: () => server.requests.map(({ method, params }) => [method, params.clientRequestId ?? params.beginRequestId ?? params.requestId]),
-    async connect() {
+    async connect(prepareRuns?: () => Promise<void>) {
       const client = new CloudClient({
         transport: desk.transport(server.transport), server: SERVER, appVersion: '1.0.0', platform: 'darwin',
         cursor: { load: () => null, save: () => {} }, onReset: () => {},
       });
       expect(await client.connect()).toBe('connected');
-      const round = new OperationRound(client, LINE, handlers);
+      const round = new OperationRound(client, LINE, handlers, prepareRuns);
       client.onStateChange(state => { if (state === 'disconnected') round.end(); });
       return round;
     },
@@ -173,6 +174,25 @@ describe('taking the records of this computer to their end', () => {
     expect(t.sent()).toEqual([['tasks.send', uuid(1)], ['inputs.revoke', uuid(2)]]);
     expect(t.ends).toMatchObject([{ op: { kind: 'revoke' }, target: { kind: 'followUp', state: 'asked' }, outcome: { accepted: true } }]);
     expect(t.desk.list()).toEqual([]);
+  });
+
+  it('does not send a message that was taken back while the lists of this computer were on their way', async () => {
+    const lists = Promise.withResolvers<void>();
+    t.desk.open(newOperation('followUp', 1));
+    t.server.answerWith(() => revoked);
+    const round = await t.connect(() => lists.promise);
+    await round.refresh();
+    // Longer than a request waits for its answer.
+    await settle(ANSWER_WAIT_MS + 1);
+    expect(t.sent()).toEqual([]);
+    t.desk.open(newOperation('revoke', 2, { targetOpId: uuid(101), then: 'return' }));
+    await round.refresh();
+    await settle();
+    // The person has the message back before the lists have arrived.
+    expect(t.desk.list()).toEqual([]);
+    lists.resolve();
+    await settle();
+    expect(t.sent()).toEqual([]);
   });
 
   it('takes a record back without a request when it never left, and opens what follows', async () => {

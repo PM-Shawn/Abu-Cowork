@@ -6,6 +6,7 @@ import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { getI18n } from '@/i18n';
 import type { ToolResult } from '@/types';
 import { invokeCloud } from './bridge';
+import { StepOutcomeUnknownError } from './client';
 
 type Params = z.output<typeof methods['localStep.run']['params']>;
 type Reply = z.output<typeof methods['localStep.run']['result']>;
@@ -54,6 +55,9 @@ export function createLocalStepExecutor(options: { serverId: string; deviceId: s
   interface Attempt {
     tool: string;
     digest: string;
+    number: number;
+    /** It ended, and nobody knows its result. */
+    unknown: boolean;
     controller: AbortController;
     reply: Promise<Reply>;
     completion: Promise<Reply>;
@@ -90,24 +94,30 @@ export function createLocalStepExecutor(options: { serverId: string; deviceId: s
     return new Promise<Reply>(resolve => { attempt.offer = resolve; });
   }
 
+  /** The saved reply of a step, or null when nothing here has started it. */
+  async function savedReply(identity: Record<string, unknown>): Promise<Reply | null> {
+    const saved = await record('localStep.lookup', identity).then(undefined, (error: unknown) => { throw new StepOutcomeUnknownError(error); });
+    return saved === null ? null : methods['localStep.run'].result.parse(saved);
+  }
+
   async function invoke(raw: Params): Promise<Reply> {
     const params = methods['localStep.run'].params.parse(raw);
-    const { conversationId, deviceId, tool, toolUseId, argsSha256, approved } = params;
+    const { conversationId, deviceId, tool, toolUseId, argsSha256, approved, attempt: number = 0 } = params;
     if (deviceId !== options.deviceId) throw new Error('This step belongs to another computer');
     const runId = params.runId ?? params.stepId;
-    const identity = { serverId: options.serverId, deviceId, conversationId, tool, toolUseId, argsSha256 };
+    const identity = { serverId: options.serverId, deviceId, conversationId, tool, toolUseId, argsSha256, attempt: number };
     const calls = runs.get(runId) ?? new Map<string, Attempt>();
     if (options.allowed() && !endedRuns.has(runId)) runs.set(runId, calls);
     if (await digestLocalStepInput(params.input) !== argsSha256) throw new Error('Device tool input digest mismatch');
     if (!options.allowed() || runs.get(runId) !== calls || endedRuns.has(runId)) {
-      const saved = await record('localStep.lookup', identity);
-      if (saved !== null) return methods['localStep.run'].result.parse(saved);
+      const saved = await savedReply(identity);
+      if (saved) return saved;
       if (endedRuns.has(runId)) throw new Error('This device step belongs to a run that has ended');
       return { deferred: true };
     }
     const key = JSON.stringify([conversationId, toolUseId]);
     const prior = calls.get(key);
-    if (prior && prior.tool === tool && prior.digest === argsSha256) {
+    if (prior && prior.tool === tool && prior.digest === argsSha256 && !(prior.unknown && number > prior.number)) {
       if (prior.answer && approved?.toolUseId === toolUseId && approved.argsSha256 === argsSha256) {
         // Enabling remote control trusts the paired server to verify the user's decision in its database.
         const answer = prior.answer;
@@ -121,11 +131,11 @@ export function createLocalStepExecutor(options: { serverId: string; deviceId: s
     const controller = new AbortController();
     let offer!: (value: Reply) => void;
     const offered = new Promise<Reply>(resolve => { offer = resolve; });
+    let started = false;
     const completion = (async (): Promise<Reply> => {
-      const saved = await record('localStep.lookup', identity);
-      if (saved !== null) return methods['localStep.run'].result.parse(saved);
+      const saved = await savedReply(identity);
+      if (saved) return saved;
       if (controller.signal.aborted || !options.allowed()) return { deferred: true };
-      let started = false;
       const result = await options.execute(params, async summary => {
         if (!options.allowed() || controller.signal.aborted) return false;
         const answer = new Promise<boolean>(resolve => { attempt.answer = resolve; });
@@ -133,17 +143,23 @@ export function createLocalStepExecutor(options: { serverId: string; deviceId: s
         return await answer && options.allowed() && !controller.signal.aborted;
       }, controller.signal, async () => {
         controller.signal.throwIfAborted();
-        await record('localStep.begin', identity);
         started = true;
+        await record('localStep.begin', identity);
       });
       const reply = methods['localStep.run'].result.parse({ result });
       if (controller.signal.aborted && !started) return { deferred: true };
       await record('localStep.complete', { ...identity, reply });
       return reply;
-    })();
+    })().then(undefined, async (error: unknown) => {
+      if (!started) throw error;
+      const { connectorCallAnswered } = await import('@/core/mcp/callOutcome');
+      if (error instanceof Error && connectorCallAnswered(error.cause)) throw error;
+      throw new StepOutcomeUnknownError(error);
+    });
     const attempt: Attempt = {
-      tool, digest: argsSha256, controller, reply: Promise.race([offered, completion]), offer, completion,
+      tool, digest: argsSha256, number, unknown: false, controller, reply: Promise.race([offered, completion]), offer, completion,
     };
+    void completion.then(reply => { attempt.unknown = !('result' in reply); }, () => { attempt.unknown = true; });
     calls.set(key, attempt);
     return attempt.reply;
   }

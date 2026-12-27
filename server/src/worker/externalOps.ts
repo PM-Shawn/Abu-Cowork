@@ -8,6 +8,7 @@ import { writeToolResultFile } from '@/core/session/sessionMemory';
 import { daemonMethods, WORKER_ERROR_CODES } from '@abu/protocol/worker';
 import { currentRuntimeHost } from '../../../sidecar/src/runtimeHostContext';
 import { isDaemonError, type DaemonChannel } from './daemonChannel';
+import { currentExpert } from './expertStops';
 import { enterWait } from './waits';
 
 /** One tool call whose effect leaves the task environment. */
@@ -73,7 +74,9 @@ export function finishedOperation(daemon: Pick<DaemonChannel, 'request'>, call: 
  */
 export async function runExternalOperation(daemon: Pick<DaemonChannel, 'request'>, call: ExternalCall,
   execute: () => Promise<ToolResult>, stated?: StatedResult): Promise<ToolResult> {
+  const expert = currentExpert()?.name;
   const params = daemonMethods['ops.begin'].params.safeParse({
+    ...(expert && { expert }),
     toolUseId: call.toolUseId, toolName: call.toolName, inputDigest: externalInputDigest(call.input), userText: describeExternalCall(call),
     ...(call.argumentsDigest ? { argumentsDigest: call.argumentsDigest } : {}),
   });

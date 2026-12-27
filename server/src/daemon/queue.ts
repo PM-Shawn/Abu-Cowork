@@ -38,6 +38,11 @@ export function activeConversationRun(store: Store, conversationId: string): Run
     .get(conversationId) as unknown as RunRow | undefined;
 }
 
+/** The experts of a run the person stopped, each as the worker names it. */
+export function stoppedExperts({ stopped_experts }: Pick<RunRow, 'stopped_experts'>): string[] {
+  return stopped_experts === null ? [] : JSON.parse(stopped_experts) as string[];
+}
+
 // One queue for the whole server (tech plan §14): runs start in `enqueued_seq` order
 // while a slot is free. Only a run whose worker is executing takes a slot; a run that
 // waits for the person and the subtasks a worker runs inside itself take none.

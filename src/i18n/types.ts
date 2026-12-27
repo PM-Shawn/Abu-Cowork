@@ -4389,10 +4389,8 @@ export interface TranslationDict {
     expandQuestion: string;
     collapsed: string;
     singleNavHint: string;
-    cloudSingleNavHint: string;
     singleChoiceKeys: string;
     multipleChoiceKeys: string;
-    cloudNavHint: string;
     /** Label prefix for the question line in the settled bubble */
     qLabel: string;
     /** Label prefix for the answer line in the settled bubble */

@@ -166,6 +166,8 @@ export interface ToolExecutionMetadata {
   httpFetchOutcome?: HttpFetchOutcome;
   /** The person resolved an uncertain external operation as completed. */
   userConfirmed?: true;
+  /** ask_user_question: what the person answered. */
+  userQuestionAnswers?: UserQuestionResult;
   /** The tool's own verdict on its result (MCP `isError`): true for a failure, false for a success. */
   resultIsError?: boolean;
 }

@@ -514,6 +514,58 @@ it('goes on with an expert whose approval was answered while the page of another
     expect(service.run(a).state).toBe('running');
   }));
 
+it('stops the expert whose page is with the person, and the run goes on with the worker', () =>
+  waitingBrowserService(async ({ store, service, workers, enqueue }) => {
+    const a = enqueue('a');
+    await vi.waitUntil(() => workers[0]);
+    await workers[0].started;
+    const { handler } = workers[0];
+    const page = handler.request('wait.enter', { kind: 'login', toolUseId: 'signin', expert: 'batch:0',
+      detail: { site: 'shop.example', origin: 'https://shop.example', targetId: 'page' } });
+    expect(service.run(a).state).toBe('waiting');
+    expect(service.stopExpert('a', a, 'batch:0', 'desk')).toBe(true);
+    await page;
+    expect(service.run(a).state).toBe('running');
+    expect(await handler.request('approvals.lookup', { toolUseId: 'signin' })).toMatchObject({ decision: 'deny' });
+    expect(store.db.prepare('SELECT stopped_experts FROM runs WHERE id = ?').get(a)).toEqual({ stopped_experts: '["batch:0"]' });
+    expect(workers).toHaveLength(1);
+  }));
+
+it('keeps the page of one expert with the person while another one that waits is stopped', () =>
+  waitingBrowserService(async ({ store, service, workers, enqueue, declineLogin }) => {
+    const a = enqueue('a');
+    await vi.waitUntil(() => workers[0]);
+    await workers[0].started;
+    const { handler } = workers[0];
+    const page = handler.request('wait.enter', { kind: 'login', toolUseId: 'signin', expert: 'batch:0',
+      detail: { site: 'shop.example', origin: 'https://shop.example', targetId: 'page' } });
+    await handler.request('wait.enter', { kind: 'approval', toolUseId: 'cleanup', expert: 'batch:1', detail: { command: 'rm -f note.txt' } });
+    service.stopExpert('a', a, 'batch:1', 'desk');
+    expect(service.run(a).state).toBe('waiting');
+    expect(pendingItems(store, a)).toMatchObject([{ kind: 'login' }]);
+    declineLogin();
+    await page;
+    await handler.request('run.settled', { stopReason: 'suspended', roundsUsed: 1 });
+    workers[0].exit();
+    await vi.waitUntil(() => workers[1]);
+    await workers[1].started;
+    expect(service.run(a).state).toBe('running');
+  }));
+
+it('shows no page of an expert the person has stopped', () =>
+  waitingBrowserService(async ({ store, service, workers, enqueue }) => {
+    const a = enqueue('a');
+    await vi.waitUntil(() => workers[0]);
+    await workers[0].started;
+    const { handler } = workers[0];
+    service.stopExpert('a', a, 'batch:0', 'desk');
+    await handler.request('wait.enter', { kind: 'login', toolUseId: 'signin', expert: 'batch:0',
+      detail: { site: 'shop.example', origin: 'https://shop.example', targetId: 'page' } });
+    expect(service.run(a).state).toBe('running');
+    expect(pendingItems(store, a)).toEqual([]);
+    expect(await handler.request('approvals.lookup', { toolUseId: 'signin' })).toMatchObject({ decision: 'deny' });
+  }));
+
 it('moves a conversation whose page waits for the person once the other experts are at rest', () =>
   withBrowserHandoff(async ({ store, service, workers, enqueue, enterLogin }, move) => {
     const a = enqueue('a');

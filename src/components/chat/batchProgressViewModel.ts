@@ -4,7 +4,7 @@ import type { TranslationDict } from '@/i18n';
 import { format } from '@/i18n';
 import type { BatchIdentity, BatchTaskTerminalStatus, Message, ToolCall } from '@/types';
 import type { ExecutionStepSnapshot } from '@/types/execution';
-import { clampConcurrency } from '@/core/agent/agentBatch';
+import { cloudTaskStatuses } from '@/core/agent/agentBatch';
 
 export type BatchMemberStep = Pick<ExecutionStepSnapshot, 'batchTask' | 'toolName'>;
 
@@ -230,11 +230,11 @@ export function rowsFromCloudBatch(
   t: TranslationDict,
 ): BatchTaskRow[] {
   const rows = rowsFromPersistedSummary(identity, toolCall, t) ?? rowsFromUnknown(toolCall, t);
-  let free = clampConcurrency(toolCall.input?.concurrency);
-  return rows.map((row) => {
+  const ended = new Map(normalizeBatchTerminalSummary(toolCall.batchTerminalSummary, identity)?.tasks.map((task) => [task.taskIndex, task.status]));
+  const statuses = cloudTaskStatuses(rows.map((row) => ended.get(row.taskIndex)), toolCall.input?.concurrency);
+  return rows.map((row, index) => {
     const own = steps.filter((step) => step.batchTask?.index === row.taskIndex);
-    const status = row.status !== 'unknown' ? row.status : free-- > 0 ? 'running' : 'queued';
-    return { ...row, status, isLive: true, toolCallCount: own.length, lastToolName: own.at(-1)?.toolName };
+    return { ...row, status: statuses[index], isLive: true, toolCallCount: own.length, lastToolName: own.at(-1)?.toolName };
   });
 }
 

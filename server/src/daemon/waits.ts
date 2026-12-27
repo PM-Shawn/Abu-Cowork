@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isBrowserToolName } from '@/core/permissions/browserToolPolicy';
-import { RpcErrorCode } from '@abu/protocol';
+import { RpcErrorCode, type methods } from '@abu/protocol';
 import { WORKER_ERROR_CODES, type WaitKind } from '@abu/protocol/worker';
-import type { JSONType } from 'zod';
+import type { JSONType, z } from 'zod';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 import { WorkerRequestFailure } from './workerProcess';
@@ -93,9 +93,10 @@ function keepPending(store: Store, table: 'approvals' | 'questions', runId: stri
  * A changed request gets a new id so a reply to the old display cannot settle it.
  * An outcome wait turns the tool use's started operation into an uncertain one. A step
  * on a computer removes its started operation: the request never reached the computer,
- * so it runs once the computer can take it.
+ * so it runs once the computer can take it. An operation started before keeps its row,
+ * because the computer tells its attempts apart by a revision that only grows.
  */
-export function enterWait(store: Store, input: { runId: string; conversationId: string; kind: WaitKind; toolUseId: string; detail: Record<string, unknown> }): void {
+export function enterWait(store: Store, input: { runId: string; conversationId: string; kind: WaitKind; toolUseId: string; detail: Record<string, unknown>; expert?: string }): void {
   const now = store.now();
   store.transaction(() => {
     if (input.kind === 'outcome') {
@@ -104,17 +105,20 @@ export function enterWait(store: Store, input: { runId: string; conversationId: 
       if (changed.changes === 0) throw new WorkerRequestFailure(-32602, 'No started operation for this outcome');
     } else if (input.kind === 'question') {
       if (!keepPending(store, 'questions', input.runId, input.toolUseId, input.detail)) {
-        store.db.prepare(`INSERT INTO questions (id, run_id, conversation_id, tool_use_id, prompt, revision, state, created_at)
-          VALUES (?, ?, ?, ?, ?, 0, 'pending', ?)`).run(randomUUID(), input.runId, input.conversationId, input.toolUseId, JSON.stringify(input.detail), now);
+        store.db.prepare(`INSERT INTO questions (id, run_id, conversation_id, tool_use_id, expert, prompt, revision, state, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, 0, 'pending', ?)`).run(randomUUID(), input.runId, input.conversationId, input.toolUseId, input.expert ?? null,
+          JSON.stringify(input.detail), now);
       }
     } else {
       if (input.kind === 'localStep' || (input.kind === 'approval' && input.detail.deviceId && input.detail.argsSha256)) {
-        store.db.prepare("DELETE FROM external_ops WHERE run_id = ? AND tool_use_id = ? AND state = 'started'").run(input.runId, input.toolUseId);
+        store.db.prepare("DELETE FROM external_ops WHERE run_id = ? AND tool_use_id = ? AND state = 'started' AND revision = 0").run(input.runId, input.toolUseId);
+        store.db.prepare(`UPDATE external_ops SET state = 'resolved', resolution = 'retry', revision = revision + 1
+          WHERE run_id = ? AND tool_use_id = ? AND state = 'started'`).run(input.runId, input.toolUseId);
       }
       const detail = { ...input.detail, kind: input.kind };
       if (!keepPending(store, 'approvals', input.runId, input.toolUseId, detail)) {
-        store.db.prepare(`INSERT INTO approvals (id, run_id, conversation_id, tool_use_id, summary, detail, revision, state, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, 0, 'pending', ?)`).run(randomUUID(), input.runId, input.conversationId, input.toolUseId,
+        store.db.prepare(`INSERT INTO approvals (id, run_id, conversation_id, tool_use_id, expert, summary, detail, revision, state, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?)`).run(randomUUID(), input.runId, input.conversationId, input.toolUseId, input.expert ?? null,
           waitSummary(input.kind, input.detail), JSON.stringify(detail), now);
       }
     }
@@ -137,11 +141,12 @@ export function lookupApproval(store: Store, runId: string, toolUseId: string, c
   return { decision: row.state === 'allowed' ? 'allow' : 'deny' };
 }
 
-export function lookupAnswers(store: Store, runId: string, toolUseId: string, call: Record<string, unknown>): { answers: unknown[] } | null {
+export function lookupAnswers(store: Store, runId: string, toolUseId: string, call: Record<string, unknown>): { answers: unknown[] | null; chatReply?: string } | null {
   const row = store.db.prepare(`SELECT state, prompt, answer FROM questions WHERE run_id = ? AND tool_use_id = ?
     ORDER BY rowid DESC LIMIT 1`).get(runId, toolUseId) as { state: string; prompt: string; answer: string } | undefined;
   if (row?.state !== 'answered' || !matchesCall(toolUseId, JSON.parse(row.prompt), call)) return null;
-  return { answers: JSON.parse(row.answer) as unknown[] };
+  const answer = JSON.parse(row.answer) as unknown[] | { chatReply: string } | null;
+  return answer && !Array.isArray(answer) ? { answers: [], ...answer } : { answers: answer };
 }
 
 /** Everything the run waits on, oldest first. */
@@ -250,11 +255,23 @@ function answersFor(prompt: Record<string, unknown>, answer: string): Array<{ he
   return questions.map((item, index) => ({ ...item, selected: selected[index] as string[] }));
 }
 
-export function answerQuestion(store: Store, input: { questionId: string; revision: number; answer: string; deviceId: string | null }): { runId: string; conversationId: string } {
+export type QuestionReply = z.output<(typeof methods)['questions.answer']['params']>['answer'];
+
+/** What is kept of a reply: the choices, the words written in the message field, or null for a closed question. */
+function answerOf(prompt: Record<string, unknown>, reply: QuestionReply) {
+  if (reply === null) return null;
+  if (typeof reply === 'string') return answersFor(prompt, reply);
+  if ((prompt.payload as { confirm?: unknown } | undefined)?.confirm) {
+    throw new RpcFailure(RpcErrorCode.invalidParams, 'A plan is approved or refused by its own choices');
+  }
+  return reply;
+}
+
+export function answerQuestion(store: Store, input: { questionId: string; revision: number; answer: QuestionReply; deviceId: string | null }): { runId: string; conversationId: string } {
   return store.transaction(() => {
     const row = store.db.prepare('SELECT prompt FROM questions WHERE id = ?').get(input.questionId) as { prompt: string } | undefined;
     if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Question not found');
-    const answers = answersFor(JSON.parse(row.prompt) as Record<string, unknown>, input.answer);
+    const answers = answerOf(JSON.parse(row.prompt) as Record<string, unknown>, input.answer);
     const changed = store.db.prepare(`UPDATE questions SET state = 'answered', answer = ?, revision = revision + 1, answered_by = ?, answered_at = ?
       WHERE id = ? AND revision = ? AND state = 'pending'`).run(JSON.stringify(answers), input.deviceId, store.now(), input.questionId, input.revision);
     if (changed.changes === 0) settleFailure(store, 'questions', input.questionId, 'Question');
@@ -279,21 +296,36 @@ export function cancelPending(store: Store, runId: string): void {
 }
 
 /**
+ * Ends what an expert the person stopped waits for: its approvals are refused and its questions and uncertain outcomes
+ * closed. Returns the approvals; `undefined` when it waited for nothing.
+ */
+export function refuseExpertWaits(store: Store, runId: string, expert: string, deviceId: string | null): { id: string; toolUseId: string }[] | undefined {
+  const approvals = store.db.prepare(`UPDATE approvals SET state = 'denied', revision = revision + 1, decided_by = ?, decided_at = ?
+    WHERE run_id = ? AND expert = ? AND state = 'pending' RETURNING id, tool_use_id`).all(deviceId, store.now(), runId, expert)
+    .map(row => ({ id: String(row.id), toolUseId: String(row.tool_use_id) }));
+  const questions = store.db.prepare(`UPDATE questions SET state = 'cancelled', revision = revision + 1
+    WHERE run_id = ? AND expert = ? AND state = 'pending'`).run(runId, expert);
+  const outcomes = store.db.prepare(`UPDATE external_ops SET state = 'resolved', resolution = 'stop', revision = revision + 1
+    WHERE run_id = ? AND expert = ? AND state = 'uncertain'`).run(runId, expert);
+  return approvals.length || questions.changes || outcomes.changes ? approvals : undefined;
+}
+
+/**
  * `ops.begin`: a completed operation hands back its result, one the person confirmed hands
  * back `confirmedText` (worded in the language the resumed run has), one the person chose
  * to run again starts over, and one nobody decided is refused.
  */
 export function beginOperation(store: Store, input: {
   runId: string; conversationId: string; toolUseId: string; toolName: string; inputDigest: string; argumentsDigest?: string; userText: string;
-  confirmedText: string;
+  confirmedText: string; expert?: string;
 }): { kind: 'execute'; opId: string } | { kind: 'completed' } & FinishedOperation {
   return store.transaction(() => {
     const row = store.db.prepare('SELECT * FROM external_ops WHERE tool_use_id = ?').get(input.toolUseId) as unknown as OpRow | undefined;
     if (!row) {
       const opId = randomUUID();
-      store.db.prepare(`INSERT INTO external_ops (id, run_id, conversation_id, tool_use_id, tool_name, input_digest, arguments_digest, user_text, state, revision, started_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'started', 0, ?)`).run(opId, input.runId, input.conversationId, input.toolUseId, input.toolName, input.inputDigest,
-        input.argumentsDigest ?? null, input.userText, store.now());
+      store.db.prepare(`INSERT INTO external_ops (id, run_id, conversation_id, tool_use_id, expert, tool_name, input_digest, arguments_digest, user_text, state, revision, started_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'started', 0, ?)`).run(opId, input.runId, input.conversationId, input.toolUseId, input.expert ?? null, input.toolName,
+        input.inputDigest, input.argumentsDigest ?? null, input.userText, store.now());
       return { kind: 'execute', opId };
     }
     if (row.run_id !== input.runId || row.conversation_id !== input.conversationId || row.tool_name !== input.toolName || row.input_digest !== input.inputDigest) {

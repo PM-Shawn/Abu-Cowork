@@ -19,7 +19,7 @@ import { Conclusion, UnrecordedAnswer } from './commandAnswers';
 import { recordedCommand } from './conversationLog';
 import { refusalCodeOf, type CommandTarget } from './deviceCommands';
 import { conversationNow, isDeleted, locationRevision } from './conversationNow';
-import { isStoppingWork } from './queue';
+import { isStoppingWork, stoppedExperts } from './queue';
 import type { RunService } from './runs';
 import { conversationDirectory, makeDirectory, RUN_STATE_FILENAME } from './runState';
 import { unsavedInput } from './startFile';
@@ -112,7 +112,7 @@ export function conversationBundle(store: Store, service: RunService, id: string
   const active = service.activeRun(id);
   const progress = preparing && active ? read(dir, RUN_STATE_FILENAME) : null;
   const step = active && progress
-    ? portableStep(store, { conversationId: id, runId: active.id }, (JSON.parse(progress) as { state: Parameters<typeof portableStep>[2] }).state, currentLedger)
+    ? portableStep(store, { conversationId: id, runId: active.id, stopped: stoppedExperts(active) },(JSON.parse(progress) as { state: Parameters<typeof portableStep>[2] }).state, currentLedger)
     : undefined;
   const held = store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(heldRunKey(id));
   const ledger = step?.ledger ?? (preparing && !active && !held ? endedLedger(store, currentLedger) : currentLedger);

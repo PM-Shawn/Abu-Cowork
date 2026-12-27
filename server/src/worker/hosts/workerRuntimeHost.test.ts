@@ -23,6 +23,7 @@ import { createLibrary } from '../../daemon/library';
 import { createEventLog } from '../../link/events';
 import { TransferRegistry } from '../../link/transfers';
 import { daemonMethods } from '@abu/protocol/worker';
+import { createExpertStops } from '../expertStops';
 import { createBrowserTakeover } from './browserTakeover';
 import { createNodeSecretRedactor } from './nodeSecretRedactor';
 import * as workerResourceFs from './workerResourceFs';
@@ -189,6 +190,7 @@ describe('workerRuntimeHost goal synchronization', () => {
         log: () => {},
         handoffRequested: () => false,
         browserTakeover: createBrowserTakeover(daemon as never, new AbortController().signal),
+        expertStops: createExpertStops(),
       });
       expect(capturedGoals[0]?.objective).toBe('EDITED_OBJECTIVE');
       expect(capturedGoals[0]?.revision).toBe(2);
@@ -218,6 +220,7 @@ describe('workerRuntimeHost goal synchronization', () => {
         log: () => {},
         handoffRequested: () => false,
         browserTakeover: createBrowserTakeover(daemon as never, new AbortController().signal),
+        expertStops: createExpertStops(),
       });
       expect(capturedGoals[1]).toBeUndefined();
     } finally {
@@ -555,6 +558,7 @@ describe('workerRuntimeHost goal synchronization', () => {
         log: () => {},
         handoffRequested: () => false,
         browserTakeover: createBrowserTakeover(daemon as never, new AbortController().signal),
+        expertStops: createExpertStops(),
       });
 
       const params = startAgent.mock.calls[0][0] as AgentRunParams;

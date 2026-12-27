@@ -15,6 +15,7 @@ import {
 import { decodeRpcLine, flushAndExit, writeLine, RpcError } from '../../../sidecar/src/protocol';
 import { createSettingsMirror } from '../../../sidecar/src/settingsMirrorInstance';
 import { createDaemonChannel } from './daemonChannel';
+import { createExpertStops } from './expertStops';
 import { workerOutput } from './workerOutput';
 import { createNodeSecretRedactor } from './hosts/nodeSecretRedactor';
 import { WorkerOutput } from './hosts/liveOutput';
@@ -68,6 +69,7 @@ let latestGoalUpdate: { goalState: GoalState | null } | undefined;
 let current: SettingsState | undefined;
 let locale: SupportedLocale | undefined;
 let start: WorkerStartParams | undefined;
+let expertStops = createExpertStops();
 let permissionMode: PermissionMode | undefined;
 let output: WorkerOutput | undefined;
 let settled = false;
@@ -126,7 +128,7 @@ async function execute(params: WorkerStartParams, output: WorkerOutput): Promise
   await fs.mkdir(directories.tempDir, { recursive: true });
   const outcome = await runWorkerAttempt({
     start: params, output, settings, locale: locale!, directories, daemon, redactor, signal: lifetime.signal, log,
-    handoffRequested: () => handoffRequested, permissionMode: () => permissionMode!, browserTakeover,
+    handoffRequested: () => handoffRequested, permissionMode: () => permissionMode!, browserTakeover, expertStops,
     onGoalUpdate: (listener) => {
       goalListeners.add(listener);
       if (latestGoalUpdate) listener(latestGoalUpdate.goalState);
@@ -154,6 +156,7 @@ async function dispatch(method: string, raw: unknown): Promise<unknown> {
       if (!current) throw new RpcError(-32602, 'Settings must arrive before the run starts');
       start = params as unknown as WorkerStartParams;
       permissionMode = start.permissionMode;
+      expertStops = createExpertStops(start.stoppedExperts);
       output = new WorkerOutput(start.conversationId, start.runId, event => daemon.notify('run.output', event));
       execution = execute(start, output).then(undefined, (error: unknown) => log('[worker] run could not settle', error));
       void execution.then(() => {
@@ -174,6 +177,10 @@ async function dispatch(method: string, raw: unknown): Promise<unknown> {
     case 'worker.abort':
       if (!start || params.runId !== start.runId) throw new RpcError(-32602, 'Request belongs to another run');
       lifetime.abort(new Error('The run was stopped'));
+      return { ok: true };
+    case 'worker.stopExpert':
+      if (!start || params.runId !== start.runId) throw new RpcError(-32602, 'Request belongs to another run');
+      expertStops.stop(params.expert as string);
       return { ok: true };
     case 'worker.browser.open': return browserTakeover.open(parsed as Parameters<typeof browserTakeover.open>[0]);
     case 'worker.browser.serve': return browserTakeover.serve(parsed as Parameters<typeof browserTakeover.serve>[0]);

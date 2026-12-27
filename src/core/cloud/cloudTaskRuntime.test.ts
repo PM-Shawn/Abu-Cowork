@@ -2100,6 +2100,36 @@ describe('cloud task runtime', () => {
       expect(asked).toEqual(['results.changes', 'results.changes', 'results.applied']);
     });
 
+    it.each(['finished', 'stopped', 'failed'])('writes the files of a run that ended %s into the folder at once', async (state) => {
+      useCloudTaskStore.getState().link('local-1', 'cloud-1', 's1');
+      installHost({
+        'upload.list': () => [], 'operations.list': () => [], 'writeBack.list': () => [], 'writeBack.folder': () => null,
+        'writeBack.save': () => null, 'writeBack.forget': () => null,
+        'writeBack.inspect': () => ({ rootExists: true, rootIdentity: { device: '1', inode: '2' }, files: {} }),
+      });
+      const { connection, emit } = fakeConnection(async (method) => {
+        if (method === 'conversations.list') {
+          return {
+            items: [{
+              id: 'cloud-1', title: '云端任务', location: 'cloud', status: 'running', updatedAt: 1,
+              workspaceKind: 'upload', origin: { deviceId: 'd1', path: '/Users/demo/reports' }, writeBackPending: false,
+            }],
+          };
+        }
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method === 'results.changes') return { revision: 1, runIds: ['run-1'], changes: [], excluded: [] };
+        if (method === 'results.applied') return { ok: true };
+        throw new Error(`unexpected ${method}`);
+      });
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      await vi.waitFor(() => expect(useCloudTaskStore.getState().conversations['cloud-1']?.status).toBe('running'));
+      const asked = () => vi.mocked(connection.call).mock.calls.filter(([method]) => method === 'results.changes').length;
+      expect(asked()).toBe(0);
+      emit({ seq: 2, type: 'run.state', conversationId: 'cloud-1', payload: { conversationId: 'cloud-1', runId: 'run-1', state } });
+      await vi.waitFor(() => expect(asked()).toBe(1));
+      stop();
+    });
+
     it('writes back a finished task as a turn of the local conversation', async () => {
       useCloudTaskStore.getState().link('local-1', 'cloud-1', 's1');
       const saved: unknown[] = [];

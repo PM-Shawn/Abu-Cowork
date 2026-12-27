@@ -2,8 +2,9 @@
 /// <reference types="@testing-library/jest-dom" />
 import { act, cleanup, fireEvent, render as renderBare, screen } from '@testing-library/react';
 import type { ComponentProps, ReactElement } from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { initLanguage } from '@/i18n';
+import { showCloudRun } from '@/test/cloudRun';
 import { useChatStore } from '@/stores/chatStore';
 import { useTeamStore } from '@/stores/teamStore';
 import { usePreviewStore } from '@/stores/previewStore';
@@ -72,6 +73,20 @@ describe('TeamMemberBar', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
     expect(toggle).not.toHaveAttribute('title');
     expect(toggle.querySelector('svg.lucide-chevron-up')).not.toBeNull();
+  });
+
+  it('marks a member that works in the cloud, and stops it alone', async () => {
+    const cloud = showCloudRun('c1', [{ id: 'a1', role: 'assistant', content: '', loopId: 'run-1', timestamp: 3, toolCalls: [
+      { id: 'tc-batch', name: 'run_agent_batch', input: { tasks: [{ agent_name: 'zz取数员', task: '取数' }] } },
+    ] }], { teamId: 't1' });
+    onTestFinished(() => cloud.close());
+    cloud.call.mockResolvedValue({ ok: true, stopped: true });
+    render(<TeamMemberBar conversationId="c1" />);
+    expect(screen.getByRole('button', { name: 'zz取数员' })).toHaveAttribute('data-status', 'running');
+    const stop = screen.getByRole('button', { name: '停止 zz取数员 这次的活' });
+    expect(stop).toHaveTextContent('停止 zz取数员');
+    await act(async () => { fireEvent.click(stop); });
+    expect(cloud.call).toHaveBeenCalledExactlyOnceWith('tasks.stopExpert', expect.objectContaining({ runId: 'run-1', expert: 'tc-batch:0' }));
   });
 
   it('does not re-render the collapse control while the conversation streams', () => {

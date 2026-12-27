@@ -420,7 +420,7 @@ test.describe('approvals on this computer and in the cloud', () => {
       await expect(dock).toBeVisible({ timeout });
       await expect(dock).toContainText('2. 删除旧的说明');
       await expect(dock.getByRole('button', { name: /批准执行/ })).toBeEnabled({ timeout });
-      const asked = [await dock.getByRole('paragraph').first().innerText(), ...await dock.getByRole('button', { name: /批准|拒绝|其他|跳过|确认/ }).allInnerTexts()];
+      const asked = [await dock.ariaSnapshot()];
       expect(fs.readFileSync(path.join(folder, '说明.txt'), 'utf8')).toBe('旧的说明');
       await answer(dock, /批准执行/);
       const next = page.getByRole('group', { name: '新的说明写给谁？' });
@@ -431,6 +431,7 @@ test.describe('approvals on this computer and in the cloud', () => {
       await expect(progress).toContainText('删除旧的说明', { timeout });
       const steps = await progress.ariaSnapshot();
       await expect(next.getByRole('button', { name: /同事/ })).toBeEnabled({ timeout });
+      asked.push(await next.ariaSnapshot());
       await answer(next, /同事/);
       await expect(transcript.getByText('说明写好了。')).toBeVisible({ timeout });
       await expect(dock).toHaveCount(0);
@@ -452,6 +453,64 @@ test.describe('approvals on this computer and in the cloud', () => {
     await expect(transcript.getByText('说明写好了。')).toBeVisible({ timeout });
     expect(fs.readFileSync(path.join(folder, '说明.txt'), 'utf8')).toBe('旧的说明');
   });
+});
+
+test('a question can be closed, or answered in the message field, the same way in both places', async () => {
+  test.setTimeout(300_000);
+  const root = createElectronDataRoot();
+  const server = new CloudServer(root.rootDir, { port: 27926 });
+  const asking = '先问两次再写';
+  const ask = (text: string) => ({ tool: 'ask_user_question', input: {
+    questions: [{ header: '范围', question: text, multiSelect: false, options: [{ label: '同事' }, { label: '客户' }] }],
+  } });
+  const model = await startOpenAiMock(cloudTaskModel({ [asking]: [ask('写给谁？'), ask('写多长？'), { reply: '两个问题都处理了。' }] }));
+  let desktop: Desktop | undefined;
+  try {
+    await server.start();
+    desktop = await openAbu(root);
+    const { page } = desktop;
+    await configureLocalMockProvider(page, model.baseUrl, { supportsTools: true, permissionMode: 'standard' });
+    await pairAndCarry(page, server);
+    const transcript = page.locator('[data-chat-scroll-content]');
+    const exercise = async (location: '云端' | '这台电脑') => {
+      await startNewTask(page);
+      await chooseRunLocation(page, location);
+      await sendMessage(page, asking);
+      const first = page.getByRole('group', { name: '写给谁？' });
+      const close = first.getByRole('button', { name: '关闭', exact: true });
+      await expect(close).toBeEnabled({ timeout });
+      const cards = [await first.ariaSnapshot()];
+      await pressWhenSettled(close);
+      const second = page.getByRole('group', { name: '写多长？' });
+      await expect(second.getByRole('button', { name: /同事/ })).toBeEnabled({ timeout });
+      await expect(first).toHaveCount(0);
+      await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+      const composer = page.locator('[data-chat-composer]');
+      await composer.fill('一页就够');
+      await composer.press('Enter');
+      await expect(second).toHaveCount(0, { timeout });
+      await expect(composer).toHaveValue('');
+      await expect(transcript.getByText('两个问题都处理了。')).toBeVisible({ timeout });
+      await expect(page.locator('[data-delivery]')).toHaveCount(0);
+      // The steps of a turn that has ended are folded.
+      const work = transcript.getByRole('button', { name: /^用时/ });
+      await expect(work).toHaveAttribute('aria-expanded', 'false', { timeout });
+      await work.click();
+      cards.push(await transcript.getByText('你在对话里回复了', { exact: true }).locator('xpath=../..').innerText());
+      return cards;
+    };
+    const local = await exercise('这台电脑');
+    expect(local[1]).toContain('一页就够');
+    expect(await exercise('云端')).toEqual(local);
+    expect(server.query('SELECT state, answer FROM questions ORDER BY rowid')).toEqual([
+      { state: 'answered', answer: 'null' }, { state: 'answered', answer: JSON.stringify({ chatReply: '一页就够' }) },
+    ]);
+  } finally {
+    if (desktop) await closeAbuElectron(desktop.app);
+    await server.stop();
+    await model.close();
+    removeElectronDataRoot(root);
+  }
 });
 
 test('streams one reply across reconnect, conversation changes and relaunch with the same steps and files', async () => {

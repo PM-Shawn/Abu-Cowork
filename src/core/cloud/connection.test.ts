@@ -11,7 +11,7 @@ import hello from '../../../protocol/fixtures/v2/session.hello.response.json';
 import { RpcErrorCode } from '@abu/protocol';
 import { getLanguageSetting, setLanguage } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
-import { CloudConnection, RECONNECT_DELAYS_MS, type CloudConnectionDeps } from './connection';
+import { CloudConnection, PREPARE_WAIT_MS, RECONNECT_DELAYS_MS, type CloudConnectionDeps } from './connection';
 
 const SERVER: PairedServer = { deviceId: 'd1', serverId: 's1', serverName: 'Office', serverEndpointId: 'e1', ownAddress: '127.0.0.1' };
 
@@ -162,6 +162,17 @@ describe('CloudConnection', () => {
 
         stopPreparing();
         await expect(send(connection)).resolves.toEqual({ ok: true });
+      } finally { connection.stop(); }
+    });
+
+    it('sends the message with what the server has when the preparation takes too long', async () => {
+      const { server, connection } = await open();
+      try {
+        const sending = send(connection);
+        await vi.advanceTimersByTimeAsync(PREPARE_WAIT_MS - 1);
+        expect(server.sent('tasks.send')).toHaveLength(0);
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(sending).resolves.toEqual({ ok: true });
       } finally { connection.stop(); }
     });
 

@@ -7,6 +7,12 @@ All notable changes to Abu are documented here. Format based on [Keep a Changelo
 > [`CHANGELOG.zh-CN.md`](./CHANGELOG.zh-CN.md); keep both in sync per release (see
 > `RELEASING.md`). Entries before v0.31.0 predate this split and remain bilingual.
 
+## Unreleased
+
+### Fixes
+
+- **Abu appears in screenshots and screen sharing on every supported Windows version.** The main window used the system's capture protection from startup, and kept it wherever Windows could not exclude one window from a single capture. Abu now applies that protection only for the moment Computer Use takes its own screenshot on those systems.
+
 ## v0.62.0 · 2026-11-29
 
 ### Features

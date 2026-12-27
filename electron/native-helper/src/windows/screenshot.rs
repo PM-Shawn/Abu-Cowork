@@ -169,18 +169,24 @@ fn wgc_sessions() -> &'static Mutex<HashMap<String, WgcMonitorSession>> {
 /// thread per session receives continuously and keeps only the newest frame,
 /// so the pool never stalls and a static screen's last change is what a
 /// capture returns.
+///
+/// `fresh_frame` starts a new session, whose first frame is composed after this
+/// call. The host asks for it when it has just hidden Abu's window from
+/// capture: the running session's newest frame may still show that window.
 fn capture_next_monitor_frame(
     monitor: &Monitor,
     monitor_id: &str,
     input_epoch: u64,
+    fresh_frame: bool,
 ) -> Result<RgbaImage, HelperError> {
     let (latest, disconnected) = {
         let mut sessions = wgc_sessions()
             .lock()
             .map_err(|_| HelperError::preflight("WGC session cache is unavailable"))?;
-        if sessions
-            .get(monitor_id)
-            .is_some_and(|session| session.disconnected.load(Ordering::Acquire))
+        if fresh_frame
+            || sessions
+                .get(monitor_id)
+                .is_some_and(|session| session.disconnected.load(Ordering::Acquire))
         {
             sessions.remove(monitor_id);
         }
@@ -332,6 +338,7 @@ pub fn capture_screen_state_impl(
     expected_process_id: Option<u32>,
     expected_window_id: Option<String>,
     excluded_window_id: Option<String>,
+    fresh_frame: bool,
 ) -> Result<ScreenshotResult, HelperError> {
     if !super::interaction::input_monitoring_ready() {
         return Err(HelperError::not_executed("input-lease", "physical input monitoring is unavailable; capture is blocked"));
@@ -401,7 +408,7 @@ pub fn capture_screen_state_impl(
     let mut image = if let Some(hwnd) = excluded_hwnd {
         super::capture_session::capture_excluding(&monitor, hwnd.0 as usize as u64, input_epoch)?
     } else {
-        capture_next_monitor_frame(&monitor, &monitor_id, input_epoch)?
+        capture_next_monitor_frame(&monitor, &monitor_id, input_epoch, fresh_frame)?
     };
     if input_epoch != super::interaction::input_epoch() {
         return Err(HelperError::observe_again("physical-input", "physical user input occurred during capture; observe again"));

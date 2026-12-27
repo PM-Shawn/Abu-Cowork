@@ -946,7 +946,8 @@ async function executeScreenshot(
 
   if (excludeId != null || isWindows()) {
     // macOS uses explicit CGWindow exclusion. Windows excludes the main
-    // window in the capture session when supported; older systems use WDA.
+    // window in the capture session when supported; other systems protect the
+    // window only while the capture is in flight (electron/mainWindowCapture.cjs).
     return captureWithExclusion(
       excludeId ?? 0, input, workspacePath, elements, invocation, runKey, binding,
     );

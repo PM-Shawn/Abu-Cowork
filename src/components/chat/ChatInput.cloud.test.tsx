@@ -55,7 +55,7 @@ describe('ChatInput cloud workspace bar', () => {
     usePermissionStore.getState().grantPermission('/Users/demo/big-folder', ['read', 'write', 'execute'], 'always');
     useSettingsStore.setState({ permissionMode: 'smart' });
     useRunLocationStore.setState({ lastRunLocation: DEFAULT_RUN_LOCATION });
-    useCloudTaskStore.setState({ sends: {}, links: {}, uploadRequests: {} });
+    useCloudTaskStore.setState({ sends: {}, links: {} });
     useCloudTaskStore.getState().setCloudFolders([
       { id: 'cf-1', name: '每周资料', createdAt: 1_796_860_800_000 },
     ]);
@@ -64,7 +64,7 @@ describe('ChatInput cloud workspace bar', () => {
   afterEach(() => {
     cleanup();
     delete (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__;
-    useCloudTaskStore.setState({ sends: {}, links: {}, uploadRequests: {}, cloudFolders: [] });
+    useCloudTaskStore.setState({ sends: {}, links: {}, cloudFolders: [] });
     setLanguage('system');
   });
 
@@ -101,7 +101,8 @@ describe('ChatInput cloud workspace bar', () => {
     await waitFor(() => expect(screen.getByRole('combobox', { name: '在哪里运行' })).toHaveTextContent('云端'));
     expect(useRunLocationStore.getState().lastRunLocation).toBe('cloud');
     // Picking a cloud folder does not trigger local folder scanning/upload.
-    expect(hostMock).not.toHaveBeenCalledWith('upload.prepare', expect.anything());
+    expect(hostMock).not.toHaveBeenCalledWith('upload.scan', expect.anything());
+    expect(hostMock).not.toHaveBeenCalledWith('upload.prepareTask', expect.anything());
   });
 
   it('sends directly with Enter without a permission or connector reminder', async () => {

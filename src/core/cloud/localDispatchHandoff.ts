@@ -10,8 +10,8 @@ export function subscribeToHandoffs(listener: () => void): () => void {
 }
 
 /** A cloud send or a move to the cloud that has not ended: the server may have the work, so a local run could repeat it. */
-export function isCloudSendUnfinished(id: string, { sends, uploadRequests } = useCloudTaskStore.getState()): boolean {
-  return Boolean(sends[id] || uploadRequests[id] || useHandoffStore.getState().handOvers[id]);
+export function isCloudSendUnfinished(id: string, { sends } = useCloudTaskStore.getState()): boolean {
+  return Boolean(sends[id] || useHandoffStore.getState().handOvers[id]);
 }
 
 let reading: Promise<unknown> | undefined;

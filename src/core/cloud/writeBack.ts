@@ -12,7 +12,7 @@ import type { z } from 'zod';
 import { beginTurn, endTurn } from '@/core/session/turnChanges';
 import { snapshotBeforeAiEdit } from '@/utils/aiEditSnapshots';
 import { isCloudAttachmentPath } from './attachments';
-import { resumeCloudTasks, type CloudTaskDeps } from './uploadPlan';
+import type { CloudTaskDeps } from './uploadPlan';
 import { CloudHostError } from './bridge';
 import type { AppliedFile, FileChange, FolderIdentity, WriteBackRecord } from './uploadRecords';
 
@@ -334,13 +334,6 @@ export async function writeBackPending(
   return results;
 }
 
-/** Everything this computer left unfinished: uploads that stopped, then results not yet written back. */
-export async function resumeCloudWork(deps: WriteBackDeps) {
-  const uploads = await resumeCloudTasks(deps);
-  const writeBacks = await writeBackPending(deps);
-  return { uploads, writeBacks };
-}
-
 export interface CloudTaskWatch {
   connection: {
     subscribe(listener: () => void): () => void;
@@ -349,7 +342,7 @@ export interface CloudTaskWatch {
   };
   /** The computer woke up (`cloud-power-resume` from the main process). */
   onPowerResume(listener: () => void): () => void;
-  /** `resumeCloudWork` with the current connection's deps, and what to do with its results. */
+  /** Reads the lists and writes the results back that are still in the cloud, over the current connection. */
   resume(): Promise<void>;
 }
 

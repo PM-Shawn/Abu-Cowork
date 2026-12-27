@@ -60,7 +60,7 @@ beforeEach(() => {
   setLanguage('zh-CN');
   useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, sent: {}, serverConversations: {} });
   useCloudTaskStore.setState({
-    links: {}, sends: {}, uploadRequests: {}, conversations: {}, needsFolder: {}, goals: {}, runHistory: {}, copies: {}, deletions: {}, messages: {},
+    links: {}, sends: {}, conversations: {}, needsFolder: {}, goals: {}, runHistory: {}, copies: {}, deletions: {}, messages: {},
   });
   useToastStore.setState({ toasts: [] });
   useChatStore.setState({

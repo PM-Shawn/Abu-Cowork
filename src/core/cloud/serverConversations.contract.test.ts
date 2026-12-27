@@ -2,7 +2,7 @@
 import { methods } from '@abu/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useChatStore } from '@/stores/chatStore';
-import { recordlessShell } from '@/test/uploadRecordAnswers';
+import { recordlessShell } from '@/test/recordlessShell';
 import listed from '../../../protocol/fixtures/v1/conversations.list.response.json';
 import page from '../../../protocol/fixtures/v1/conversations.read.response.json';
 import { readTranscript } from './serverTranscript';

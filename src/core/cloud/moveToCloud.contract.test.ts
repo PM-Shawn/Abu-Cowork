@@ -213,7 +213,7 @@ describe('a conversation of this computer that moves to the cloud', { timeout: 6
     desk = operationDesk(line, () => memoryBulk(transfers, line.deviceId));
     await written();
     useHandoffStore.setState({ conversations: {}, moveBacks: {}, sent: {}, serverConversations: {}, writableOn: {}, handOvers: {} });
-    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, offers: {}, messages: {}, needsFolder: {}, uploadRequests: {}, deletions: {}, deletedHere: {} });
+    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, offers: {}, messages: {}, needsFolder: {}, deletions: {}, deletedHere: {} });
     useToastStore.setState({ toasts: [] });
     open();
     await connected();

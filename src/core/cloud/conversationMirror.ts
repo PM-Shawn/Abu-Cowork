@@ -116,8 +116,8 @@ export async function mirrorReclaimedConversation(call: CloudClient['call'], ser
 
 /** A conversation that shows a cloud task of the server `serverId`, or one on its way there: the server has its own copy. */
 function showsCloudTask(id: string, serverId: string): boolean {
-  const { links, sends, uploadRequests } = useCloudTaskStore.getState();
-  return Boolean(linkedCloudId(links, id, serverId) || sends[id] || uploadRequests[id] || useHandoffStore.getState().handOvers[id]);
+  const { links, sends } = useCloudTaskStore.getState();
+  return Boolean(linkedCloudId(links, id, serverId) || sends[id] || useHandoffStore.getState().handOvers[id]);
 }
 
 export function recordFirstConnection(server: PairedServer): number {

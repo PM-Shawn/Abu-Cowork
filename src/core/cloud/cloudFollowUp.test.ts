@@ -160,7 +160,7 @@ describe('a conversation in the cloud', () => {
     installDesktopGoalPorts();
     useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
     useHandoffStore.setState({ conversations: {}, sent: {}, serverConversations: {}, writableOn: {} });
-    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, offers: {}, messages: {}, asking: {}, uploadRequests: {}, listedUnder: undefined });
+    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, offers: {}, messages: {}, asking: {}, listedUnder: undefined });
     useToastStore.setState({ toasts: [] });
     disk.fs = createMemoryConversationFs();
     localId = useChatStore.getState().createConversation();

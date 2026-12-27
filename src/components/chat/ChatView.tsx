@@ -545,7 +545,7 @@ export default function ChatView({
   const asked = useCloudTaskStore(s => cloudId ? s.asking[cloudId] : undefined);
   const offeredMessage = useCloudTaskStore(s => activeConvId ? s.offers[activeConvId]?.messageId : undefined);
   // The message of a new cloud task that is on its way, or that the cloud did not run.
-  const recordedSend = send && !send.record ? send.request.messageId : offeredMessage;
+  const recordedSend = send?.request.messageId ?? offeredMessage;
   const listedUnder = useCloudTaskStore(s => s.listedUnder);
   const dataEpoch = cloudConnection.connectionClock()?.hello.dataEpoch ?? snapshot.dataEpoch
     ?? (listedUnder && listedUnder.serverId === snapshot.server?.serverId && listedUnder.deviceId === snapshot.server.deviceId
@@ -1762,26 +1762,15 @@ export default function ChatView({
     const failedRun = runId && (!failedUser.loopId || failedUser.loopId === runId);
     // The message that goes again stands at the end of the conversation.
     if (runId && unseen.some(({ task }) => task.retryOf === runId)) return;
-    if (!failedRun && (!send || send.request.messageId !== failedUser.id)) return;
+    if (!failedRun) return;
     return <CloudTaskFailure key={failedUser.id} conversationId={activeConv.id} details={failedUser.runErrorDetails}
       retryPending={!!cloudId && !queueReady}
       onRetry={() => {
         if (useChatStore.getState().activeConversationId !== activeConv.id) return;
         const text = typeof failedUser.content === 'string' ? failedUser.content
           : failedUser.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
-        if (!text || !failedRun) return;
+        if (!text) return;
         return sendToCloud(text, undefined, undefined, undefined, { retryOf: runId });
-      }}
-      onRunHere={(text, goalObjective) => {
-        if (goalObjective) {
-          const created = createGoalFromCommand(activeConv.id, goalObjective);
-          if (!created.ok) {
-            useToastStore.getState().addToast({ type: 'error', title: created.message });
-            return;
-          }
-          useToastStore.getState().addToast({ type: 'success', title: created.message });
-        }
-        void runAgentLoopDispatched(activeConv.id, text, { initiatedBy: 'user' });
       }}
     />;
   };

@@ -34,13 +34,9 @@ import hello from '../../../protocol/fixtures/v2/session.hello.response.json';
 import remoteControlChanged from '../../../protocol/fixtures/v1/device.remoteControlChanged.event.json';
 import noModelError from '../../../protocol/fixtures/v1/failed/tasks.send.error.json';
 import sendRequest from '../../../protocol/fixtures/v1/tasks.send.request.json';
-import abortRequest from '../../../protocol/fixtures/v1/uploads.abort.request.json';
-import abortResponse from '../../../protocol/fixtures/v1/uploads.abort.response.json';
-import abortByBeginRequest from '../../../protocol/fixtures/v1/beginLost/uploads.abort.request.json';
 import { showCloudNoModelConfigured, type CloudAction } from './bridge';
 import { CloudClient } from './client';
-import { abortUpload, checkSpace, estimateUpload, sendCloudTask, type CloudTaskDeps } from './uploadPlan';
-import { uploadRecordSchema } from './uploadRecords';
+import { checkSpace, estimateUpload, type CloudTaskDeps } from './uploadPlan';
 import { pendingWriteBacks, writeBack } from './writeBack';
 
 function deps(results: Record<string, unknown>, answers: Partial<Record<CloudAction, unknown>>) {
@@ -133,27 +129,13 @@ it('writes the v1 results back and sends the v1 receipt naming their revision', 
   expect(methods['results.applied'].params.parse(receipt)).toMatchObject({ conversationId: applied.params.conversationId, revision: changed.result.revision });
 });
 
-it('keeps the v1 upload as having no space and sends nothing when the server answers noSpace', async () => {
+it('comes to the numbers of the v1 noSpace answer in its own check before sending', () => {
   const answer = methods['uploads.begin'].result.parse(noSpace.result);
-  const files = methods['uploads.begin'].params.parse(beginRequest.params).files;
-  const prepared = uploadRecordSchema.parse({
-    kind: 'upload', clientRequestId: beginRequest.params.clientRequestId, serverId: 'server-1',
-    scan: { root: '/Users/me/Reports', identity: { device: '1', inode: '2' }, files: files.map((file) => ({ ...file, localPath: `/Users/me/Reports/${file.path}` })), totalBytes: 3, excluded: [] },
-    task: { message: 'Summarise the notes', permissionMode: 'standard', model: { providerId: 'provider-1', modelId: 'model-1' } },
-    commitRequestId: '00000000-0000-4000-8000-000000000202', createRequestId: '00000000-0000-4000-8000-000000000203',
-    putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
-  });
-  const { value, hostCalls, rpcCalls } = deps({ 'uploads.begin': answer }, {});
-  value.host = async <T,>(action: CloudAction, request: Record<string, unknown>) => {
-    hostCalls.push({ action, request });
-    return { ...prepared, ...(request.patch as object) } as T;
-  };
-  expect(await sendCloudTask(value, prepared)).toEqual({ status: 'noSpace', neededBytes: noSpace.result.neededBytes, freeBytes: 0 });
-  expect(hostCalls).toEqual([{ action: 'upload.update', request: { serverId: 'server-1', clientRequestId: prepared.clientRequestId,
-    patch: { state: 'noSpace', space: { neededBytes: noSpace.result.neededBytes, freeBytes: 0 } } } }]);
-  expect(rpcCalls.map((call) => call.method)).toEqual(['uploads.begin']);
-  // The computer's own check before sending comes to the same number.
-  expect(checkSpace(prepared.scan!.files, new Set(), 0)).toEqual({ fits: false, neededBytes: noSpace.result.neededBytes, freeBytes: 0 });
+  const files = methods['uploads.begin'].params.parse(beginRequest.params).files
+    .map((file) => ({ ...file, localPath: `/Users/me/Reports/${file.path}` }));
+  const { neededBytes } = noSpace.result;
+  expect(answer).toMatchObject({ noSpace: true, neededBytes, freeBytes: 0 });
+  expect(checkSpace(files, new Set(), 0)).toEqual({ fits: false, neededBytes, freeBytes: 0 });
 });
 
 it('passes the v1 speed test offer to the main process and reports the v1 free space', async () => {
@@ -314,21 +296,4 @@ it.each([
   } finally {
     client.close();
   }
-});
-
-it.each([
-  ['its upload', abortRequest, { uploadId: abortRequest.params.uploadId }],
-  ['the request that began it', abortByBeginRequest, { clientRequestId: abortByBeginRequest.params.beginRequestId }],
-])('gives up an upload with the shared v1 uploads.abort request that names %s', async (_name, request, more) => {
-  const record = uploadRecordSchema.parse({
-    kind: 'upload', clientRequestId: beginRequest.params.clientRequestId, serverId: 'server-1', scan: null,
-    attachmentConversationId: 'conversation-1',
-    task: { message: 'Sort', permissionMode: 'standard', model: { providerId: 'provider-1', modelId: 'model-1' } },
-    commitRequestId: '00000000-0000-4000-8000-000000000202', createRequestId: '00000000-0000-4000-8000-000000000203',
-    putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading', ...more,
-  });
-  const { value, rpcCalls } = deps({ 'uploads.abort': methods['uploads.abort'].result.parse(abortResponse.result) }, { 'upload.list': [record], 'upload.update': record });
-  value.newRequestId = () => request.params.clientRequestId;
-  await abortUpload(value, record);
-  expect(rpcCalls).toEqual([{ method: 'uploads.abort', params: methods['uploads.abort'].params.parse(request.params) }]);
 });

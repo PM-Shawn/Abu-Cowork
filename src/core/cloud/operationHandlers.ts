@@ -46,7 +46,7 @@ async function showCloudTask(created: Operation, { op, outcome, isNew }: Operati
   const { line, subject } = created;
   const answer = outcome!.answer as { queuePosition?: number; goal?: CloudGoal };
   const news = isNew && op.kind === 'createTask';
-  joinConversation(task.conversationId, subject, line.serverId, news ? answer.queuePosition : undefined, news ? answer.goal : undefined, !news);
+  joinConversation(task.conversationId, subject, line.serverId, news ? answer.queuePosition : undefined, news ? answer.goal : undefined);
   await keepCloudTaskConversation(task.conversationId, subject, line);
   if (news) return;
   // The task went on since that answer: the server's list tells where it is now.

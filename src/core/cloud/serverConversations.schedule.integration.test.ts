@@ -8,7 +8,7 @@ import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { createMemoryConversationFs } from '@/test/conversationWriterMemoryFs';
 import { serveCloudDesk } from '@/test/cloudDesk';
-import { recordlessShell } from '@/test/uploadRecordAnswers';
+import { recordlessShell } from '@/test/recordlessShell';
 import type { ScheduledTask } from '@/types/schedule';
 import { startRunFixture, until, type RunFixture } from '../../../server/src/daemon/testing/runFixture';
 import { AutomationService } from '../../../server/src/scheduler/timer';

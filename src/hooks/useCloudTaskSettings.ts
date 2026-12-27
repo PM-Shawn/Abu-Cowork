@@ -27,7 +27,7 @@ export function useChangeCloudTaskSettings(id: string | null | undefined) {
   const cloudId = useCloudConversationId(id);
   const listed = useCloudTaskStore((s) => (cloudId ? s.conversations[cloudId] : undefined));
   // The task being sent names its model and permission mode already.
-  const sending = useCloudTaskStore((s) => Boolean(id && !cloudId && (s.sends[id] || s.uploadRequests[id])));
+  const sending = useCloudTaskStore((s) => Boolean(id && !cloudId && s.sends[id]));
   const busy = useCloudTaskStore((s) => Boolean(cloudId && s.savingSettings[cloudId]));
   const blocked = sending ? t.cloud.settingsAfterSend : cloudId ? cloudChangeBlocked(t, listed, snapshot) : undefined;
 

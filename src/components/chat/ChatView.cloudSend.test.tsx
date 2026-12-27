@@ -40,7 +40,7 @@ import { publishPluginActivation } from '@/core/plugin/activationPolicy';
 import { expert, hireExperts } from '@/test/teamExperts';
 import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
 import { format, getI18n, getLanguageSetting, setLanguage } from '@/i18n';
-import { NO_RECORDS, uploadRecordAnswers } from '@/test/uploadRecordAnswers';
+import { NO_RECORDS } from '@/test/recordlessShell';
 import { pendingDatabase } from '@/test/pendingDatabase';
 import type { ImageEditDraft, ImageEditRequest } from '@/types/media';
 import { invokeElectronMedia } from '@/utils/electronHost';
@@ -129,20 +129,16 @@ interface PreparedMessage {
 
 /**
  * The main process's side of `abu:cloud`: a new task stops at prepare, which the test reads, and
- * later messages and records are taken. A task that sends nothing is kept as the main process
- * keeps it (`uploadRecordAnswers`).
+ * later messages and records are taken.
  */
 function installHost() {
-  const records = uploadRecordAnswers();
   let database: ReturnType<typeof pendingDatabase> | undefined;
   const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
     if (/^(ops|inputs)\./.test(action)) return { ok: true, value: (database ??= pendingDatabase()).dispatch(action, request) };
     if (NO_RECORDS[action]) return { ok: true, value: NO_RECORDS[action](request) };
-    if ((action === 'upload.prepareTask' && (request.operation as Opened).kind === 'createTask') || (action === 'upload.prepare' && request.workspace === undefined)) {
+    if (action === 'upload.prepareTask' && (request.operation as Opened).kind === 'createTask') {
       return { ok: false, error: { code: 'stopped', message: 'stopped by the test' } };
     }
-    const answer = records[action];
-    if (answer) return { ok: true, value: await answer(request) };
     return { ok: true, value: action === 'writeBack.list' ? [] : null };
   });
   (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
@@ -188,7 +184,7 @@ describe('ChatView cloud sends', () => {
     }));
     useEnterpriseStore.setState({ mode: { kind: 'personal' }, initialized: true });
     useToastStore.setState(useToastStore.getInitialState(), true);
-    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, messages: {}, asking: {}, uploadRequests: {}, cloudFolders: [], runHistory: {}, deletions: {}, deletedHere: {} });
+    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, messages: {}, asking: {}, cloudFolders: [], runHistory: {}, deletions: {}, deletedHere: {} });
     useRunLocationStore.setState({ lastRunLocation: 'cloud' });
     const snapshot: CloudSnapshot = { status: 'connected', server: SERVER, revision: 1, dataEpoch: 'epoch-1' };
     vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(snapshot);
@@ -216,7 +212,7 @@ describe('ChatView cloud sends', () => {
     vi.restoreAllMocks();
     clearAllComposerDrafts();
     delete (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__;
-    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, uploadRequests: {}, cloudFolders: [] });
+    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, cloudFolders: [] });
     useRunLocationStore.setState({ lastRunLocation: DEFAULT_RUN_LOCATION });
     setLanguage(language);
   });

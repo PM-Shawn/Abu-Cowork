@@ -33,7 +33,6 @@ export const localInput = location.extend({
 export type LocalInput = z.infer<typeof localInput>;
 
 export const pendingRequests = {
-  'ops.get': z.strictObject({ kind: z.literal('createTask'), serverId: id, requestId: id, uploadKey: id }),
   'inputs.list': z.union([
     z.strictObject({}), z.strictObject({ localConversationId: id, messageIds: z.array(id) }),
     // The messages of a move the server has not heard about, those that ended here among them.

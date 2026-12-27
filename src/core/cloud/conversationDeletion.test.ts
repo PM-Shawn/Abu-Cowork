@@ -49,7 +49,7 @@ const connectedTo = (patch: Partial<CloudSnapshot> = {}) => ({
 beforeEach(() => {
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null, loadFailures: {} });
-  useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, uploadRequests: {}, deletions: {}, deletedHere: {} });
+  useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, deletions: {}, deletedHere: {} });
   useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, epochs: {}, sent: {}, serverConversations: {} });
 });
 

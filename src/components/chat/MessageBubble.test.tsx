@@ -1153,7 +1153,7 @@ describe('MessageBubble redo question', () => {
     } finally { act(() => move?.release()); }
   });
 
-  it.each(['send', 'upload'])('withdraws redo before deletion while the server may still create a task from an unfinished %s', async source => {
+  it('withdraws redo before deletion while the server may still create a task from an unfinished send', async () => {
     seed([question, answer, ...laterTurns(1)]);
     render(<><MessageBubble message={question} /><MessageBubble message={answer} /></>);
     press('Regenerate');
@@ -1161,8 +1161,7 @@ describe('MessageBubble redo question', () => {
     const store = useCloudTaskStore.getState();
     try {
       act(() => {
-        if (source === 'upload') store.setUploadRequest(CONVERSATION, { clientRequestId: 'upload', messageId: question.id });
-        else store.setSend(CONVERSATION, {
+        store.setSend(CONVERSATION, {
           phase: 'failed', sentBytes: 0, totalBytes: 0, failure: { kind: 'offline' },
           request: { task: {} as CloudSendRequest['task'], localFolderPath: null, attachments: [], messageId: question.id },
         });
@@ -1173,10 +1172,7 @@ describe('MessageBubble redo question', () => {
       expect(screen.queryByRole('button', { name: 'Regenerate' })).toBeNull();
       expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
     } finally {
-      act(() => {
-        store.setSend(CONVERSATION, null);
-        store.setUploadRequest(CONVERSATION, null);
-      });
+      act(() => store.setSend(CONVERSATION, null));
     }
     expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled();
   });

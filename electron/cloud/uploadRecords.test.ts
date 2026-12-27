@@ -11,12 +11,11 @@ const SHA = 'a'.repeat(64);
 
 function upload(serverId = 'server-1') {
   return {
-    kind: 'upload', clientRequestId: randomUUID(), serverId,
+    kind: 'upload', clientRequestId: randomUUID(), opId: randomUUID(), serverId,
     scan: { root: '/Users/me/Reports', identity: { device: '1', inode: '2' }, totalBytes: 5, excluded: [], files: [
       { path: 'notes.txt', localPath: 'notes.txt', kind: 'file', size: 5, sha256: SHA, mtime: 1, executable: false, chunks: [SHA] },
     ] },
-    task: { message: 'Write the report', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
-    commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+    commitRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
   };
 }
 
@@ -30,17 +29,6 @@ describe('cloud transfer records', () => {
 
   afterEach(async () => {
     await fs.rm(dataDir, { recursive: true, force: true });
-  });
-
-  it('checks the original create request independently of the current pairing', () => {
-    const records = createUploadRecords(dataDir);
-    const record = { ...upload(), creating: true };
-    records.put(record);
-    const target = { kind: 'createTask', serverId: record.serverId, requestId: record.createRequestId, uploadKey: record.clientRequestId };
-    expect(records.pending('ops.get', target)).toEqual(record);
-    expect(records.pending('ops.get', { ...target, serverId: 'another' })).toBeNull();
-    expect(records.pending('ops.get', { ...target, requestId: 'another' })).toBeNull();
-    records.close();
   });
 
   it('rejects a contradictory nested owner before storing any input or reopening an ended identity', () => {
@@ -413,6 +401,22 @@ describe('cloud transfer records', () => {
     expect(reopened.get('upload', record.clientRequestId)).toEqual(record);
     expect(reopened.operations.dispatch('operations.list', {}, null)).toEqual([]);
     reopened.close();
+  });
+
+  it('takes over from version 4 the uploads of a record, without the request kept beside them', () => {
+    createUploadRecords(dataDir).close();
+    const db = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));
+    const insert = db.prepare("INSERT INTO records(kind,client_request_id,server_id,body) VALUES('upload',?,?,?)");
+    const { opId, ...own } = upload();
+    const older = { task: { message: 'Write the report' }, messageId: 'P', createRequestId: randomUUID() };
+    insert.run(own.clientRequestId, own.serverId, JSON.stringify({ ...own, opId, ...older }));
+    const alone = randomUUID();
+    insert.run(alone, own.serverId, JSON.stringify({ ...own, clientRequestId: alone, ...older }));
+    db.exec('PRAGMA user_version = 4');
+    db.close();
+    const records = createUploadRecords(dataDir);
+    expect(records.list('upload', own.serverId)).toEqual([{ ...own, opId }]);
+    records.close();
   });
 
   it('refuses a database written by a newer version', () => {

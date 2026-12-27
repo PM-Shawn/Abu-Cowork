@@ -52,9 +52,18 @@ describe('CloudSendNotice', () => {
     expect(names()).toEqual(buttons);
   });
 
+  it.each<[CloudSendFailure['kind'], string]>([
+    ['nameConflict', '和另一个文件只差大小写或写法，在有些电脑上会被当成同一个文件'],
+    ['nameTakenByFolder', '已经有同名的文件夹'],
+    ['nameTakenByFile', '已经有同名的文件'],
+  ])('says why a cloud folder refused an attachment (%s)', (kind, reason) => {
+    show({ failure: { kind } as CloudSendFailure });
+    expect(screen.getByText(reason)).toBeInTheDocument();
+  });
+
   it('says how much room is missing, and tries again on a press', async () => {
     show({ phase: 'noSpace', neededBytes: 3 * 1024 ** 3, freeBytes: 1024 ** 3 });
-    expect(screen.getByTestId('cloud-send-notice')).toHaveTextContent('3');
+    expect(screen.getByTestId('cloud-send-notice')).toHaveTextContent('文件夹大小 3.00 GB，超过服务器剩余空间 1.00 GB');
     await press('重试');
     expect(retrySend).toHaveBeenCalledExactlyOnceWith(HERE);
   });

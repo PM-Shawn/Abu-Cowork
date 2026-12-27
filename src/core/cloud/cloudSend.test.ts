@@ -140,7 +140,7 @@ describe('a new cloud task, from its message to its place', () => {
     vi.mocked(runAgentLoopDispatched).mockReset().mockResolvedValue({ reason: 'completed' } as never);
     useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
     useHandoffStore.setState({ conversations: {}, sent: {}, serverConversations: {}, writableOn: {} });
-    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, offers: {}, uploadRequests: {} });
+    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, offers: {} });
     useToastStore.setState({ toasts: [] });
     disk.fs = createMemoryConversationFs();
     first = uuid(++sent);

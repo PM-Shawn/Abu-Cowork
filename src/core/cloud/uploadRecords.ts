@@ -46,66 +46,30 @@ export const folderScanSchema = z.strictObject({
 });
 export type FolderScan = z.infer<typeof folderScanSchema>;
 
-const createParams = methods['tasks.create'].params.shape;
-export const cloudTaskRequestSchema = z.strictObject({
-  message: createParams.message,
-  permissionMode: createParams.permissionMode,
-  model: createParams.model,
-  goal: createParams.goal,
-  teamId: createParams.teamId,
-});
-export type CloudTaskRequest = z.infer<typeof cloudTaskRequestSchema>;
+/** What a person asks of a new task, without its files. */
+export type CloudTaskRequest = Pick<z.infer<typeof methods['tasks.create']['params']>, 'message' | 'permissionMode' | 'model' | 'goal' | 'teamId'>;
 
-/** `abandoning`: the upload is being given up (`abortUpload`); it is only given up from then on, never sent. */
-export const uploadStateSchema = z.enum(['uploading', 'noSpace', 'created', 'abandoning']);
+export const uploadStateSchema = z.enum(['uploading', 'noSpace']);
 
 export const uploadRecordSchema = z.strictObject({
   kind: z.literal('upload'),
   /** The `uploads.begin` request; it names the record. */
   clientRequestId: requestId,
   /** The record of `operations.ts` whose files these are; it alone sends and ends them. */
-  opId: z.uuidv4().optional(),
+  opId: z.uuidv4(),
   serverId: z.string().min(1),
-  /** The folder of this computer the task works in; null for a task that has only attachments or none. */
+  /** The folder of this computer the task works in; null when only attachments go. */
   scan: folderScanSchema.nullable(),
-  /**
-   * A task that sends nothing: it works in a new empty folder or in a cloud folder, and the record
-   * keeps only the request that creates it, so a send asked again creates no second task.
-   */
-  workspace: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('empty') }),
-    z.strictObject({ kind: z.literal('cloudFolder'), cloudFolderId: z.string().min(1) }),
-  ]).optional(),
-  /** The conversation of this computer that sent the task and its message: a restart joins the send to them again. */
-  localConversationId: z.string().min(1).optional(),
-  messageId: z.string().min(1).optional(),
   /** The attachments, copied under `.abu-attachments/` of a folder of the main process (`attachments.ts`). */
   attachments: folderScanSchema.optional(),
-  handoffConversationId: z.string().min(1).optional(),
-  /** An existing cloud conversation whose follow-up message these attachments belong to. */
-  attachmentConversationId: z.string().min(1).optional(),
-  /** The task the upload creates; the files of a later message have none. */
-  task: cloudTaskRequestSchema.optional(),
   commitRequestId: requestId,
-  createRequestId: requestId,
   /** One request per chunk, kept so a repeat resumes the same server offer. */
   putRequestIds: z.record(sha256, requestId),
   uploadId: z.string().min(1).nullable(),
   /** Chunks the server confirmed. */
   confirmed: z.array(sha256),
   state: uploadStateSchema,
-  /** `tasks.create` was sent for the upload: its task may exist whether or not the answer came. */
-  creating: z.literal(true).optional(),
-  /**
-   * The `tasks.abandonCreate` request that gives up the task of a `creating` record. The main
-   * process gives it with the mark `abandoning`, so a request whose answer was lost is sent again
-   * as the same one.
-   */
-  abandonRequestId: requestId.optional(),
   space: z.strictObject({ neededBytes: uint, freeBytes: uint }).optional(),
-  workspaceId: z.string().min(1).optional(),
-  conversationId: z.string().min(1).optional(),
-  queuePosition: uint.optional(),
 });
 export type UploadRecord = z.infer<typeof uploadRecordSchema>;
 
@@ -121,8 +85,7 @@ export function uploadBytes(record: Pick<UploadRecord, 'scan' | 'attachments'>):
 
 /** The fields the renderer changes as an upload moves on; the rest are fixed when it starts. */
 export const uploadPatchSchema = uploadRecordSchema.pick({
-  putRequestIds: true, uploadId: true, confirmed: true, state: true, creating: true, space: true, workspaceId: true,
-  conversationId: true, queuePosition: true, commitRequestId: true,
+  putRequestIds: true, uploadId: true, confirmed: true, state: true, space: true, commitRequestId: true,
 }).partial().strict();
 export type UploadPatch = z.infer<typeof uploadPatchSchema>;
 

@@ -18,7 +18,7 @@ export function useConversationPlace(id: string | null): ConversationPlace | nul
     phase: s.conversations[id], moveBack: s.moveBacks[id], handOver: s.handOvers[id], sent: s.sent[id], named: s.serverConversations[id],
   } : null)));
   const cloudTasks = useCloudTaskStore(useShallow((s) => (id ? {
-    link: s.links[id], send: s.sends[id], uploadRequest: s.uploadRequests[id], listed: s.conversations, copies: s.copies, deletions: s.deletions,
+    link: s.links[id], send: s.sends[id], listed: s.conversations, copies: s.copies, deletions: s.deletions,
   } : null)));
   if (!id || !handoff || !cloudTasks) return null;
   const only = <T>(value: T | undefined): Record<string, T> => (value === undefined ? {} : { [id]: value });
@@ -30,8 +30,7 @@ export function useConversationPlace(id: string | null): ConversationPlace | nul
       sent: only(handoff.sent), serverConversations: only(handoff.named),
     },
     cloudTasks: {
-      links: only(cloudTasks.link), sends: only(cloudTasks.send), uploadRequests: only(cloudTasks.uploadRequest),
-      conversations: cloudTasks.listed, copies: cloudTasks.copies, deletions: cloudTasks.deletions,
+      links: only(cloudTasks.link), sends: only(cloudTasks.send),      conversations: cloudTasks.listed, copies: cloudTasks.copies, deletions: cloudTasks.deletions,
     },
   });
 }
@@ -61,7 +60,7 @@ export function useCloudConversationId(id: string | null | undefined): string | 
 
 /** Whether the conversation `id` is in the cloud: a cloud task sent or being sent, or a move there. */
 export function useIsCloudConversation(id: string | null | undefined): boolean {
-  const sending = useCloudTaskStore((s) => Boolean(id && (s.sends[id] || s.uploadRequests[id])));
+  const sending = useCloudTaskStore((s) => Boolean(id && s.sends[id]));
   return useCloudConversationId(id) !== undefined || sending;
 }
 

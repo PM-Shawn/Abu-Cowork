@@ -13,7 +13,7 @@ describe('where a message may have run', () => {
       snapshot: { status: 'connected', dataEpoch: 'data-1', server: { serverId: 'office', deviceId: 'desktop' } },
       index: { notes: { readOnly: false } },
       handoff: { conversations: {}, moveBacks: {}, handOvers: {}, sent: {}, serverConversations: {} },
-      cloudTasks: { links: {}, sends: {}, uploadRequests: {}, conversations: {}, copies: {}, deletions: {} },
+      cloudTasks: { links: {}, sends: {}, conversations: {}, copies: {}, deletions: {} },
     } as PlaceRecords;
   });
 

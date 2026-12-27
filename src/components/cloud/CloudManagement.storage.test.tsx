@@ -83,7 +83,7 @@ describe('占用空间 in 设置 → 云端', () => {
     useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null, loadFailures: {} });
     useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, epochs: {}, sent: {}, serverConversations: {} });
     useCloudTaskStore.setState({
-      links: {}, goals: {}, sends: {}, uploadRequests: {}, writeBackTurns: {}, deletions: {}, deletedHere: {},
+      links: {}, goals: {}, sends: {}, writeBackTurns: {}, deletions: {}, deletedHere: {},
       conversations: { report: listed('report', 'cloud'), draft: listed('draft', 'cloud'), 'laptop-notes': listed('laptop-notes', 'device') },
     });
   });

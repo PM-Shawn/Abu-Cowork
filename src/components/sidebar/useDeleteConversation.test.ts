@@ -472,7 +472,7 @@ describe('useDeleteConversation and background commands', () => {
         return outcome;
       });
       useCloudTaskStore.setState({
-        links: {}, conversations: {}, goals: {}, sends: {}, uploadRequests: {}, writeBackTurns: {}, needsFolder: {}, resultFiles: {},
+        links: {}, conversations: {}, goals: {}, sends: {}, writeBackTurns: {}, needsFolder: {}, resultFiles: {},
       });
       useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, epochs: {}, sent: {}, serverConversations: {} });
     });

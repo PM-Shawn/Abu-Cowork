@@ -2,7 +2,6 @@ import { useRef, useState, useSyncExternalStore, type Ref } from 'react';
 import { deviceToolLabel } from '@/utils/toolLabels';
 import { format, useI18n } from '@/i18n';
 import { Button } from '@/components/ds/button';
-import { useConfirm } from '@/components/ds/confirm-context';
 import { AppIcons } from '@/components/ds/icons';
 import { InlineMessage } from '@/components/ds/inline-message';
 import RunErrorDetails from '@/components/chat/RunErrorDetails';
@@ -12,18 +11,10 @@ import TakeoverButton from './TakeoverButton';
 import { cloudConnection } from '@/core/cloud/connection';
 import { isTakeoverWaitingFor } from '@/core/cloud/takeover';
 import { runFailureText } from '@/core/cloud/runFailure';
-import {
-  abandonCloudSend,
-  cloudRunStatusLabel,
-  cloudSendFailureReason,
-  formatCloudBytes,
-  pickAndWriteBackMissingFolder,
-  sendCloudTaskFromConversation,
-} from '@/core/cloud/cloudTaskRuntime';
+import { cloudRunStatusLabel, pickAndWriteBackMissingFolder } from '@/core/cloud/cloudTaskRuntime';
 import { useCloudConversationState } from '@/hooks/useConversationMove';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
-import { useRunLocationStore } from '@/stores/runLocationStore';
 import type { UpstreamErrorDetails } from '@/types';
 
 function RunState({ conversation, onArrivedWithoutFocus, composerAnswerRef }: {
@@ -72,80 +63,45 @@ function RunState({ conversation, onArrivedWithoutFocus, composerAnswerRef }: {
   return null;
 }
 
-export function CloudTaskFailure({ conversationId, details, retryPending, onRunHere, onRetry }: {
+/** A run of the cloud that failed, below its message, with 「重试」. */
+export function CloudTaskFailure({ conversationId, details, retryPending, onRetry }: {
   conversationId: string;
   /** What the model service answered when the message's run failed. */
   details?: UpstreamErrorDetails;
   retryPending?: boolean;
   onRetry: () => void | Promise<boolean | void>;
-  /** Runs the message on this computer (「改用这台电脑」), carrying any `/goal` objective. */
-  onRunHere: (text: string, goalObjective?: string) => void | Promise<void>;
 }) {
   const { t } = useI18n();
-  const send = useCloudTaskStore(state => state.sends[conversationId]);
   const conversation = useCloudConversationState(conversationId);
   const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
-  const retryUnavailable = retryPending || (!!send?.record
-    && (snapshot.status !== 'connected' || snapshot.server?.serverId !== send.record.serverId));
-  const confirm = useConfirm();
-  const confirmRepeat = () => confirm({ title: t.cloud.retryStepConfirmTitle, message: t.cloud.mayHaveRun, confirmLabel: t.cloud.retryStep });
-  const [runningHere, setRunningHere] = useState(false);
-  const runningHereRef = useRef(false);
+  const [retrying, setRetrying] = useState(false);
+  const retryingRef = useRef(false);
   const retry = async () => {
-    if (runningHereRef.current || retryUnavailable || cloudConnection.getSnapshot() !== snapshot) return;
-    runningHereRef.current = true;
-    setRunningHere(true);
+    if (retryingRef.current || retryPending || cloudConnection.getSnapshot() !== snapshot) return;
+    retryingRef.current = true;
+    setRetrying(true);
     try {
-      if (send) await sendCloudTaskFromConversation(cloudConnection, conversationId, send.request);
-      else await onRetry();
+      await onRetry();
     } finally {
-      runningHereRef.current = false;
-      setRunningHere(false);
+      retryingRef.current = false;
+      setRetrying(false);
     }
   };
 
-  const runHere = async () => {
-    if (!send || runningHereRef.current) return;
-    const { messageId, task, goalObjective } = send.request;
-    const objective = task.goal?.objective ?? goalObjective;
-    runningHereRef.current = true;
-    setRunningHere(true);
-    try {
-      if (useCloudTaskStore.getState().sends[conversationId] !== send) return;
-      if (!await abandonCloudSend(cloudConnection, conversationId, confirmRepeat)) return;
-      useChatStore.getState().deleteMessagesFrom(conversationId, messageId);
-      useRunLocationStore.getState().setLastRunLocation('local');
-      if (objective) await onRunHere(task.message, objective);
-      else await onRunHere(task.message);
-    } finally {
-      runningHereRef.current = false;
-      setRunningHere(false);
-    }
-  };
-
-  if (send ? send.phase !== 'failed' && send.phase !== 'noSpace' : conversation?.status !== 'failed') return null;
-  const reason = send
-    ? send.phase === 'noSpace' && send.neededBytes !== undefined && send.freeBytes !== undefined
-      ? format(t.cloud.notEnoughSpace, { needed: formatCloudBytes(send.neededBytes), free: formatCloudBytes(send.freeBytes) })
-      : cloudSendFailureReason(t, send.failure)
-    : conversation?.reason && runFailureText(conversation.reason);
+  if (conversation?.status !== 'failed') return null;
+  const reason = conversation.reason && runFailureText(conversation.reason);
   return (
     <div className="max-w-2xl">
       <InlineMessage tone="danger" action={(
-        <div className="flex items-center gap-2">
-          <Button variant="secondary" size="sm" icon={AppIcons.retry} busy={runningHere || retryUnavailable}
-            onClick={() => void retry()}>
-            {t.chat.runRetry}
-          </Button>
-          {send && <Button size="sm" variant="secondary" busy={runningHere} onClick={() => { void runHere(); }}>
-            {t.cloud.useThisComputer}
-          </Button>}
-        </div>
+        <Button variant="secondary" size="sm" icon={AppIcons.retry} busy={retrying || retryPending}
+          onClick={() => void retry()}>
+          {t.chat.runRetry}
+        </Button>
       )}>
         <div className="flex flex-col gap-1">
           <span>{t.chat.runFailed}</span>
           {reason && <p className="break-words text-ui-sm text-label-secondary">{reason}</p>}
-          {!send && details && <RunErrorDetails details={details} />}
+          {details && <RunErrorDetails details={details} />}
         </div>
       </InlineMessage>
     </div>

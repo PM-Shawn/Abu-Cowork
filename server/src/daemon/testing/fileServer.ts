@@ -226,13 +226,18 @@ export function fileTransport(store: Store, options: FileSessionOptions) {
   return { identity, device, events, router, ...sessionTransport(device, deps) };
 }
 
-/** Registers `device` (a desktop unless `type` says otherwise) and connects its CloudClient to a session with `router`. */
-export async function openFileSession(store: Store, options: FileSessionOptions): Promise<FileSession> {
+/**
+ * Registers `device` (a desktop unless `type` says otherwise) and connects its CloudClient to a session with `router`,
+ * over the transport `through` makes of the server's.
+ */
+export async function openFileSession(store: Store, { through = transport => transport, ...options }: FileSessionOptions & {
+  through?: (transport: CloudTransport) => CloudTransport;
+}): Promise<FileSession> {
   const { identity, device, events, router, transport, serving } = fileTransport(store, options);
   const client = new CloudClient({
     server: { serverId: identity.serverId, serverEndpointId: identity.endpointId, serverName: 'Cloud', deviceId: device.deviceId },
     appVersion: '1', platform: options.platform ?? 'darwin', onReset: () => {}, cursor: { load: () => null, save: () => {} },
-    transport,
+    transport: through(transport),
   });
   if (await client.connect() !== 'connected') throw new Error('The test session did not connect');
   return {

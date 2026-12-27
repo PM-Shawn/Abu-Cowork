@@ -88,7 +88,7 @@ describe('the model and the permission mode of a conversation in the cloud', () 
       conversations: { local: { id: 'local', title: 'Report', messages: [], createdAt: 1, updatedAt: 1, status: 'idle', readOnly: true, model: first } },
       conversationIndex: { local: { id: 'local', title: 'Report', createdAt: 1, updatedAt: 1, messageCount: 1, lastUserMessageAt: 1, readOnly: true, model: first } },
     });
-    useCloudTaskStore.setState({ conversations: {}, settings: {}, savingSettings: {}, sends: {}, uploadRequests: {}, links: { local: { cloudId: 'cloud', serverId: 's1' } } });
+    useCloudTaskStore.setState({ conversations: {}, settings: {}, savingSettings: {}, sends: {}, links: { local: { cloudId: 'cloud', serverId: 's1' } } });
     useCloudTaskStore.getState().setConversations([{
       id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, status: 'running', updatedAt: 1, contentRevision: 1,
       model: second, permissionMode: 'smart',
@@ -186,7 +186,10 @@ describe('the model and the permission mode of a conversation in the cloud', () 
   });
 
   it('changes neither while the task is being sent, whose request names both already', () => {
-    useCloudTaskStore.setState({ links: {}, conversations: {}, settings: {}, uploadRequests: { local: { clientRequestId: 'r', messageId: 'm' } } });
+    const task = { message: '整理', permissionMode: 'standard' as const, model: { providerId: 'p', modelId: 'm' } };
+    useCloudTaskStore.setState({ links: {}, conversations: {}, settings: {}, sends: { local: {
+      phase: 'uploading', sentBytes: 0, totalBytes: 1, request: { task, localFolderPath: null, attachments: [], messageId: 'm' },
+    } } });
     show();
     expect(chip('standard')).toHaveAttribute('aria-disabled', 'true');
   });

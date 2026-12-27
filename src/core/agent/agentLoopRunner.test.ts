@@ -4279,17 +4279,25 @@ describe('agentLoopRunner', () => {
       expect(agentStartRequestMock).not.toHaveBeenCalled();
     });
 
+    const SENDING = {
+      phase: 'uploading' as const, sentBytes: 0, totalBytes: 1,
+      request: {
+        task: { message: 'continue', permissionMode: 'smart' as const, model: { providerId: 'p', modelId: 'm' } },
+        localFolderPath: null, attachments: [], messageId: 'message',
+      },
+    };
+
     it('starts no local run while the conversation is being sent to the cloud', async () => {
       const { runAgentLoopDispatched } = await importFresh();
       const { useCloudTaskStore } = await import('@/stores/cloudTaskStore');
       const store = useCloudTaskStore.getState();
-      store.setUploadRequest('conv-1', { clientRequestId: 'upload', messageId: 'message' });
+      store.setSend('conv-1', SENDING);
       try {
         await expect(runAgentLoopDispatched('conv-1', 'edited')).resolves.toMatchObject({ reason: 'error', messageTaken: false });
         expect(chatStoreAddMessageMock).not.toHaveBeenCalled();
         expect(runAgentLoopMock).not.toHaveBeenCalled();
         expect(agentStartRequestMock).not.toHaveBeenCalled();
-      } finally { store.setUploadRequest('conv-1', null); }
+      } finally { store.setSend('conv-1', null); }
     });
 
     it('decides about a local run after a start only once the unfinished cloud sends are read', async () => {
@@ -4300,12 +4308,12 @@ describe('agentLoopRunner', () => {
       holdUntilSendsRead(read.promise);
       const dispatched = runAgentLoopDispatched('conv-1', 'edited');
       const store = useCloudTaskStore.getState();
-      store.setUploadRequest('conv-1', { clientRequestId: 'upload', messageId: 'message' });
+      store.setSend('conv-1', SENDING);
       try {
         read.resolve();
         await expect(dispatched).resolves.toMatchObject({ reason: 'error', messageTaken: false });
         expect(agentStartRequestMock).not.toHaveBeenCalled();
-      } finally { store.setUploadRequest('conv-1', null); }
+      } finally { store.setSend('conv-1', null); }
     });
 
     it('holds new local sends during handoff and waits for an earlier send to start and settle', async () => {

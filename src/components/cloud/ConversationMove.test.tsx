@@ -82,7 +82,7 @@ async function openMenu(name: string) {
 beforeEach(() => {
   setLanguage('zh-CN');
   useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, sent: {}, serverConversations: {} });
-  useCloudTaskStore.setState({ links: {}, sends: {}, uploadRequests: {}, conversations: {}, needsFolder: {}, writeBackTurns: {} });
+  useCloudTaskStore.setState({ links: {}, sends: {}, conversations: {}, needsFolder: {}, writeBackTurns: {} });
   useToastStore.setState({ toasts: [] });
   listConversation();
 });

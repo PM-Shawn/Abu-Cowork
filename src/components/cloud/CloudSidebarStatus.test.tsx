@@ -33,7 +33,7 @@ const WAITING_CASES: Array<{
 
 function emptyStores() {
   useCloudTaskStore.setState({
-    links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {}, cloudFolders: [], goals: {}, runHistory: {},
+    links: {}, writeBackTurns: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {}, cloudFolders: [], goals: {}, runHistory: {},
   });
   useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
 }

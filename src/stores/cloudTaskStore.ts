@@ -2,13 +2,13 @@
  * Cloud tasks on this computer. A cloud task is shown in a conversation of this computer (its
  * local id); the server names the same task by its own conversation id. `links` joins the two,
  * with the server that holds the task, and `writeBackTurns` keeps the write-backs shown in each
- * conversation. These, the unfinished uploads and the markers for unread runs survive restarts.
+ * conversation. These and the markers for unread runs survive restarts.
  */
 import type { ConversationSnapshot, events, methods, TeamDefinition } from '@abu/protocol';
 import type { z } from 'zod';
 import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
-import type { UploadRecord, CloudTaskRequest } from '@/core/cloud/uploadRecords';
+import type { CloudTaskRequest } from '@/core/cloud/uploadRecords';
 import type { DataLine } from '@/core/cloud/dataLine';
 import type { LocalOffer, LocalTask, Operation, OperationKind } from '@/core/cloud/operations';
 import type { CloudResultFile } from '@/core/cloud/resultFiles';
@@ -153,7 +153,6 @@ export interface CloudSendState {
   opId?: string;
   /** The person took the task back, and the server has not said yet whether it began. */
   withdrawing?: boolean;
-  record?: UploadRecord;
   failure?: CloudSendFailure;
   neededBytes?: number;
   freeBytes?: number;
@@ -182,14 +181,6 @@ export type CloudSendFailure =
   | { kind: 'sourceChanged' }
   | { kind: 'described'; message: string }
   | { kind: 'other' };
-
-export interface CloudUploadRequest {
-  /** The upload record's `clientRequestId` in the main process. */
-  clientRequestId: string;
-  messageId: string;
-  /** The objective of `/goal <objective>` that started the task, set as its goal once the upload ends. */
-  goalObjective?: string;
-}
 
 /** One write-back shown in a conversation: its turn of changes and what was kept aside. */
 export interface CloudWriteBackTurn {
@@ -240,12 +231,6 @@ interface CloudTaskState {
   links: Record<string, CloudTaskLink>;
   /** Local conversation id → its write-backs, oldest first. Persisted. */
   writeBackTurns: Record<string, CloudWriteBackTurn[]>;
-  /**
-   * Local conversation id → its upload that has not created the task yet. Persisted: the main
-   * process resumes the upload after a restart, and the conversation is joined to the task it
-   * creates.
-   */
-  uploadRequests: Record<string, CloudUploadRequest>;
   /** Server conversation id → its state. */
   conversations: Record<string, CloudConversationState>;
   /** Server conversation id → its goal (`conversations.list`, `goal.changed`). */
@@ -373,7 +358,6 @@ interface CloudTaskActions {
   link: (localId: string, cloudId: string, serverId: string) => void;
   /** The conversation no longer shows a cloud task: it moved back to this computer. */
   unlink: (localId: string) => void;
-  setUploadRequest: (localId: string, request: CloudUploadRequest | null) => void;
   /** The server's list, read on the connection of `snapshot` under the server's `dataEpoch`. */
   setConversations: (items: ListedConversations, snapshot?: CloudSnapshot, events?: CloudListEvent[], dataEpoch?: string) => void;
   setConversationMetadata: (entry: ListedConversations[number], snapshot: CloudSnapshot, latest?: CloudRunEvent, dataEpoch?: string) => void;
@@ -432,7 +416,6 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
     (set, get) => ({
       links: {},
       writeBackTurns: {},
-      uploadRequests: {},
       runHistory: {},
       conversations: {},
       goals: {},
@@ -457,13 +440,6 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         const links = { ...state.links };
         delete links[localId];
         return { links };
-      }),
-
-      setUploadRequest: (localId, request) => set((state) => {
-        const next = { ...state.uploadRequests };
-        if (request === null) delete next[localId];
-        else next[localId] = request;
-        return { uploadRequests: next };
       }),
 
       setConversations: (items, snapshot, events = [], dataEpoch) => set((state) => {
@@ -550,7 +526,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         return {
           links: without(state.links), writeBackTurns: without(state.writeBackTurns),
           needsFolder: without(state.needsFolder), resultFiles: without(state.resultFiles),
-          sends: without(state.sends), offers: without(state.offers), uploadRequests: without(state.uploadRequests), messages: without(state.messages),
+          sends: without(state.sends), offers: without(state.offers), messages: without(state.messages),
         };
       }),
 
@@ -652,16 +628,16 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
     }),
     {
       name: 'abu-cloud-tasks',
-      // v2: an upload request may carry `goalObjective`; a v1 blob is read as it is.
       // v3: a link names the server that holds its cloud task.
       // v4: keep unfinished runs and unread ends through a restart.
       // v6: a write-back may name its run and its folder; a v5 record is read as it is.
       // v7: the main process keeps later messages that are on their way (`followUps` goes).
       // v8: a write-back may name all its runs; a v7 record is read as it is.
-      version: 8,
+      // v9: the main process keeps new tasks that are on their way (`uploadRequests` goes).
+      version: 9,
       storage: createJSONStorage(() => recordStorage),
       migrate: async (persisted, version) => {
-        let state = persisted as Pick<CloudTaskState, 'links' | 'writeBackTurns' | 'uploadRequests' | 'runHistory'> & { followUps?: unknown };
+        let state = persisted as Pick<CloudTaskState, 'links' | 'writeBackTurns' | 'runHistory'> & { followUps?: unknown; uploadRequests?: unknown };
         if (version < 3) {
           // Before version 3 a link named the cloud task alone: it is a task of the server this
           // computer is paired with now, and without a paired server it names a task no more. A
@@ -688,6 +664,10 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
           state = { ...state };
           delete state.followUps;
         }
+        if (version < 9) {
+          state = { ...state };
+          delete state.uploadRequests;
+        }
         return state as CloudTaskStore;
       },
       // A record that could not be read (the paired server its links need was not answered) is
@@ -696,7 +676,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         if (error) console.error('[cloud] The record abu-cloud-tasks could not be read:', error);
       },
       partialize: (state) => ({
-        links: state.links, writeBackTurns: state.writeBackTurns, uploadRequests: state.uploadRequests, runHistory: state.runHistory,
+        links: state.links, writeBackTurns: state.writeBackTurns, runHistory: state.runHistory,
       }),
     },
   ),

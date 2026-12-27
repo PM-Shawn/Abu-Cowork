@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
+import { createAttachmentCopies } from '../../../electron/cloud/attachmentCopies.cjs';
 import { createPickedLocations } from '../../../electron/cloud/pickedLocations.cjs';
 import { createTemporaryNames } from '../../../electron/cloud/temporaryNames.cjs';
 import { createTransferHost } from '../../../electron/cloud/transfer.cjs';
@@ -16,18 +17,20 @@ import { createResults, registerResultMethods } from '../../../server/src/daemon
 import { memoryBulk, openFileSession, type FileSession, type MemoryBulk } from '../../../server/src/daemon/testing/fileServer';
 import { runOf, script, startRunFixture, stateIs, until, type RunFixture } from '../../../server/src/daemon/testing/runFixture';
 import { pendingItems } from '../../../server/src/daemon/waits';
-import { registerStorageMethods } from '../../../server/src/daemon/storage';
 import { createUploads, registerUploadMethods } from '../../../server/src/daemon/uploads';
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
+import { getSetting } from '../../../server/src/store/settings';
 import type { CloudAction } from './bridge';
 import { messageWithAttachments, planCloudAttachments } from './attachments';
-import { addAttachmentsToCloudFolder, addFilesToCloudFolder, createCloudFolder, listCloudFolderFiles, saveCloudFolderFile } from './cloudFolders';
+import { addFilesToCloudFolder, createCloudFolder, listCloudFolderFiles, saveCloudFolderFile } from './cloudFolders';
 import { RpcErrorCode, UPLOAD_ENTRY_BYTES } from '@abu/protocol';
-import {
-  abortUpload, checkSpace, estimateUpload, estimateUploadSeconds, prepareCloudTask, resumeCloudTasks, scanFolder, sendCloudTask, startCloudTask,
-  type CloudTaskDeps,
-} from './uploadPlan';
-import { CloudDisconnectedError } from './client';
+import { recordedTransport } from '@/test/operationDesk';
+import { stepCreateTask } from './createTask';
+import type { DataLine } from './dataLine';
+import { OperationRound, releaseUpload, type OperationEnd } from './operationRounds';
+import type { Operation } from './operations';
+import { checkSpace, estimateUpload, estimateUploadSeconds, scanFolder, type CloudTaskDeps } from './uploadPlan';
+import type { UploadRecord } from './uploadRecords';
 import {
   chooseSaveFolder, chooseWriteBackFolder, pendingWriteBacks, saveResultFile, writeBack, writeBackPending, type WriteBackDeps, type WriteBackRecorder,
 } from './writeBack';
@@ -125,6 +128,9 @@ describe('cloud tasks from this computer', () => {
   let recordSets: Array<ReturnType<typeof createUploadRecords>>;
   let bulks: MemoryBulk[];
   let home: string;
+  let line: DataLine;
+  /** The page of the app started last, and its records: the requests of records leave through them. */
+  let page: { records: ReturnType<typeof createUploadRecords>; sender: { isDestroyed(): boolean } };
 
   beforeEach(async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
@@ -143,6 +149,7 @@ describe('cloud tasks from this computer', () => {
     await session?.close();
     await fixture?.close();
     await fs.rm(home, { recursive: true, force: true });
+    vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 
@@ -154,9 +161,10 @@ describe('cloud tasks from this computer', () => {
     registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
     registerResultMethods(router, createResults(fixture.store, transfers));
     registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
-    // `tasks.abandonCreate`; no method here measures space or removes files.
-    registerStorageMethods(router, fixture.store, () => fixture.service, undefined as never, undefined as never);
-    session = await openFileSession(fixture.store, { router, events: fixture.events });
+    session = await openFileSession(fixture.store, {
+      router, events: fixture.events, through: recordedTransport(() => ({ operations: page.records.operations, sender: page.sender, line })),
+    });
+    line = { serverId: session.identity.serverId, deviceId: session.device.deviceId, dataEpoch: getSetting(fixture.store, 'dataEpoch')! };
   }
 
   /** The Electron main process as it is after the app starts: records on disk, no connection yet. */
@@ -168,7 +176,10 @@ describe('cloud tasks from this computer', () => {
     recordSets.push(records);
     const publisher = filePublisher(options.writes ?? []);
     const picked = createPickedLocations(path.join(home, 'app-data'));
+    const attachmentCopies = createAttachmentCopies(path.join(home, 'app-data'), () => records.attachmentFolders());
+    const sender = { isDestroyed: () => false };
     const host = createTransferHost({
+      copiesOfAttachments: attachmentCopies,
       dataDir: path.join(home, 'app-data'), appDataDir: path.join(home, 'app-data'), records, publisher, platform: options.platform ?? process.platform,
       clock: options.clock ?? stepClock(), chooseFolder: options.chooseFolder ?? (async () => null), picked,
       copies: createWriteBackCopies({
@@ -184,20 +195,76 @@ describe('cloud tasks from this computer', () => {
     });
     hosts.push(host);
     const calls: Array<{ action: string; request: Record<string, unknown> }> = [];
-    const server = { serverId: session.identity.serverId };
     const deps: CloudTaskDeps = {
       call: session.client.call.bind(session.client),
       // The renderer reaches the main process through IPC: requests and answers are copies.
       host: async <T,>(action: CloudAction, request: Record<string, unknown>) => {
         calls.push({ action, request });
         options.fail?.(action, request);
-        return structuredClone(await host.dispatch(action, structuredClone(request), server)) as T;
+        const asked = structuredClone(request);
+        return structuredClone(await (action.startsWith('operations.') ? records.operations.dispatch(action, asked, sender) : host.dispatch(action, asked, line))) as T;
       },
-      serverId: server.serverId,
-      deviceId: session.device.deviceId,
+      serverId: line.serverId,
+      deviceId: line.deviceId,
       newRequestId: () => randomUUID(),
     };
-    return { deps, calls, records };
+    page = { records, sender };
+    vi.stubGlobal('__ABU_SHELL__', {
+      cloud: (action: CloudAction, request: Record<string, unknown> = {}) => deps.host(action, request).then(
+        value => ({ ok: true, value }),
+        (error: { code?: string; message: string }) => ({ ok: false, error: { code: error.code ?? 'internal', message: error.message } }),
+      ),
+    });
+    return { deps, calls, records, attachmentCopies };
+  }
+  type App = ReturnType<typeof startApp>;
+
+  interface TaskFiles { root?: string; attachments?: ReturnType<typeof planCloudAttachments>['staged']; cloudFolderId?: string; messageId?: string }
+
+  /** Reads the files of a new task and keeps its request, as a press on send does. */
+  async function prepareTask(app: App, message: string, { root, attachments = [], cloudFolderId, messageId = randomUUID() }: TaskFiles = {}) {
+    const kind = cloudFolderId !== undefined ? 'cloudFolder' : root !== undefined || attachments.length > 0 ? 'upload' : 'empty';
+    const [op] = await app.deps.host<Operation[]>('upload.prepareTask', {
+      serverId: line.serverId, root: root ?? null, attachments,
+      operation: {
+        opId: randomUUID(), kind: 'createTask', line, method: 'tasks.create',
+        params: {
+          conversationId: randomUUID(), messageId, clientRequestId: randomUUID(), message, ...TASK,
+          workspace: { kind, ...(cloudFolderId !== undefined && { cloudFolderId }) },
+        },
+        local: { conversationId: 'here', content: message, timestamp: 1, text: message, imagePaths: [], filePaths: [], folderPath: root ?? null },
+      },
+    });
+    return op;
+  }
+
+  /** The files of the request, as the main process keeps them. */
+  const uploadOf = (app: App, op: Operation) => app.records.get('upload', op.upload!.key!) as UploadRecord;
+
+  /** Goes on with the request as far as it gets: how it ended, or why it stopped. */
+  async function drive(op: Operation) {
+    const ends: OperationEnd[] = [];
+    const round = new OperationRound(session.client, line, {
+      releaseUpload,
+      createTask: { step: stepCreateTask, settle: async end => { ends.push(end); return undefined; } },
+    });
+    await round.drive(op.subject);
+    return { ends, stopped: round.stopOf(op.opId) };
+  }
+
+  /** The conversation of a task the server took. */
+  async function send(op: Operation): Promise<string> {
+    const { ends } = await drive(op);
+    expect(ends).toMatchObject([{ op: { opId: op.opId }, outcome: { accepted: true, answer: { conversationId: op.subject } } }]);
+    return op.subject;
+  }
+
+  /** The app quits: nothing of it is left but what it kept on disk. */
+  async function quit() {
+    for (const host of hosts) await host.dispose();
+    for (const records of recordSets) records.close();
+    recordSets = [];
+    hosts = [];
   }
 
   function writeBackDeps(deps: CloudTaskDeps, recorder: WriteBackRecorder): WriteBackDeps {
@@ -260,20 +327,20 @@ describe('cloud tasks from this computer', () => {
     // The preview before sending keeps nothing: an app that quits here has no upload to resume.
     const preview = await scanFolder(app.deps, root);
     expect(await app.records.list('upload', session.identity.serverId)).toEqual([]);
-    const prepared = await prepareCloudTask(app.deps, { root, task: { message: 'TASK_FOLDER', ...TASK } });
-    expect(preview).toEqual(prepared.scan);
-    expect(prepared.scan.excluded).toEqual([
+    const op = await prepareTask(app, 'TASK_FOLDER', { root });
+    const { scan } = uploadOf(app, op);
+    expect(preview).toEqual(scan);
+    expect(scan!.excluded).toEqual([
       { path: '.env', reason: 'sensitive' },
       { path: '.ssh', reason: 'sensitive' },
       { path: 'certs/server.pem', reason: 'sensitive' },
       { path: 'outside.txt', reason: 'linkOutside' },
     ]);
-    const sent = await sendCloudTask(app.deps, prepared);
+    const conversationId = op.subject;
+    const { ends } = await drive(op);
+    expect(ends).toMatchObject([{ outcome: { accepted: true, answer: { conversationId } } }]);
     // It starts at once: no place in the queue.
-    expect(sent).toMatchObject({ status: 'created' });
-    expect(sent).not.toHaveProperty('queuePosition');
-    if (sent.status !== 'created') throw new Error('not created');
-    const { conversationId } = sent;
+    expect(ends[0].outcome!.answer).not.toHaveProperty('queuePosition');
     expect(await app.records.list('upload', session.identity.serverId)).toEqual([]);
 
     const uploaded = workspace(conversationId);
@@ -357,14 +424,13 @@ describe('cloud tasks from this computer', () => {
     const root = await folder({ 'notes.txt': 'notes', 'ı.txt': 'dotless', 'i.txt': 'dotted' });
     const app = startApp();
 
-    const prepared = await prepareCloudTask(app.deps, { root, task: { message: 'TASK_NAMES', ...TASK } });
-    expect(prepared.scan.excluded).toEqual([{ path: 'i.txt', reason: 'nameConflict' }, { path: 'ı.txt', reason: 'nameConflict' }]);
-    const sent = await sendCloudTask(app.deps, prepared);
-    if (sent.status !== 'created') throw new Error('not created');
-    expect(await fs.readdir(workspace(sent.conversationId))).toEqual(['notes.txt']);
-    expect(await settle(sent.conversationId)).toBe('finished');
+    const op = await prepareTask(app, 'TASK_NAMES', { root });
+    expect(uploadOf(app, op).scan!.excluded).toEqual([{ path: 'i.txt', reason: 'nameConflict' }, { path: 'ı.txt', reason: 'nameConflict' }]);
+    const conversationId = await send(op);
+    expect(await fs.readdir(workspace(conversationId))).toEqual(['notes.txt']);
+    expect(await settle(conversationId)).toBe('finished');
 
-    expect(await session.client.call('results.changes', { conversationId: sent.conversationId })).toMatchObject({ excluded: [] });
+    expect(await session.client.call('results.changes', { conversationId })).toMatchObject({ excluded: [] });
     const [result] = await writeBackPending(writeBackDeps(app.deps, undoRecorder().recorder));
     expect(result).toMatchObject({ status: 'done', applied: [{ path: 'notes.txt', outcome: 'written', newSha256: sha('cloud notes') }] });
     expect(await read(path.join(root, 'notes.txt'))).toBe('cloud notes');
@@ -383,89 +449,40 @@ describe('cloud tasks from this computer', () => {
     const first = startApp({ fail: (action) => {
       if (action === 'upload.chunk' && ++chunks === 3) throw new Error('The computer went to sleep');
     } });
-    const prepared = await prepareCloudTask(first.deps, { root, task: { message: 'TASK_BIG', ...TASK } });
-    expect(prepared.scan.files.find((file) => file.path === 'big.bin')?.chunks).toHaveLength(3);
-    await expect(sendCloudTask(first.deps, prepared)).rejects.toThrow('The computer went to sleep');
+    const op = await prepareTask(first, 'TASK_BIG', { root });
+    expect(uploadOf(first, op).scan!.files.find((file) => file.path === 'big.bin')?.chunks).toHaveLength(3);
+    expect(await drive(op)).toMatchObject({ ends: [], stopped: { message: 'The computer went to sleep' } });
 
     // The app quits and starts again; its records still hold the upload.
-    for (const host of hosts) await host.dispose();
-    for (const records of recordSets) records.close();
-    recordSets = [];
-    hosts = [];
+    await quit();
     const again = startApp();
     const [unfinished] = await again.records.list('upload', session.identity.serverId);
     expect(unfinished.confirmed).toHaveLength(2);
-    const results = await resumeCloudTasks(again.deps);
-    expect(results).toMatchObject([{ result: { status: 'created' } }]);
+    const conversationId = await send(op);
     const resent = again.calls.filter((call) => call.action === 'upload.chunk').map((call) => call.request.chunkSha256);
     expect(resent).toHaveLength(2);
     expect(resent.some((digest) => unfinished.confirmed.includes(digest as string))).toBe(false);
-    const created = results[0].result;
-    if (created.status !== 'created') throw new Error('not created');
-    expect((await fs.readFile(path.join(workspace(created.conversationId), 'big.bin'))).equals(big)).toBe(true);
+    expect((await fs.readFile(path.join(workspace(conversationId), 'big.bin'))).equals(big)).toBe(true);
     expect(await again.records.list('upload', session.identity.serverId)).toEqual([]);
   }, 120_000);
-
-  /** `deps` whose `tasks.create` is lost with the connection, before the server gets it or after it answered. */
-  function losingCreate(deps: CloudTaskDeps, when: 'before' | 'after'): CloudTaskDeps {
-    const call = (async (method: string, params: unknown, options?: unknown) => {
-      if (method !== 'tasks.create') return (deps.call as (...args: unknown[]) => Promise<unknown>)(method, params, options);
-      if (when === 'after') await (deps.call as (...args: unknown[]) => Promise<unknown>)(method, params, options);
-      throw new CloudDisconnectedError();
-    }) as CloudTaskDeps['call'];
-    return { ...deps, call };
-  }
-  const conversationsOf = () => fixture.store.db.prepare('SELECT id, deleted_at FROM conversations').all() as Array<{ id: string; deleted_at: number | null }>;
-
-  it('gives up a task whose request never reached the server, and the same request sent later creates none', async () => {
-    await open(script({ TASK_GIVEN_UP: ['Done.'] }));
-    const root = await folder({ 'a.txt': 'a' });
-    const app = startApp();
-    const lost = losingCreate(app.deps, 'before');
-    const prepared = await prepareCloudTask(lost, { root, task: { message: 'TASK_GIVEN_UP', ...TASK } });
-    await expect(sendCloudTask(lost, prepared)).rejects.toBeInstanceOf(CloudDisconnectedError);
-
-    await abortUpload(app.deps, prepared);
-
-    expect(app.calls.map((call) => call.action)).toContain('upload.forget');
-    expect(await app.records.list('upload', session.identity.serverId)).toEqual([]);
-    await expect(app.deps.call('tasks.create', {
-      ...prepared.task, workspace: { kind: 'empty' }, origin: { deviceId: app.deps.deviceId }, clientRequestId: prepared.createRequestId,
-    })).rejects.toMatchObject({ code: RpcErrorCode.createAbandoned });
-    expect(conversationsOf()).toEqual([]);
-  });
-
-  it('gives up a task the server created whose answer was lost: the server deletes it', async () => {
-    await open(script({ TASK_ANSWER_LOST: ['Done.'] }));
-    const root = await folder({ 'a.txt': 'a' });
-    const app = startApp();
-    const lost = losingCreate(app.deps, 'after');
-    const prepared = await prepareCloudTask(lost, { root, task: { message: 'TASK_ANSWER_LOST', ...TASK } });
-    await expect(sendCloudTask(lost, prepared)).rejects.toBeInstanceOf(CloudDisconnectedError);
-    const [made] = conversationsOf();
-    expect(made).toMatchObject({ deleted_at: null });
-
-    await abortUpload(app.deps, prepared);
-
-    expect(conversationsOf()).toEqual([{ id: made!.id, deleted_at: expect.any(Number) }]);
-    expect(await app.records.list('upload', session.identity.serverId)).toEqual([]);
-  });
 
   it('does not send a folder larger than the server has room for, and says both numbers', async () => {
     await open(script({}), 5 * GIB + 10);
     const root = await folder({ 'report.txt': '0123456789abcdefghij' });
     const app = startApp();
-    const prepared = await prepareCloudTask(app.deps, { root, task: { message: 'TASK_FULL', ...TASK } });
+    const op = await prepareTask(app, 'TASK_FULL', { root });
+    const { files } = uploadOf(app, op).scan!;
     // The file, and an entry for the file and for the folder.
     const neededBytes = 20 + 2 * UPLOAD_ENTRY_BYTES;
-    expect(checkSpace(prepared.scan.files, new Set(), 10)).toEqual({ fits: false, neededBytes, freeBytes: 10 });
+    expect(checkSpace(files, new Set(), 10)).toEqual({ fits: false, neededBytes, freeBytes: 10 });
     // Once the server holds the chunk, the entries are all it still needs.
-    expect(checkSpace(prepared.scan.files, new Set(prepared.scan.files[0].chunks), 2 * UPLOAD_ENTRY_BYTES)).toEqual({ fits: true });
-    expect(await sendCloudTask(app.deps, prepared)).toEqual({ status: 'noSpace', neededBytes, freeBytes: 10 });
+    expect(checkSpace(files, new Set(files[0].chunks), 2 * UPLOAD_ENTRY_BYTES)).toEqual({ fits: true });
+    expect((await drive(op)).ends).toEqual([]);
+    expect(await app.deps.host('operations.list', {})).toMatchObject([{ opId: op.opId, state: 'blocked', problem: 'noSpace' }]);
+    expect(uploadOf(app, op)).toMatchObject({ state: 'noSpace', space: { neededBytes, freeBytes: 10 } });
+    // It waits for the person: going on by itself sends nothing.
+    expect((await drive(op)).ends).toEqual([]);
     expect(app.calls.some((call) => call.action === 'upload.chunk')).toBe(false);
-    const [kept] = await app.records.list('upload', session.identity.serverId);
-    expect(kept).toMatchObject({ state: 'noSpace', space: { neededBytes, freeBytes: 10 } });
-    expect(await resumeCloudTasks(app.deps)).toEqual([]);
   }, 60_000);
 
   it('measures the speed with test data the first time, then estimates from the last upload to this server', async () => {
@@ -480,10 +497,7 @@ describe('cloud tasks from this computer', () => {
 
     // Known from now on: no test data is sent again, also after the app starts again.
     expect(await estimateUpload(app.deps)).toEqual(first);
-    for (const host of hosts) await host.dispose();
-    for (const records of recordSets) records.close();
-    recordSets = [];
-    hosts = [];
+    await quit();
     const again = startApp();
     expect(await estimateUpload(again.deps)).toEqual(first);
     expect(again.calls.some((call) => call.action === 'upload.speedTest')).toBe(false);
@@ -492,8 +506,7 @@ describe('cloud tasks from this computer', () => {
     const root = path.join(home, 'Data');
     await fs.mkdir(root);
     await fs.writeFile(path.join(root, 'data.bin'), Buffer.alloc(2 * 1024 * 1024, 7));
-    const sent = await sendCloudTask(again.deps, await prepareCloudTask(again.deps, { root, task: { message: 'TASK_SPEED', ...TASK } }));
-    expect(sent).toMatchObject({ status: 'created' });
+    await send(await prepareTask(again, 'TASK_SPEED', { root }));
     expect(await estimateUpload(again.deps)).toEqual({ freeBytes: 3 * GIB, capacityKind: 'disk', bytesPerSecond: 20 * 1024 * 1024 });
   }, 60_000);
 
@@ -503,43 +516,36 @@ describe('cloud tasks from this computer', () => {
     } }] }, 'Done.'] }));
     const root = await folder({ 'x.txt': 'x', 'y.txt': 'y', 'z.txt': 'z' });
     const first = startApp();
-    const sent = await sendCloudTask(first.deps, await prepareCloudTask(first.deps, { root, task: { message: 'TASK_THREE', ...TASK } }));
-    if (sent.status !== 'created') throw new Error('not created');
-    expect(await settle(sent.conversationId)).toBe('finished');
+    const conversationId = await send(await prepareTask(first, 'TASK_THREE', { root }));
+    expect(await settle(conversationId)).toBe('finished');
 
     // Quits after y.txt is in place, before its outcome is kept.
     let saves = 0;
     const quitting = startApp({ fail: (action) => {
       if (action === 'writeBack.save' && ++saves === 3) throw new Error('The app quit');
     } });
-    await expect(writeBack(writeBackDeps(quitting.deps, undoRecorder().recorder), sent.conversationId, root)).rejects.toThrow('The app quit');
+    await expect(writeBack(writeBackDeps(quitting.deps, undoRecorder().recorder), conversationId, root)).rejects.toThrow('The app quit');
     expect(await read(path.join(root, 'x.txt'))).toBe('X');
     expect(await read(path.join(root, 'y.txt'))).toBe('Y');
     expect(await read(path.join(root, 'z.txt'))).toBe('z');
 
-    for (const host of hosts) await host.dispose();
-    for (const records of recordSets) records.close();
-    recordSets = [];
-    hosts = [];
+    await quit();
     const writes: PublisherWrite[] = [];
     // Quits again after the server took the results, before the record is gone.
     const again = startApp({ writes, fail: (action) => {
       if (action === 'writeBack.forget') throw new Error('The app quit');
     } });
     const undo = undoRecorder();
-    await expect(writeBack(writeBackDeps(again.deps, undo.recorder), sent.conversationId, root)).rejects.toThrow('The app quit');
+    await expect(writeBack(writeBackDeps(again.deps, undo.recorder), conversationId, root)).rejects.toThrow('The app quit');
     expect(writes.map((write) => write.name)).toEqual(['z.txt']);
     expect(await read(path.join(root, 'z.txt'))).toBe('Z');
     expect(undo.loops).toHaveLength(1);
 
-    for (const host of hosts) await host.dispose();
-    for (const records of recordSets) records.close();
-    recordSets = [];
-    hosts = [];
+    await quit();
     const last = startApp({ writes });
-    const result = await writeBack(writeBackDeps(last.deps, undoRecorder().recorder), sent.conversationId, root);
+    const result = await writeBack(writeBackDeps(last.deps, undoRecorder().recorder), conversationId, root);
     // Every file was already written and the server knows it: this pass changes nothing and records no turn.
-    expect(result).toEqual({ status: 'done', conversationId: sent.conversationId, root, runId: expect.any(String), runIds: [], asideNames: {}, loopId: null, excluded: [], applied: [
+    expect(result).toEqual({ status: 'done', conversationId, root, runId: expect.any(String), runIds: [], asideNames: {}, loopId: null, excluded: [], applied: [
       { path: 'x.txt', outcome: 'written', newSha256: sha('X') }, { path: 'y.txt', outcome: 'written', newSha256: sha('Y') },
       { path: 'z.txt', outcome: 'written', newSha256: sha('Z') },
     ] });
@@ -553,11 +559,9 @@ describe('cloud tasks from this computer', () => {
     const root = await folder({ 'notes.txt': 'original' });
     const app = startApp();
     await fs.writeFile(path.join(root, 'notes.txt'), 'edited before scan');
-    const prepared = await prepareCloudTask(app.deps, { root, task: { message: 'TASK_BASE', ...TASK } });
-    expect(prepared.scan?.files[0].sha256).toBe(sha('edited before scan'));
-    const sent = await sendCloudTask(app.deps, prepared);
-    if (sent.status !== 'created') throw new Error('not created');
-    expect(await settle(sent.conversationId)).toBe('finished');
+    const op = await prepareTask(app, 'TASK_BASE', { root });
+    expect(uploadOf(app, op).scan!.files[0].sha256).toBe(sha('edited before scan'));
+    expect(await settle(await send(op))).toBe('finished');
     const [result] = await writeBackPending(writeBackDeps(app.deps, undoRecorder().recorder));
     expect(result).toMatchObject({ status: 'done', asideNames: {}, applied: [{ path: 'notes.txt', outcome: 'written' }] });
     expect(await read(path.join(root, 'notes.txt'))).toBe('cloud');
@@ -567,12 +571,12 @@ describe('cloud tasks from this computer', () => {
     await open(script({ TASK_MOVED: ['Done.'] }));
     const root = await folder({ 'notes.txt': 'original' });
     const app = startApp();
-    const input = { root, task: { message: 'TASK_MOVED', ...TASK } };
-    const prepared = await prepareCloudTask(app.deps, input);
+    const op = await prepareTask(app, 'TASK_MOVED', { root });
     await fs.rename(root, path.join(home, 'Moved'));
-    await expect(prepareCloudTask(app.deps, input)).rejects.toMatchObject({ code: 'ENOENT' });
-    await expect(sendCloudTask(app.deps, prepared)).rejects.toMatchObject({ code: 'sourceChanged' });
-    expect(conversationsOf()).toEqual([]);
+    await expect(prepareTask(app, 'TASK_MOVED', { root })).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await drive(op)).ends).toEqual([]);
+    expect(await app.deps.host('operations.list', {})).toMatchObject([{ opId: op.opId, state: 'blocked', problem: 'sourceChanged' }]);
+    expect(fixture.store.db.prepare('SELECT id FROM conversations').all()).toEqual([]);
     expect(fixture.store.db.prepare('SELECT id FROM runs').all()).toEqual([]);
   }, 120_000);
 
@@ -581,16 +585,15 @@ describe('cloud tasks from this computer', () => {
     const root = await folder({ 'notes.txt': 'notes' });
     const picked = path.join(home, 'Picked');
     const app = startApp({ chooseFolder: async () => picked });
-    const sent = await sendCloudTask(app.deps, await prepareCloudTask(app.deps, { root, task: { message: 'TASK_GONE', ...TASK } }));
-    if (sent.status !== 'created') throw new Error('not created');
-    expect(await settle(sent.conversationId)).toBe('finished');
+    const conversationId = await send(await prepareTask(app, 'TASK_GONE', { root }));
+    expect(await settle(conversationId)).toBe('finished');
     await fs.rename(root, path.join(home, 'Moved'));
 
     const deps = writeBackDeps(app.deps, undoRecorder().recorder);
-    expect(await writeBackPending(deps)).toEqual([{ status: 'needsFolder', conversationId: sent.conversationId }]);
+    expect(await writeBackPending(deps)).toEqual([{ status: 'needsFolder', conversationId }]);
     await fs.mkdir(picked);
-    expect(await chooseWriteBackFolder(deps, sent.conversationId, '选择存放位置')).toBe(picked);
-    expect(await writeBack(deps, sent.conversationId, picked)).toMatchObject({ status: 'done', root: picked, asideNames: {} });
+    expect(await chooseWriteBackFolder(deps, conversationId, '选择存放位置')).toBe(picked);
+    expect(await writeBack(deps, conversationId, picked)).toMatchObject({ status: 'done', root: picked, asideNames: {} });
     expect(await read(path.join(picked, 'notes.txt'))).toBe('cloud');
     expect(await read(path.join(home, 'Moved', 'notes.txt'))).toBe('notes');
   }, 60_000);
@@ -600,14 +603,13 @@ describe('cloud tasks from this computer', () => {
     const root = await folder({ 'tool.sh': { content: 'echo tool', mode: 0o755 } });
     const writes: PublisherWrite[] = [];
     const app = startApp({ platform: 'win32', writes });
-    const prepared = await prepareCloudTask(app.deps, { root, task: { message: 'TASK_WIN', ...TASK } });
-    expect(prepared.scan.files).toMatchObject([{ path: 'tool.sh', executable: false }]);
-    const sent = await sendCloudTask(app.deps, prepared);
-    if (sent.status !== 'created') throw new Error('not created');
-    expect((await fs.stat(path.join(workspace(sent.conversationId), 'tool.sh'))).mode & 0o111).toBe(0);
-    expect(await settle(sent.conversationId)).toBe('finished');
+    const op = await prepareTask(app, 'TASK_WIN', { root });
+    expect(uploadOf(app, op).scan!.files).toMatchObject([{ path: 'tool.sh', executable: false }]);
+    const conversationId = await send(op);
+    expect((await fs.stat(path.join(workspace(conversationId), 'tool.sh'))).mode & 0o111).toBe(0);
+    expect(await settle(conversationId)).toBe('finished');
 
-    expect(await writeBack(writeBackDeps(app.deps, undoRecorder().recorder), sent.conversationId, root)).toMatchObject({ status: 'done' });
+    expect(await writeBack(writeBackDeps(app.deps, undoRecorder().recorder), conversationId, root)).toMatchObject({ status: 'done' });
     expect(writes).toEqual([{ directory: root, name: 'tool.sh', replace: true, mode: undefined }]);
   }, 60_000);
 
@@ -623,21 +625,20 @@ describe('cloud tasks from this computer', () => {
     const message = messageWithAttachments('TASK_ATTACH', plan.paths);
     const app = startApp();
 
-    const prepared = await prepareCloudTask(app.deps, { root, task: { message, ...TASK }, attachments: plan.staged });
-    const sent = await sendCloudTask(app.deps, prepared);
-    if (sent.status !== 'created') throw new Error('not created');
-    const uploaded = workspace(sent.conversationId);
+    const conversationId = await send(await prepareTask(app, message, { root, attachments: plan.staged }));
+    const uploaded = workspace(conversationId);
     expect(await read(path.join(uploaded, '.abu-attachments', 'photo.png'))).toBe('png');
     expect(await read(path.join(uploaded, 'notes.txt'))).toBe('notes');
     // The task reads where each attachment is from its message.
-    expect(await settle(sent.conversationId)).toBe('finished');
+    expect(await settle(conversationId)).toBe('finished');
     const [request] = fixture.model.calls.filter((call) => JSON.stringify(call.messages).includes('TASK_ATTACH'));
     expect(JSON.stringify(request!.messages)).toContain('[Attachment: `/workspace/.abu-attachments/photo.png`]');
     expect(JSON.stringify(request!.messages)).toContain('[Attachment: `/workspace/notes.txt`]');
-    // The copy the upload read is gone with its record.
+    // The copy the upload read is no longer needed once its record is gone.
+    await app.attachmentCopies.dropUnused();
     expect(await fs.readdir(path.join(home, 'app-data', 'cloud-attachments'))).toEqual([]);
 
-    const result = await writeBack(writeBackDeps(app.deps, undoRecorder().recorder), sent.conversationId, root);
+    const result = await writeBack(writeBackDeps(app.deps, undoRecorder().recorder), conversationId, root);
     expect(result).toMatchObject({ status: 'done', applied: [{ path: 'seen.txt', outcome: 'written', newSha256: sha('pngnotes') }] });
     expect((await fs.readdir(root)).sort()).toEqual(['notes.txt', 'seen.txt']);
     expect(await pendingWriteBacks(app.deps)).toEqual([]);
@@ -651,34 +652,31 @@ describe('cloud tasks from this computer', () => {
     const plan = planCloudAttachments([path.join(desktop, 'photo.png')], null);
     const app = startApp();
 
-    const prepared = await prepareCloudTask(app.deps, {
-      root: null, task: { message: messageWithAttachments('TASK_IMAGE', plan.paths), ...TASK }, attachments: plan.staged,
-    });
-    expect(prepared.scan).toBeNull();
-    const sent = await sendCloudTask(app.deps, prepared);
-    if (sent.status !== 'created') throw new Error('not created');
-    expect(await settle(sent.conversationId)).toBe('finished');
-    expect(await read(path.join(workspace(sent.conversationId), 'copy.png'))).toBe('png');
+    const op = await prepareTask(app, messageWithAttachments('TASK_IMAGE', plan.paths), { attachments: plan.staged });
+    expect(uploadOf(app, op).scan).toBeNull();
+    const conversationId = await send(op);
+    expect(await settle(conversationId)).toBe('finished');
+    expect(await read(path.join(workspace(conversationId), 'copy.png'))).toBe('png');
     const { items } = await session.client.call('conversations.list', {});
-    expect(items.find((item) => item.id === sent.conversationId)).toMatchObject({ workspaceKind: 'upload', origin: { deviceId: session.device.deviceId } });
-    expect(items.find((item) => item.id === sent.conversationId)?.origin).not.toHaveProperty('path');
+    expect(items.find((item) => item.id === conversationId)).toMatchObject({ workspaceKind: 'upload', origin: { deviceId: session.device.deviceId } });
+    expect(items.find((item) => item.id === conversationId)?.origin).not.toHaveProperty('path');
     expect(await pendingWriteBacks(app.deps)).toEqual([]);
   }, 60_000);
 
   it('puts the attachments of a task in a cloud folder into a folder of the task', async () => {
-    await open(script({ TASK_CLOUD_ATTACH: [{ calls: [{ id: 'read', name: 'run_command', input: { command: 'cp .abu-attachments/m1/photo.png copy.png' } }] }, 'Done.'] }));
+    const messageId = randomUUID();
+    await open(script({ TASK_CLOUD_ATTACH: [{ calls: [{ id: 'read', name: 'run_command', input: { command: `cp .abu-attachments/${messageId}/photo.png copy.png` } }] }, 'Done.'] }));
     const desktop = path.join(home, 'Desktop');
     await fs.mkdir(desktop);
     await fs.writeFile(path.join(desktop, 'photo.png'), 'png');
     const app = startApp();
     const folderId = await createCloudFolder(app.deps, 'Material');
-    const plan = planCloudAttachments([path.join(desktop, 'photo.png')], null, 'm1');
+    const plan = planCloudAttachments([path.join(desktop, 'photo.png')], null, messageId);
 
-    await addAttachmentsToCloudFolder(app.deps, folderId, plan.staged, 'm1');
-    const created = await startCloudTask(app.deps, { task: { message: messageWithAttachments('TASK_CLOUD_ATTACH', plan.paths), ...TASK }, cloudFolderId: folderId });
-    expect(await settle(created.conversationId)).toBe('finished');
+    const op = await prepareTask(app, messageWithAttachments('TASK_CLOUD_ATTACH', plan.paths), { attachments: plan.staged, cloudFolderId: folderId, messageId });
+    expect(await settle(await send(op))).toBe('finished');
     expect(await listCloudFolderFiles(app.deps, folderId)).toMatchObject(expect.arrayContaining([
-      expect.objectContaining({ path: '.abu-attachments/m1/photo.png', sha256: sha('png') }),
+      expect.objectContaining({ path: `.abu-attachments/${messageId}/photo.png`, sha256: sha('png') }),
       expect.objectContaining({ path: 'copy.png', sha256: sha('png') }),
     ]));
   }, 60_000);
@@ -691,16 +689,16 @@ describe('cloud tasks from this computer', () => {
       titles.push(title);
       return downloads;
     } });
-    const created = await startCloudTask(app.deps, { task: { message: 'TASK_EMPTY', ...TASK } });
-    expect(await settle(created.conversationId)).toBe('finished');
-    const { changes } = await session.client.call('results.changes', { conversationId: created.conversationId });
+    const conversationId = await send(await prepareTask(app, 'TASK_EMPTY'));
+    expect(await settle(conversationId)).toBe('finished');
+    const { changes } = await session.client.call('results.changes', { conversationId });
     await fs.mkdir(downloads);
-    await expect(saveResultFile(app.deps, { conversationId: created.conversationId, change: changes[0], folder: downloads }))
+    await expect(saveResultFile(app.deps, { conversationId, change: changes[0], folder: downloads }))
       .rejects.toMatchObject({ code: 'invalid' });
     expect(await chooseSaveFolder(app.deps, '保存到电脑')).toBe(downloads);
     expect(titles).toEqual(['保存到电脑']);
     await fs.writeFile(path.join(downloads, 'made.txt'), 'mine');
-    expect(await saveResultFile(app.deps, { conversationId: created.conversationId, change: changes[0], folder: downloads })).toBe('made（云端）.txt');
+    expect(await saveResultFile(app.deps, { conversationId, change: changes[0], folder: downloads })).toBe('made（云端）.txt');
     expect(await read(path.join(downloads, 'made（云端）.txt'))).toBe('made');
     expect(await read(path.join(downloads, 'made.txt'))).toBe('mine');
 

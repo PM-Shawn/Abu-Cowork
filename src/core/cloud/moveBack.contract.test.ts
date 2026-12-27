@@ -218,7 +218,7 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
     useHandoffStore.setState({
       conversations: { [ID]: 'cloud' }, moveBacks: {}, sent: {}, serverConversations: {}, writableOn: {}, handOvers: {},
     });
-    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, offers: {}, messages: {}, needsFolder: {}, uploadRequests: {} });
+    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, offers: {}, messages: {}, needsFolder: {} });
     useToastStore.setState({ toasts: [] });
     open();
     await connected();

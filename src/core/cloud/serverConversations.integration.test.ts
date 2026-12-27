@@ -6,7 +6,7 @@ import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { createMemoryConversationFs } from '@/test/conversationWriterMemoryFs';
 import { startCloudDesk } from '@/test/cloudDesk';
-import { recordlessShell } from '@/test/uploadRecordAnswers';
+import { recordlessShell } from '@/test/recordlessShell';
 import { setSetting } from '../../../server/src/store/settings';
 import { startAutomationConnection } from './automationConnection';
 import { CloudDisconnectedError, CloudRequestTimeoutError, COPY_REQUEST_TIMEOUT_MS } from './client';

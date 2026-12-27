@@ -16,8 +16,8 @@ export default function MayHaveRun({ conversationId, ranIn }: { conversationId: 
   const index = useChatStore(state => state.conversationIndex);
   const handoff = useHandoffStore(useShallow(({ conversations, moveBacks, handOvers, sent, serverConversations }) =>
     ({ conversations, moveBacks, handOvers, sent, serverConversations })));
-  const cloudTasks = useCloudTaskStore(useShallow(({ links, sends, uploadRequests, conversations, copies, deletions }) =>
-    ({ links, sends, uploadRequests, conversations, copies, deletions })));
+  const cloudTasks = useCloudTaskStore(useShallow(({ links, sends, conversations, copies, deletions }) =>
+    ({ links, sends, conversations, copies, deletions })));
   const { where, opens } = placeOfRun(conversationId, ranIn, { snapshot, index, handoff, cloudTasks });
   return (
     <>

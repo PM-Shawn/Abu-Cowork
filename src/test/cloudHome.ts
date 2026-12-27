@@ -132,7 +132,7 @@ export async function openCloudHome(disk: Desk) {
   useHandoffStore.setState({ conversations: { [ID]: 'cloud' }, moveBacks: {}, sent, epochs: {}, serverConversations: {}, writableOn: {}, handOvers: {} });
   useCloudTaskStore.setState({
     links: {}, conversations: {}, goals: {}, sends: {}, offers: {}, messages: {},
-    needsFolder: {}, uploadRequests: {}, copies: {}, deletions: {}, deletedHere: {},
+    needsFolder: {}, copies: {}, deletions: {}, deletedHere: {},
   });
   useToastStore.setState({ toasts: [] });
   open();

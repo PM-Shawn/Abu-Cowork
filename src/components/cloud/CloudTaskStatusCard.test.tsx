@@ -1,24 +1,16 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { closeCloudTakeover, getCloudTakeoverState } from '@/core/cloud/takeover';
 import { getI18n, setLanguage } from '@/i18n';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
-import { fakeRequests } from '@/test/cloudRequests';
 import { useChatStore } from '@/stores/chatStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import TaskProgressPanel from '@/components/panel/TaskProgressPanel';
 import { useCloudTaskStore, type CloudSendState } from '@/stores/cloudTaskStore';
-import { useRunLocationStore } from '@/stores/runLocationStore';
-import { pendingDatabase } from '@/test/pendingDatabase';
-import { uploadRecordAnswers } from '@/test/uploadRecordAnswers';
-import type { UploadRecord } from '@/core/cloud/uploadRecords';
-import { scriptedConnection, scriptedServer } from '@/test/cloudLink';
-import { CLOSE_REMOVED } from '@/core/cloud/client';
-import { sendCloudTaskFromConversation } from '@/core/cloud/cloudTaskRuntime';
 import { runFailureReason } from '@abu/protocol';
 import { runFailureText } from '@/core/cloud/runFailure';
 import CloudTaskStatus, { CloudTaskFailure } from './CloudTaskStatusCard';
@@ -30,7 +22,7 @@ const TASK = { message: '整理这个文件夹', permissionMode: 'smart' as cons
 function emptyStore() {
   useCloudTaskStore.setState({
     runHistory: {}, concurrency: undefined,
-    links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {}, cloudFolders: [],
+    links: {}, writeBackTurns: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {}, cloudFolders: [],
   });
 }
 
@@ -44,14 +36,13 @@ function send(patch: Partial<CloudSendState>): CloudSendState {
   };
 }
 
-function renderStatus(onRunHere = vi.fn()) {
+function renderStatus() {
   render(
     <DesignSystemProvider>
-      <CloudTaskFailure conversationId={LOCAL_ID} onRunHere={onRunHere} onRetry={vi.fn()} />
+      <CloudTaskFailure conversationId={LOCAL_ID} onRetry={vi.fn()} />
       <CloudTaskStatus conversationId={LOCAL_ID} />
     </DesignSystemProvider>,
   );
-  return onRunHere;
 }
 
 describe('ConversationLocationBadge', () => {
@@ -306,239 +297,15 @@ describe('CloudTaskStatus', () => {
     act(() => closeCloudTakeover());
   });
 
-  it('shows what the model service answered for a failed run and leaves it out of a failed send', () => {
+  it('shows what the model service answered for a failed run', () => {
     useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
     useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'failed' }, PAIRED.server!.serverId);
     render(
       <DesignSystemProvider>
-        <CloudTaskFailure conversationId={LOCAL_ID} details={{ status: 400, summary: 'Rejected' }} onRunHere={vi.fn()} onRetry={vi.fn()} />
+        <CloudTaskFailure conversationId={LOCAL_ID} details={{ status: 400, summary: 'Rejected' }} onRetry={vi.fn()} />
       </DesignSystemProvider>,
     );
     expect(screen.getByRole('alert')).toHaveTextContent('发送失败HTTP 400Rejected');
-    act(() => useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'offline' } })));
-    expect(screen.getByRole('alert')).toHaveTextContent('服务器没有在线');
-    expect(screen.getByRole('alert')).not.toHaveTextContent('HTTP 400');
-  });
-
-  it('offers retry and runs the failed message on this computer on request', async () => {
-    useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
-    const deleteMessagesFrom = vi.spyOn(useChatStore.getState(), 'deleteMessagesFrom').mockImplementation(() => {});
-    useRunLocationStore.setState({ lastRunLocation: 'cloud' });
-    useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'offline' } }));
-    const onRunHere = renderStatus();
-
-    expect(screen.getByText('服务器没有在线')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' }));
-    await waitFor(() => expect(onRunHere).toHaveBeenCalledWith('整理这个文件夹'));
-    expect(deleteMessagesFrom).toHaveBeenCalledWith(LOCAL_ID, 'm1');
-    expect(useRunLocationStore.getState().lastRunLocation).toBe('local');
-    expect(useCloudTaskStore.getState().sends[LOCAL_ID]).toBeUndefined();
-    deleteMessagesFrom.mockRestore();
-  });
-
-  it('passes the goal objective to onRunHere when switching a failed /goal cloud upload to this computer', async () => {
-    useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
-    const deleteMessagesFrom = vi.spyOn(useChatStore.getState(), 'deleteMessagesFrom').mockImplementation(() => {});
-    useRunLocationStore.setState({ lastRunLocation: 'cloud' });
-    useCloudTaskStore.getState().setSend(LOCAL_ID, send({
-      phase: 'failed',
-      failure: { kind: 'offline' },
-      request: {
-        task: { ...TASK, message: '整理报表', goal: { objective: '整理报表' } } as never,
-        localFolderPath: '/Users/demo/reports',
-        attachments: [],
-        messageId: 'm1',
-      },
-    }));
-    const onRunHere = renderStatus();
-
-    fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' }));
-    await waitFor(() => expect(onRunHere).toHaveBeenCalledWith('整理报表', '整理报表'));
-    expect(deleteMessagesFrom).toHaveBeenCalledWith(LOCAL_ID, 'm1');
-    expect(useRunLocationStore.getState().lastRunLocation).toBe('local');
-    deleteMessagesFrom.mockRestore();
-  });
-
-  it('runs an offline first message here without a repeat confirmation when no create request left', async () => {
-    vi.useFakeTimers({ now: 1000 });
-    const records: UploadRecord[] = [];
-    const host = uploadRecordAnswers(records);
-    vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) =>
-      ({ ok: true, value: host[action](request) }) });
-    const endpoint = PAIRED.server!;
-    const server = scriptedServer(endpoint);
-    const connection = scriptedConnection(endpoint, server.transport);
-    vi.mocked(cloudConnection.getSnapshot).mockImplementation(connection.getSnapshot);
-    try {
-      await connection.start();
-      server.drop();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(connection.getSnapshot().status).toBe('offline');
-      await sendCloudTaskFromConversation(connection, LOCAL_ID, { task: TASK, localFolderPath: null, messageId: 'm1', attachments: [] });
-      expect(server.sent('tasks.create')).toEqual([]);
-      const onRunHere = renderStatus();
-      expect(screen.getByText('发送失败')).toBeVisible();
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' })));
-      expect(screen.queryByRole('alertdialog')).toBeNull();
-      expect(onRunHere).toHaveBeenCalledExactlyOnceWith(TASK.message);
-      expect(records[0].creating).toBeUndefined();
-      expect(records[0].state).toBe('abandoning');
-      expect(useCloudTaskStore.getState().sends[LOCAL_ID]).toBeUndefined();
-    } finally { connection.stop(); }
-  });
-
-  it.each([true, false])('requires confirmation after device removal with a lost create receipt (record present %s)', async present => {
-    vi.useFakeTimers({ now: 1000 });
-    const record = {
-      kind: 'upload' as const, serverId: 's', task: TASK, scan: null, state: 'uploading' as const,
-      workspace: { kind: 'empty' as const }, localConversationId: LOCAL_ID, messageId: 'm1',
-      clientRequestId: '224aa727-5000-4000-8000-000000000001', uploadId: null, confirmed: [], putRequestIds: {},
-      commitRequestId: '224aa727-5000-4000-8000-000000000002', createRequestId: '224aa727-5000-4000-8000-000000000003',
-    };
-    const database = pendingDatabase();
-    const host = vi.fn(async (action, request) => {
-      if (action === 'upload.prepare') return { ok: true, value: record };
-      if (action === 'upload.update') {
-        const marked = { ...record, ...request.patch };
-        if (present) database.putUpload(marked);
-        return { ok: true, value: marked };
-      }
-      return { ok: true, value: database.dispatch(action, request) };
-    });
-    vi.stubGlobal('__ABU_SHELL__', { cloud: host });
-    const endpoint = PAIRED.server!;
-    const server = scriptedServer(endpoint);
-    let removed = false;
-    const connection = scriptedConnection(endpoint, {
-      open: async target => {
-        const link = await server.transport.open(target);
-        return removed ? { ...link, read: async () => ({ closeCode: CLOSE_REMOVED }) } : link;
-      },
-    });
-    server.answerWith(method => {
-      expect(method).toBe('tasks.create');
-      server.drop();
-      return undefined;
-    });
-    vi.mocked(cloudConnection.getSnapshot).mockImplementation(connection.getSnapshot);
-    try {
-      await connection.start();
-      await sendCloudTaskFromConversation(connection, LOCAL_ID, { task: TASK, localFolderPath: null, messageId: 'm1', attachments: [] });
-      expect(server.sent('tasks.create')).toMatchObject([{ clientRequestId: record.createRequestId, message: TASK.message }]);
-      expect(connection.getSnapshot().status).toBe('offline');
-      removed = true;
-      await connection.connect();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(connection.getSnapshot().status).toBe('unpaired');
-      database.restart();
-      const onRunHere = renderStatus();
-      const choose = () => fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' }));
-      await act(async () => choose());
-      expect(onRunHere).not.toHaveBeenCalled();
-      expect(host).toHaveBeenCalledWith('ops.get', { kind: 'createTask', serverId: 's', requestId: record.createRequestId, uploadKey: record.clientRequestId });
-      expect(screen.getByText(getI18n().cloud.mayHaveRun)).toBeVisible();
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: '取消' })));
-      expect(onRunHere).not.toHaveBeenCalled();
-      await act(async () => choose());
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: '再做一次' })));
-      expect(onRunHere).toHaveBeenCalledTimes(1);
-    } finally { connection.stop(); }
-  });
-
-  it('asks before running locally when the create receipt is missing offline', async () => {
-    const record = {
-      kind: 'upload' as const, serverId: 's', task: TASK, scan: null, state: 'uploading' as const, creating: true, clientRequestId: 'r',
-      uploadId: null, confirmed: [], putRequestIds: {}, commitRequestId: 'commit', createRequestId: 'create',
-    };
-    vi.stubGlobal('__ABU_SHELL__', { cloud: vi.fn(async (action: string) => ({
-      ok: true, value: action === 'upload.list' ? [record] : { ...record, state: 'abandoning' },
-    })) });
-    const snapshot = vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
-      status: 'offline', revision: 1, server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' },
-    });
-    try {
-      useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'offline' }, record: { ...record, creating: undefined } }));
-      const onRunHere = renderStatus();
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' })));
-      expect(onRunHere).not.toHaveBeenCalled();
-      expect(screen.getByText(getI18n().cloud.mayHaveRun)).toBeVisible();
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: '再做一次' })));
-      expect(onRunHere).toHaveBeenCalledTimes(1);
-    } finally { snapshot.mockRestore(); vi.unstubAllGlobals(); }
-  });
-
-  it('runs here once while forgetting a failed cloud upload', async () => {
-    useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    const record = {
-      kind: 'upload' as const, serverId: 's', task: TASK, scan: null, state: 'uploading' as const, clientRequestId: 'r',
-      uploadId: null, confirmed: [], putRequestIds: {}, commitRequestId: 'commit', createRequestId: 'create',
-    };
-    let kept = record as { state: string };
-    const host = vi.fn(async (action: string) => {
-      if (action === 'upload.list') return { ok: true, value: [kept] };
-      if (action === 'upload.update') {
-        kept = { ...kept, state: 'abandoning' };
-        return { ok: true, value: kept };
-      }
-      await gate;
-      return { ok: true, value: null };
-    });
-    vi.stubGlobal('__ABU_SHELL__', { cloud: host });
-    const snapshot = vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
-      status: 'connected', revision: 1, dataEpoch: 'epoch-1', server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' },
-    });
-    const { call: abort, on } = fakeRequests();
-    abort.mockResolvedValue({ ok: true });
-    try {
-      useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'offline' }, record }));
-      const onRunHere = renderStatus();
-      const button = screen.getByRole('button', { name: '改用这台电脑' });
-      fireEvent.click(button);
-      expect.soft(button).toHaveAttribute('aria-disabled', 'true');
-      fireEvent.click(button);
-      await act(async () => { release(); });
-      expect(abort).toHaveBeenCalledExactlyOnceWith('uploads.abort', { beginRequestId: 'r', clientRequestId: expect.any(String) });
-      // The record notes that it is being given up before the server is asked, then goes.
-      expect(host.mock.calls.map(([action]) => action)).toEqual(['upload.list', 'upload.list', 'upload.update', 'upload.list', 'upload.forget']);
-      expect(onRunHere).toHaveBeenCalledTimes(1);
-    } finally {
-      on.mockRestore();
-      snapshot.mockRestore();
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it('says why a cloud folder refused an attachment held there in another spelling', () => {
-    useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'nameConflict' } }));
-    renderStatus();
-    expect(screen.getByText('和另一个文件只差大小写或写法，在有些电脑上会被当成同一个文件')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument();
-  });
-
-  it('says a folder of the same name is in the cloud folder when it refused an attachment for that', () => {
-    useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'nameTakenByFolder' } }));
-    renderStatus();
-    expect(screen.getByText('已经有同名的文件夹')).toBeInTheDocument();
-  });
-
-  it('says a file of the same name is in the cloud folder when it holds the name of a folder on the way', () => {
-    useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'nameTakenByFile' } }));
-    renderStatus();
-    expect(screen.getByText('已经有同名的文件')).toBeInTheDocument();
-  });
-
-  it('shows both sizes and retry when the folder does not fit', () => {
-    useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'noSpace', neededBytes: 20 * 1024 * 1024, freeBytes: 5 * 1024 * 1024 }));
-    renderStatus();
-    const status = screen.getByText('发送失败').parentElement!;
-    expect(status).toHaveTextContent('20.0 MB');
-    expect(status).toHaveTextContent('5.0 MB');
-    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '改用这台电脑' })).toBeInTheDocument();
   });
 
   it('names the missing workspace when its path is known', () => {

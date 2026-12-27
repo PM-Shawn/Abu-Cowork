@@ -22,7 +22,7 @@ export interface ConversationPlaceInput {
   /** The conversation's entry in the index of this computer; undefined while it is not listed. */
   entry: Pick<ConversationMeta, 'readOnly' | 'importedFrom'> | undefined;
   handoff: Pick<HandoffRecords, 'conversations' | 'moveBacks' | 'handOvers' | 'sent' | 'serverConversations'>;
-  cloudTasks: Pick<CloudTaskRecords, 'links' | 'sends' | 'uploadRequests' | 'conversations' | 'copies' | 'deletions'>;
+  cloudTasks: Pick<CloudTaskRecords, 'links' | 'sends' | 'conversations' | 'copies' | 'deletions'>;
 }
 
 export interface ConversationPlace {
@@ -53,7 +53,7 @@ export function conversationPlace(id: string, { snapshot, entry, handoff, cloudT
   const phase = handoff.conversations[id];
   const location = placeOf(id, phase, server?.serverId, server?.deviceId, handoff, cloudTasks);
   const sending = location === 'cloud' && !linkedCloudId(cloudTasks.links, id, server?.serverId)
-    && Boolean(cloudTasks.sends[id] || cloudTasks.uploadRequests[id]);
+    && cloudTasks.sends[id] !== undefined;
   const movable = snapshot.status === 'connected' && server !== null && entry !== undefined && !entry.importedFrom && !sending;
   let move: ConversationPlace['move'] = null;
   let moveAvailable = false;
@@ -131,7 +131,7 @@ function placeOf(
   if (phase !== undefined) return 'device';
   // The cloud task the conversation shows on the paired server.
   const linked = linkedCloudId(cloudTasks.links, id, serverId);
-  if (!linked && (cloudTasks.sends[id] || cloudTasks.uploadRequests[id])) return 'cloud';
+  if (!linked && cloudTasks.sends[id]) return 'cloud';
   if (serverId === undefined) return 'device';
   const listed = cloudTasks.conversations[serverIdOf(id, serverId, handoff, cloudTasks)];
   if (listed) return listed.location === 'cloud' ? 'cloud' : 'device';

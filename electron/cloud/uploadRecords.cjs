@@ -18,7 +18,7 @@ const { folderIdentity } = require('./folderIdentity.cjs');
 
 const { createOperations, TABLES: OPERATION_TABLES } = require('./operations.cjs');
 
-const VERSION = 4;
+const VERSION = 5;
 
 /** The digest that both sides know a message by. */
 function digestOf(content, attachments) {
@@ -117,6 +117,11 @@ function createUploadRecords(dataDir, now = Date.now) {
       ${OPERATION_TABLES}
     `);
     if (version < 4) convertInputs(db);
+    // From version 5 on every upload belongs to a record of `operations.cjs`, which has the request it is for.
+    if (version < 5) {
+      db.exec(`DELETE FROM records WHERE kind='upload' AND json_extract(body,'$.opId') IS NULL;
+        UPDATE records SET body=json_remove(body,'$.task','$.messageId','$.createRequestId') WHERE kind='upload';`);
+    }
     db.exec(`UPDATE local_inputs SET state='waiting',
       record=json_set(record,'$.fact','mayHaveRun','$.ranIn',COALESCE(json_extract(record,'$.ranIn'),local_conversation_id))
       WHERE state='running';
@@ -211,7 +216,7 @@ function createUploadRecords(dataDir, now = Date.now) {
     /** The folders under which the copies of attachments are kept (`attachmentCopies.cjs`). */
     attachmentFolders() {
       return new Set(db.prepare("SELECT body FROM records WHERE kind = 'upload'").all().map(decode)
-        .map(({ opId, clientRequestId }) => opId ?? clientRequestId));
+        .map(({ opId }) => opId));
     },
     close() {
       db.close();
@@ -220,7 +225,7 @@ function createUploadRecords(dataDir, now = Date.now) {
   /** What the server has been asked and has not finished (`operations.cjs`). */
   const moving = movingInputs(db);
   const operations = createOperations(db, now, records, moving);
-  return { ...records, pending: pendingActions(db, decode, operations), operations, waitingInputs: moving.waiting };
+  return { ...records, pending: pendingActions(db, operations), operations, waitingInputs: moving.waiting };
 }
 
 /** Where a message goes on. The server holds one it handed over until `inputs.confirm`, whatever becomes of it here. */
@@ -375,7 +380,7 @@ function leftBehind(db, line) {
  * The messages of `src/core/cloud/pendingOps.ts`. `keepOffer` keeps one for the message field, and
  * the others of `operations.cjs` know which messages of one origin ran, all in the same transaction.
  */
-function pendingActions(db, decode, { keepOffer, noteRun, withKnownRun, dropRun }) {
+function pendingActions(db, { keepOffer, noteRun, withKnownRun, dropRun }) {
   const { runOf } = require('../../src/core/cloud/operations.ts');
   const { localInput, pendingRequests } = require('../../src/core/cloud/pendingOps.ts');
   const { inputRecord, joinRecords, rootOf } = require('../../protocol/src/index.ts');
@@ -491,11 +496,6 @@ function pendingActions(db, decode, { keepOffer, noteRun, withKnownRun, dropRun 
     return copy;
   }
   function apply(action, p) {
-    if (action === 'ops.get') {
-      const row = db.prepare("SELECT body FROM records WHERE kind='upload' AND server_id=? AND client_request_id=?").get(p.serverId, p.uploadKey);
-      const upload = row && decode(row);
-      return upload?.createRequestId === p.requestId ? upload : null;
-    }
     if (action === 'inputs.list') {
       if (p.messageIds) return db.prepare(`SELECT * FROM local_inputs WHERE local_conversation_id=?
         AND message_id IN (SELECT value FROM json_each(?)) ORDER BY position`).all(p.localConversationId, JSON.stringify(p.messageIds)).map(read);

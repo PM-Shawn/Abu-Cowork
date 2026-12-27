@@ -77,13 +77,12 @@ it('leaves cloud tasks out and syncs a task moved back under the id the server g
   const server = { serverId: 'server', deviceId: 'office', serverEndpointId: 'paired', serverName: 'Office' };
   const meta = (id: string) => ({ id, title: id, createdAt: 101, updatedAt: 101, messageCount: 0 });
   using index = vi.spyOn(storage, 'loadIndex').mockResolvedValue({ version: 1, entries: {
-    task: meta('task'), sending: meta('sending'), resuming: meta('resuming'), back: meta('back'), fresh: meta('fresh'),
+    task: meta('task'), sending: meta('sending'), back: meta('back'), fresh: meta('fresh'),
   } });
   useCloudTaskStore.setState({
     links: { task: { cloudId: 'cloud-task', serverId: 'server' } },
     sends: { sending: { phase: 'preparing', sentBytes: 0, totalBytes: 0,
       request: { task: { message: 'm', permissionMode: 'smart', model: { providerId: 'p', modelId: 'm' } }, localFolderPath: null, attachments: [], messageId: 'm' } } },
-    uploadRequests: { resuming: { clientRequestId: 'upload', messageId: 'm' } },
   });
   useHandoffStore.setState({ serverConversations: { back: { serverId: 'server', conversationId: 'cloud-back' } } });
   const controller = new AbortController();
@@ -101,7 +100,7 @@ it('leaves cloud tasks out and syncs a task moved back under the id the server g
     expect(mirrored[0].index).toEqual({ version: 1, entries: { 'cloud-back': { ...meta('back'), id: 'cloud-back' } } });
   } finally {
     controller.abort();
-    useCloudTaskStore.setState({ links: {}, sends: {}, uploadRequests: {} });
+    useCloudTaskStore.setState({ links: {}, sends: {} });
     useHandoffStore.setState({ serverConversations: {} });
     vi.unstubAllGlobals();
     vi.useRealTimers();

@@ -113,8 +113,6 @@ describe('the files of a new task', () => {
       },
     });
     expect(kept).toMatchObject({ opId: op.opId, attachments: { root: copies.root(op.opId) } });
-    // Only its record sends these files.
-    expect(await host.dispatch('upload.list', {}, server)).toEqual([]);
     expect(await host.dispatch('upload.get', { clientRequestId: op.upload!.key }, server)).toEqual(kept);
   });
 
@@ -151,8 +149,7 @@ describe('the files of a new task', () => {
       },
     });
     const kept = filesOf(op)!;
-    expect(kept).toMatchObject({ opId: op.opId, messageId: 'P', scan: null });
-    expect(kept.task).toBeUndefined();
+    expect(kept).toMatchObject({ opId: op.opId, scan: null });
     expect(kept.attachments!.files.map(file => file.path).sort()).toEqual(['.abu-attachments/P/a.csv', '.abu-attachments/P/chart.png']);
   });
 
@@ -220,6 +217,24 @@ describe('the files of a new task', () => {
       await finish(conclude(asked(op), { accepted: true, answer: {}, now: nowOf() }));
       expect(records.folder(LINE.serverId, op.subject)).toEqual({ root: scan!.root, ...scan!.identity });
       expect(filesOf(op)).toBeNull();
+      expect(await fs.readdir(copies.home)).toEqual([]);
+    });
+
+    it('registers the directory it read, also when another one has its path by the time the task exists', async () => {
+      const [op] = await prepare(task({ kind: 'upload' }), folder);
+      const { identity } = filesOf(op)!.scan!;
+      const taken = conclude(asked(op), { accepted: true, answer: {}, now: nowOf() });
+      await fs.rename(folder, path.join(home, 'original'));
+      await fs.mkdir(folder);
+      await finish(taken);
+      expect(records.folder(LINE.serverId, op.subject)).toEqual({ root: folder, ...identity });
+      expect(await host.dispatch('writeBack.inspect', { root: folder, conversationId: op.subject, paths: [] }, server)).toMatchObject({ rootExists: false });
+    });
+
+    it('registers no folder for a task that sent only attachments', async () => {
+      const [op] = await prepare(task({ kind: 'upload' }), null, [picture]);
+      await finish(conclude(asked(op), { accepted: true, answer: {}, now: nowOf() }));
+      expect(records.folder(LINE.serverId, op.subject)).toBeNull();
       expect(await fs.readdir(copies.home)).toEqual([]);
     });
 

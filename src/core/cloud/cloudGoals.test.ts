@@ -17,7 +17,7 @@ describe('applyCloudGoalCommand', () => {
     previousLanguage = getLanguageSetting();
     initLanguage('en-US');
     useCloudTaskStore.setState({
-      links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, goals: {}, sends: {}, needsFolder: {}, resultFiles: {}, cloudFolders: [],
+      links: {}, writeBackTurns: {}, conversations: {}, goals: {}, sends: {}, needsFolder: {}, resultFiles: {}, cloudFolders: [],
     });
   });
 

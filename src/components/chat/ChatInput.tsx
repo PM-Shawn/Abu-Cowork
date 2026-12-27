@@ -90,7 +90,6 @@ import { useServedTeam } from '@/hooks/useServedTeam';
 import { BUSY } from '@/components/ds/styles';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { stopSend } from '@/core/cloud/cloudSend';
-import { abandonCloudSend } from '@/core/cloud/cloudTaskRuntime';
 import PromoteToProjectHint from '@/components/chat/PromoteToProjectHint';
 import PermissionModeChip from '@/components/chat/PermissionModeChip';
 import MayHaveRun from '@/components/cloud/MayHaveRun';
@@ -1460,8 +1459,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
 
   const handleStop = useCallback(() => {
     if (preparing && activeConvId && !useCloudTaskStore.getState().links[activeConvId]) {
-      if (useCloudTaskStore.getState().sends[activeConvId]?.record) void abandonCloudSend(cloud, activeConvId);
-      else void stopSend(activeConvId);
+      void stopSend(activeConvId);
       return;
     }
     if (activeConvIsCloud || activeConv?.readOnly) return;
@@ -1469,7 +1467,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
       void detachImageEdits(activeConvId);
       cancelStreaming(activeConvId, { source: 'chat-input-stop-button' });
     }
-  }, [activeConvId, cancelStreaming, activeConvIsCloud, activeConv?.readOnly, preparing, cloud]);
+  }, [activeConvId, cancelStreaming, activeConvIsCloud, activeConv?.readOnly, preparing]);
 
   // File drag & drop (always called; works for both variants)
   const handleFileDrop = useCallback(async (paths: string[]) => {

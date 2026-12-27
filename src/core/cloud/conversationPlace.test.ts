@@ -18,7 +18,7 @@ function input(patch: {
     snapshot: { status: patch.status ?? 'connected', server: patch.server === undefined ? SERVER : patch.server, dataEpoch: patch.dataEpoch },
     entry: patch.entry === null ? undefined : patch.entry ?? { readOnly: false },
     handoff: { conversations: {}, moveBacks: {}, handOvers: {}, sent: {}, serverConversations: {}, ...patch.handoff },
-    cloudTasks: { links: {}, sends: {}, uploadRequests: {}, conversations: {}, copies: {}, deletions: {}, ...patch.cloudTasks },
+    cloudTasks: { links: {}, sends: {}, conversations: {}, copies: {}, deletions: {}, ...patch.cloudTasks },
   };
 }
 
@@ -109,8 +109,6 @@ describe('conversationPlace', () => {
     it('shows a cloud task that is still being sent in the cloud, with no move', () => {
       const send = { phase: 'uploading' as const, sentBytes: 0, totalBytes: 1, request: { task: { message: 'm', permissionMode: 'smart' as const, model: { providerId: 'p', modelId: 'm' } }, localFolderPath: null, attachments: [], messageId: 'm1' } };
       expect(conversationPlace('local-1', input({ cloudTasks: { sends: { 'local-1': send } } })))
-        .toMatchObject({ location: 'cloud', move: null });
-      expect(conversationPlace('local-1', input({ cloudTasks: { uploadRequests: { 'local-1': { clientRequestId: 'c', messageId: 'm1' } } } })))
         .toMatchObject({ location: 'cloud', move: null });
     });
 

@@ -41,9 +41,6 @@ export function operationDesk(line: DataLine, openBulk: () => Bulk = takesAll) {
   const backups = load('../../electron/cloud/backup.cjs').createBackupHost(home, () => ({
     download: (_server: unknown, _transfer: unknown, write: (chunk: Buffer) => Promise<void>) => write(backup.bytes),
   }), { showSaveDialog: async () => ({ filePath: backup.path }) }, () => records.operations);
-  /** What the server has said on each connection, as the main process notes it. */
-  const reads = createConnectionReads();
-  let links = 0;
   let window = { isDestroyed: () => false };
   const shell = globalThis as ShellHost;
   const before = shell.__ABU_SHELL__;
@@ -109,30 +106,46 @@ export function operationDesk(line: DataLine, openBulk: () => Bulk = takesAll) {
       records.close();
       ({ records, files } = open());
     },
-    transport: (base: CloudTransport): CloudTransport => ({
-      async open(server) {
-        const link = await base.open(server);
-        const linkId = links += 1;
-        reads.opened(linkId);
-        return {
-          ...link,
-          async send(text) {
-            reads.asked(linkId, JSON.parse(text));
-            await link.send(text);
-          },
-          async sendRecorded(step, text) {
-            const saved: SendResult = records.operations.markSent({ ...step, linkId }, JSON.parse(text), { sender: window, server: line, reads });
-            if (saved.sent) await link.send(text);
-            return saved;
-          },
-          async read() {
-            const lines = await link.read();
-            if (Array.isArray(lines)) reads.received(linkId, lines);
-            else reads.ended(linkId);
-            return lines;
-          },
-        };
-      },
-    }),
+    transport: recordedTransport(() => ({ operations: records.operations, sender: window, line })),
   };
+}
+
+interface RecordHolder {
+  operations: { markSent(step: object, message: unknown, at: { sender: object; server: DataLine; reads: unknown }): SendResult };
+  /** The page that asks. */
+  sender: object;
+  line: DataLine;
+}
+
+/** Writes the requests of records out as the main process does: `holder` gives the records as they are when a request leaves. */
+export function recordedTransport(holder: () => RecordHolder): (base: CloudTransport) => CloudTransport {
+  /** What the server has said on each connection, as the main process notes it. */
+  const reads = createConnectionReads();
+  let links = 0;
+  return base => ({
+    async open(server) {
+      const link = await base.open(server);
+      const linkId = links += 1;
+      reads.opened(linkId);
+      return {
+        ...link,
+        async send(text) {
+          reads.asked(linkId, JSON.parse(text));
+          await link.send(text);
+        },
+        async sendRecorded(step, text) {
+          const { operations, sender, line } = holder();
+          const saved = operations.markSent({ ...step, linkId }, JSON.parse(text), { sender, server: line, reads });
+          if (saved.sent) await link.send(text);
+          return saved;
+        },
+        async read() {
+          const lines = await link.read();
+          if (Array.isArray(lines)) reads.received(linkId, lines);
+          else reads.ended(linkId);
+          return lines;
+        },
+      };
+    },
+  });
 }

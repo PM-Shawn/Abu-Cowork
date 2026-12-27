@@ -131,7 +131,7 @@ describe('a delete whose answer is lost with the connection', () => {
     useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null, loadFailures: {} });
     useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, epochs: {}, sent: {}, serverConversations: {} });
     useCloudTaskStore.setState({
-      links: {}, goals: {}, sends: {}, offers: {}, messages: {}, uploadRequests: {}, writeBackTurns: {}, conversations: {}, copies: {}, deletions: {}, deletedHere: {},
+      links: {}, goals: {}, sends: {}, offers: {}, messages: {}, writeBackTurns: {}, conversations: {}, copies: {}, deletions: {}, deletedHere: {},
     });
     const connection = scriptedConnection(SERVER, desk.transport(server.transport), {
       onConnected: (client, paired) => startRound(client, paired, {

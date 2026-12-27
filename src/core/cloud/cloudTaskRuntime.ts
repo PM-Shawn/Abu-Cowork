@@ -1,8 +1,7 @@
 /**
- * The desktop side of cloud tasks (S3, S4, S6): sends a task from the composer and keeps its
- * conversation of this computer joined to the server's, follows `run.state`, writes results
- * back as a turn of that conversation, and resumes unfinished work whenever the connection
- * comes up (`watchCloudTasks`).
+ * The desktop side of cloud tasks (S3, S4, S6): keeps the conversation of this computer that sent
+ * a task joined to the server's, follows `run.state`, writes results back as a turn of that
+ * conversation, and reads the lists whenever the connection comes up (`watchCloudTasks`).
  */
 import { listen } from '@tauri-apps/api/event';
 export { restorePendingInputs } from './opRunner';
@@ -22,7 +21,6 @@ import {
   type CloudGoal,
   type CloudRunState,
   type CloudSendFailure,
-  type CloudSendRequest,
   type CloudWaitingFor,
 } from '@/stores/cloudTaskStore';
 import { CloudHostError, invokeCloud, isConnectionLoss, type CloudAction } from './bridge';
@@ -33,27 +31,15 @@ import { deleteCopyOfDeleted, keepServerConversations } from './conversationDele
 import { RpcErrorCode, events } from '@abu/protocol';
 import type { z } from 'zod';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServer } from './client';
-import { messageWithAttachments, planCloudAttachments } from './attachments';
-import { addAttachmentsToCloudFolder, listCloudFolderFiles, listCloudFolders } from './cloudFolders';
+import { listCloudFolderFiles, listCloudFolders } from './cloudFolders';
 import { keepResultFile, resultFilesOf, saveCloudFile, type CloudResultFile } from './resultFiles';
 import { deviceOnlyConnectors } from './migrationManifest';
-import { keepCloudTaskConversation } from './handoff';
 import { finishMoveBack } from './moveBack';
 import { localConversationId, serverConversationId, useHandoffStore } from './handoffStore';
 import { cloudConversationOf } from './conversationPlace';
 import { followConversationTeams } from './conversationTeams';
 import type { Operation } from './operations';
-import {
-  abortUpload,
-  createCloudTask,
-  markAbandoning,
-  prepareCloudTask,
-  recordTaskCreated,
-  renewUpload,
-  unfinishedUploads,
-  type CloudTaskDeps,
-} from './uploadPlan';
-import { uploadBytes, type UploadRecord } from './uploadRecords';
+import type { CloudTaskDeps } from './uploadPlan';
 import {
   chooseSaveFolder,
   chooseWriteBackFolder,
@@ -128,15 +114,10 @@ export function readLocalOnlyConnectors(server: PairedServer): LocalOnlyConnecto
 
 /** What a step of a cloud task works with, all of it on the server data of `snapshot`. */
 export function createCloudTaskDeps(connection: CloudConnection, snapshot = connection.getSnapshot()): CloudTaskDeps | null {
-  const { server, revision } = snapshot;
+  const { server } = snapshot;
   if (!server) return null;
   const line = lineOf(snapshot);
   return {
-    checkCreateConnection: () => {
-      const now = connection.getSnapshot();
-      if (now.status !== 'connected' || now.revision !== revision || now.server?.serverId !== server.serverId
-        || now.server.deviceId !== server.deviceId) throw new CloudDisconnectedError();
-    },
     call: line ? connection.on(line).call : () => Promise.reject(new CloudDisconnectedError()),
     host: <T>(action: CloudAction, request: Record<string, unknown>) => invokeCloud<T>(action, request),
     serverId: server.serverId,
@@ -308,166 +289,25 @@ export function sendFailure(error: unknown): CloudSendFailure {
   return described === undefined ? { kind: 'other' } : { kind: 'described', message: described };
 }
 
-const activeSends = new Set<string>();
-
-/** The conversation already shows a cloud task of the server `serverId`, or a send of it is under way. */
-function sendInProgress(localId: string, serverId: string): boolean {
-  return linkedCloudId(useCloudTaskStore.getState().links, localId, serverId) !== undefined || activeSends.has(localId);
-}
-
-/**
- * Sends a cloud task for the local conversation `localId`: uploads the folder of this computer
- * when there is one, then creates the task and joins the conversation to it. A failed attempt
- * stays in the conversation with what it needs to be sent again.
- */
-export async function sendCloudTaskFromConversation(connection: CloudConnection, localId: string, request: CloudSendRequest): Promise<void> {
-  const deps = createCloudTaskDeps(connection);
-  if (!deps) throw new Error('No cloud server is paired');
-  if (sendInProgress(localId, deps.serverId)) return;
-  const kept = useCloudTaskStore.getState().sends[localId];
-  if (kept?.record && kept.record.serverId !== deps.serverId) return;
-  await runSend(deps, localId, request, kept?.record, kept?.failure?.kind === 'sourceChanged');
-}
-
-/** Upload records this window is sending, from their preparation until their task is joined or given up. */
-const sendingRecords = new Set<string>();
-
-/**
- * The send of `request` is still the one its conversation shows. A conversation deleted here drops
- * its send (`forgetLocal`), and the send then writes nothing of it again.
- */
-function stillShown(localId: string, request: CloudSendRequest): boolean {
-  return useCloudTaskStore.getState().sends[localId]?.request === request;
-}
-
-/** `readAgain`: a file of the folder of `prepared` changed after the scan, which is read again first. */
-async function runSend(
-  deps: CloudTaskDeps, localId: string, request: CloudSendRequest, prepared: UploadRecord | undefined, readAgain = false,
-): Promise<void> {
-  activeSends.add(localId);
-  const records = new Set<string>();
-  try {
-    const sent = await createTask(deps, localId, request, prepared, readAgain, records);
-    if (!sent) return;
-    const { created, record } = sent;
-    // A conversation deleted while its task was asked for gives the task up with it: the server
-    // deletes the task, and a record whose answer was lost gives it up at the next list read.
-    if (!stillShown(localId, request)) {
-      await abortUpload(deps, record);
-      return;
-    }
-    joinConversation(localId, created.conversationId, deps.serverId, created.queuePosition, created.goal, prepared !== undefined);
-    await keepCloudTaskConversation(localId, created.conversationId, deps);
-    // The upload record goes once the conversation is joined, so an app that quits before finds the task again.
-    if (record) await recordTaskCreated(deps, record, created.conversationId);
-  } finally {
-    for (const id of records) sendingRecords.delete(id);
-    activeSends.delete(localId);
-  }
-}
-
-/**
- * Uploads what the task needs and creates it; a send that stops says why in its conversation. A
- * conversation deleted here before its task is asked for gives the upload up and gets no task.
- * `records` collects the upload records this send works on (`sendingRecords`).
- */
-async function createTask(
-  deps: CloudTaskDeps, localId: string, request: CloudSendRequest, prepared: UploadRecord | undefined, readAgain: boolean, records: Set<string>,
-) {
-  const store = useCloudTaskStore.getState();
-  let record = prepared;
-  const sendsRecord = (next: UploadRecord) => {
-    records.add(next.clientRequestId);
-    sendingRecords.add(next.clientRequestId);
-  };
-  if (record) sendsRecord(record);
-  store.setSend(localId, { phase: 'preparing', sentBytes: 0, totalBytes: record ? uploadBytes(record) : 0, request, record });
-  try {
-    if (record && readAgain) {
-      record = await renewUpload(deps, record);
-      sendsRecord(record);
-    }
-    // In a cloud folder the attachments of this send keep a folder of their own, named by its message.
-    const plan = planCloudAttachments(request.attachments, request.localFolderPath, request.cloudFolderId ? request.messageId : undefined);
-    const goalObjective = request.task.goal?.objective ?? request.goalObjective;
-    const task = {
-      ...request.task,
-      message: messageWithAttachments(request.task.message, plan.paths),
-      ...(goalObjective ? { goal: { objective: goalObjective } } : {}),
-    };
-    const sender = { localConversationId: localId, messageId: request.messageId };
-    // Without an upload: a cloud folder (the attachments go into it), or a new empty folder. The
-    // main process keeps the request that creates the task all the same, so Retry and a
-    // restart ask for the same task.
-    if (!record && !request.localFolderPath && (request.cloudFolderId || plan.staged.length === 0)) {
-      if (request.cloudFolderId) await addAttachmentsToCloudFolder(deps, request.cloudFolderId, plan.staged, request.messageId);
-      if (!stillShown(localId, request)) return null;
-      const workspace = request.cloudFolderId ? { kind: 'cloudFolder' as const, cloudFolderId: request.cloudFolderId } : { kind: 'empty' as const };
-      record = await prepareCloudTask(deps, { root: null, task, workspace, ...sender });
-    }
-    const sending = record ?? await prepareCloudTask(deps, { root: request.localFolderPath, task, attachments: plan.staged, ...sender });
-    record = sending;
-    sendsRecord(sending);
-    if (stillShown(localId, request)) {
-      useCloudTaskStore.getState().setUploadRequest(localId, {
-        clientRequestId: sending.clientRequestId, messageId: request.messageId, ...(goalObjective ? { goalObjective } : {}),
-      });
-    }
-    const result = await createCloudTask(deps, sending, (progress) => {
-      if (!stillShown(localId, request)) return;
-      useCloudTaskStore.getState().setSend(localId, {
-        phase: 'uploading', sentBytes: progress.sentBytes, totalBytes: progress.totalBytes, request, record: sending,
-      });
-    }, () => stillShown(localId, request));
-    if (result.status === 'abandoned') return null;
-    if (result.status === 'noSpace') {
-      if (!stillShown(localId, request)) {
-        await abortUpload(deps, sending);
-        return null;
-      }
-      useCloudTaskStore.getState().setSend(localId, {
-        phase: 'noSpace', sentBytes: 0, totalBytes: uploadBytes(sending), request, record: sending,
-        neededBytes: result.neededBytes, freeBytes: result.freeBytes,
-      });
-      return null;
-    }
-    return { created: result, record: sending };
-  } catch (error) {
-    // Keep the request for Retry and for running it on this computer.
-    const failure = sendFailure(error);
-    if (failure.kind === 'other') console.error('[cloud] sending the task failed', error);
-    if (!stillShown(localId, request)) return null;
-    const current = useCloudTaskStore.getState().sends[localId];
-    useCloudTaskStore.getState().setSend(localId, {
-      phase: 'failed', sentBytes: current?.sentBytes ?? 0, totalBytes: current?.totalBytes ?? 0, request, record, failure,
-    });
-    return null;
-  }
-}
-
 /** Conversations whose goal a `goal.changed` of the current connection has set or removed. */
 const goalChanges = new Set<string>();
 
 /**
- * `queuePosition` is there while the task waits in the queue, 0 at its head. `resumed`: the send
- * continues an upload begun earlier, so the reply can be the one of a creation that happened long ago.
+ * The conversation `localId` shows the cloud task `cloudId`. `queuePosition` is there while the task
+ * waits in the queue, 0 at its head, and `goal` when the server has just created the task with one.
  */
 export function joinConversation(
-  localId: string, cloudId: string, serverId: string, queuePosition: number | undefined, goal: CloudGoal | undefined, resumed: boolean,
+  localId: string, cloudId: string, serverId: string, queuePosition: number | undefined, goal: CloudGoal | undefined,
 ): void {
   const store = useCloudTaskStore.getState();
   store.link(localId, cloudId, serverId);
-  // The reply describes the task as it was created. The server's list or a `run.state` already
-  // read for it is newer: a resumed upload gets the reply of a creation that happened long ago.
-  const known = Boolean(store.conversations[cloudId]);
-  if (!known) {
+  // The reply describes the task as it was created. The server's list or a `run.state` already read for it is newer.
+  if (!store.conversations[cloudId]) {
     store.applyRunState(queuePosition !== undefined
       ? { conversationId: cloudId, state: 'queued', queuePosition }
       : { conversationId: cloudId, state: 'running' }, serverId);
   }
-  // A resumed send whose conversation is already read keeps the goal the server reported for it since
-  // (paused, or none once cleared), and its creation is not announced again.
-  if (goal && !(resumed && known)) {
+  if (goal) {
     // A `goal.changed` already read for the conversation is newer than the reply: the goal stays as that
     // event left it, and a goal the event removed is not announced as created.
     const changed = goalChanges.has(cloudId);
@@ -480,48 +320,6 @@ export function joinConversation(
     }
   }
   store.setSend(localId, null);
-  store.setUploadRequest(localId, null);
-}
-
-/**
- * Gives up a cloud send that did not go through, so the task can run on this computer
- * (「改用这台电脑」). The intent is kept before the server is asked: the upload record notes
- * `abandoning` (`markAbandoning`) and the conversation no longer waits for it, so the record is
- * only given up from then on. While connected the server gives up what it kept of the upload and,
- * for a send whose task was asked for (`creating`), the task: it deletes one that request made and
- * creates none from it later (`abortUpload`). Giving up never asks for the task again, so it starts
- * no task in the cloud. What the server does not carry out now (no connection, an answer that asks
- * to try later) is done at the next list read (`resumeListedUploads`), under the same requests,
- * and the send ends here all the same.
- */
-export async function abandonCloudSend(connection: CloudConnection, localId: string, confirmRepeat?: () => Promise<boolean>): Promise<boolean> {
-  const store = useCloudTaskStore.getState();
-  const record = store.sends[localId]?.record;
-  const deps = createCloudTaskDeps(connection);
-  activeSends.add(localId);
-  try {
-    if (record) {
-      const paired = deps?.serverId === record.serverId;
-      const current = paired ? (await unfinishedUploads(deps)).find(entry =>
-        entry.clientRequestId === record.clientRequestId && entry.createRequestId === record.createRequestId)
-        : await invokeCloud<UploadRecord | null>('ops.get', { kind: 'createTask', serverId: record.serverId,
-          requestId: record.createRequestId, uploadKey: record.clientRequestId });
-      if ((!current || current.creating || record.creating) && confirmRepeat && !await confirmRepeat()) return false;
-      if (useCloudTaskStore.getState().sends[localId] !== store.sends[localId]) return false;
-      if (paired && current) await markAbandoning(deps, current);
-      store.setUploadRequest(localId, null);
-      if (paired && current && connection.getSnapshot().status === 'connected') {
-        await abortUpload(deps, current).then(undefined, (error: unknown) => {
-          console.error('[cloud] giving up a cloud send waits for the next list read', error);
-        });
-      }
-    }
-    store.setSend(localId, null);
-    store.setUploadRequest(localId, null);
-    return true;
-  } finally {
-    activeSends.delete(localId);
-  }
 }
 
 /**
@@ -703,7 +501,7 @@ export function startCloudTaskWatch(
     }
     if (!result) return;
     // The results of each conversation are read by themselves: a list that cannot be read leaves
-    // the others, the uploads and the write-backs to run, and is reported with their failures.
+    // the others and the write-backs to run, and is reported with their failures.
     const failures: unknown[] = [];
     for (const [localId, link] of Object.entries(store.links)) {
       if (link.serverId !== deps.serverId) continue;
@@ -718,17 +516,13 @@ export function startCloudTaskWatch(
       recorder: localTurnRecorder(recorder, deps),
       join: (folder, relative) => joinPath(folder, relative),
     };
-    // Uploads that stopped (the computer slept, the app quit, the connection dropped) go on from
-    // the main process's records, each in its conversation. An upload whose step failed leaves the
-    // write-backs to run; every failure is reported once both have run.
-    failures.push(...await resumeUploads(deps));
     const restoring = await restoringFiles();
     const [writeBacks] = await Promise.allSettled([
       writeBackPending(writeDeps, (result) => showWriteBackResult(result, deps), (id) => restoring.has(id)),
     ]);
     if (writeBacks.status === 'rejected') failures.push(writeBacks.reason);
     if (failures.length === 1) throw failures[0];
-    if (failures.length > 1) throw new AggregateError(failures, 'Resuming cloud uploads and write-backs failed');
+    if (failures.length > 1) throw new AggregateError(failures, 'Reading and writing back the results of cloud tasks failed');
   };
 
   // One read of the lists at a time, so no two write-backs run together: the reasons to read them
@@ -749,119 +543,6 @@ export function startCloudTaskWatch(
       }
     });
     return listsRead;
-  };
-
-  const resumeUploads = async (deps: CloudTaskDeps) => {
-    // A list in flight may still contain an upload just completed or forgotten. Only
-    // uploads that never had a local request during this refresh can be sent unlinked.
-    const retired = new Set<string>();
-    const unsubscribe = useCloudTaskStore.subscribe(({ uploadRequests }, previous) => {
-      if (uploadRequests === previous.uploadRequests) return;
-      for (const [id, request] of Object.entries(previous.uploadRequests)) {
-        if (uploadRequests[id]?.clientRequestId !== request.clientRequestId) retired.add(request.clientRequestId);
-      }
-    });
-    try {
-      return await resumeListedUploads(deps, retired);
-    } finally {
-      unsubscribe();
-    }
-  };
-
-  /**
-   * Holds the sends this computer keeps (`uploadRequests`, which outlive the app) to the upload
-   * records of the main process. A send whose record is gone or being given up (the app quit after
-   * the main process noted it, before the window let the send go) is let go, so its conversation no
-   * longer shows a send. A record that names the send's conversation and message takes its place:
-   * one a new scan made (`renewUpload`) whose id the window had not kept when the app quit. Called
-   * as the list arrives, with no step between, so every send this window started before the main
-   * process read the list is in it; a send under way in this window is left alone.
-   */
-  const rejoinUploadRequests = (listed: UploadRecord[]) => {
-    const records = listed.filter((record) => record.state !== 'abandoning');
-    const store = useCloudTaskStore.getState();
-    for (const [localId, entry] of Object.entries(store.uploadRequests)) {
-      if (activeSends.has(localId) || records.some((record) => record.clientRequestId === entry.clientRequestId)) continue;
-      const successor = records.find((record) => record.localConversationId === localId && record.messageId === entry.messageId);
-      store.setUploadRequest(localId, successor ? { ...entry, clientRequestId: successor.clientRequestId } : null);
-    }
-  };
-
-  /**
-   * Each unfinished upload of the main process, one at a time. A record whose step fails (the
-   * server asks to try later, the connection drops) stays for the next list read and the others
-   * go on: resolves the failures, for the caller to report once the rest of its pass has run.
-   */
-  const resumeListedUploads = async (deps: CloudTaskDeps, retired: Set<string>): Promise<unknown[]> => {
-    const failures: unknown[] = [];
-    const records = await unfinishedUploads(deps);
-    rejoinUploadRequests(records);
-    for (const record of records) {
-      await resumeListedUpload(deps, retired, record).then(undefined, (error: unknown) => { failures.push(error); });
-    }
-    return failures;
-  };
-
-  const resumeListedUpload = async (deps: CloudTaskDeps, retired: Set<string>, record: UploadRecord) => {
-    // An upload being given up is only given up: one a new scan replaced (`renewUpload`) too.
-    if (record.state === 'abandoning') {
-      await abortUpload(deps, record);
-      return;
-    }
-    // A folder an earlier build read for a move to the cloud: a move has its files on its own record.
-    if (record.handoffConversationId !== undefined) {
-      await abortUpload(deps, record);
-      return;
-    }
-    // A task this window created is being joined to its conversation (`runSend`).
-    if (retired.has(record.clientRequestId) || sendingRecords.has(record.clientRequestId)) return;
-    if (record.attachmentConversationId !== undefined) {
-      // Attachments whose message is no record of the main process: the server gives up what it kept of them.
-      await abortUpload(deps, record);
-      return;
-    }
-    const current = useCloudTaskStore.getState();
-    const [localId, upload] = Object.entries(current.uploadRequests).find(([, entry]) => entry.clientRequestId === record.clientRequestId) ?? [];
-    if (localId && sendInProgress(localId, deps.serverId)) return;
-    const kept = record.task!;
-    const goalObjective = kept.goal?.objective ?? upload?.goalObjective;
-    const task = goalObjective && !kept.goal ? { ...kept, goal: { objective: goalObjective } } : kept;
-    const recordWithGoal = task === kept ? record : { ...record, task };
-    // The record already holds the attachments and the message that names them.
-    const request = upload ? {
-      task, localFolderPath: record.scan?.root ?? null, attachments: [], messageId: upload.messageId,
-      ...(record.workspace?.kind === 'cloudFolder' ? { cloudFolderId: record.workspace.cloudFolderId } : {}),
-      ...(goalObjective ? { goalObjective } : {}),
-    } : undefined;
-    if (record.state === 'noSpace') {
-      // A folder that did not fit waits for the person in its conversation (「改用这台电脑」);
-      // one whose conversation was deleted here is given up with it.
-      if (!localId || !request) await abortUpload(deps, record);
-      else if (record.space && !current.sends[localId]) {
-        current.setSend(localId, {
-          phase: 'noSpace', sentBytes: 0, totalBytes: uploadBytes(record), request, record: recordWithGoal, ...record.space,
-        });
-      }
-      return;
-    }
-    if (record.state !== 'uploading') return;
-    if (!localId || !request) {
-      // No conversation here waits for the upload: its task was created and joined to the
-      // conversation that sent it before the app quit, which then shows it, or that conversation
-      // was deleted. The upload, and the task it may have, is given up (`abortUpload`), never asked
-      // for again.
-      const cloudId = record.creating && record.localConversationId
-        ? linkedCloudId(current.links, record.localConversationId, deps.serverId)
-        : undefined;
-      if (cloudId === undefined || !record.localConversationId) {
-        await abortUpload(deps, record);
-        return;
-      }
-      await keepCloudTaskConversation(record.localConversationId, cloudId, deps);
-      await recordTaskCreated(deps, record, cloudId);
-      return;
-    }
-    await runSend(deps, localId, request, recordWithGoal);
   };
 
   const handleEvent = (event: CloudEvent) => {

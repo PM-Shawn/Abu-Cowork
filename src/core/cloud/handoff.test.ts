@@ -9,17 +9,15 @@ import { getI18n } from '@/i18n';
 import { drainQueuedInputs } from '@/core/agent/userInputQueue';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { CloudDisconnectedError, CloudRpcError } from './client';
-import { cloudConnection } from './connection';
 import { operationsChanged } from './operationRounds';
-import { sendCloudTaskFromConversation, startCloudTaskWatch } from './cloudTaskRuntime';
+import { joinConversation, startCloudTaskWatch } from './cloudTaskRuntime';
 import {
-  followConversationLines, getHandoffDeviceConnectors, refreshCloudCopy, resumePendingHandoffs,
+  followConversationLines, getHandoffDeviceConnectors, keepCloudTaskConversation,refreshCloudCopy, resumePendingHandoffs,
 joinServerConversation, showServerConversation, useHandoffStore,
 } from './handoff';
 import { isConnectionLoss } from './bridge';
 import { forgetServerConversations, showServerConversations } from './serverConversations';
 import { readServerStarted } from './serverStartedRecord';
-import { uploadRecordAnswers } from '@/test/uploadRecordAnswers';
 import readyFixture from '../../../protocol/fixtures/v1/handoff.ready.event.json';
 
 const env = vi.hoisted(() => ({
@@ -92,7 +90,7 @@ beforeEach(() => {
   vi.setSystemTime(readyFixture.params.payload.package.files['index.json'].entries['conversation-1'].updatedAt);
   drainQueuedInputs('notes');
   useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, epochs: {}, sent: {}, serverConversations: {}, writableOn: {} });
-  useCloudTaskStore.setState({ links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, followUps: {}, needsFolder: {}, resultFiles: {} });
+  useCloudTaskStore.setState({ links: {}, writeBackTurns: {}, conversations: {}, sends: {}, followUps: {}, needsFolder: {}, resultFiles: {} });
   env.readConversationFiles.mockResolvedValue(packetFiles());
   env.loadIndex.mockResolvedValue({ version: 1, entries: { notes: env.meta } });
   env.installedFiles.clear();
@@ -167,9 +165,8 @@ it('keeps a new cloud task as a conversation in the cloud', async () => {
   const cloudId = 'cloud-9';
   const cloudFiles = () => ({ ...packetFiles(), 'index.json': { version: 1, entries: { [cloudId]: { ...env.meta, id: cloudId, title: 'Weekly report' } } } });
   useChatStore.setState({ conversationIndex: { notes: { ...env.meta, workspacePath: NOTES_FOLDER } } });
-  installWriteBackHost(new Set([NOTES_FOLDER]), { root: NOTES_FOLDER }, [], uploadRecordAnswers());
+  installWriteBackHost(new Set([NOTES_FOLDER]), { root: NOTES_FOLDER });
   env.call.mockImplementation(async (method: string, params: { conversationId?: string }) => {
-    if (method === 'tasks.create') return { conversationId: cloudId };
     if (method === 'conversations.list') return { items: [{ id: cloudId, location: 'cloud', locationRevision: 1 }], deletedIds: [], deletedCursor: 0 };
     if (method === 'handoff.readCopy' && params.conversationId === cloudId) {
       return { data: Buffer.from(JSON.stringify(cloudFiles())).toString('base64'), nextOffset: null };
@@ -177,10 +174,8 @@ it('keeps a new cloud task as a conversation in the cloud', async () => {
     if (method === 'results.changes') return { revision: 1, changes: [REPORT], excluded: [] };
     return { ok: true };
   });
-  await sendCloudTaskFromConversation(cloudConnection, 'notes', {
-    task: { message: 'Prepare the weekly report.', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
-    localFolderPath: null, attachments: [], messageId: 'message',
-  });
+  joinConversation('notes', cloudId, 'server', undefined, undefined);
+  await keepCloudTaskConversation('notes', cloudId, { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1' });
 
   // The same record as a conversation this computer moved to the cloud.
   expect(useCloudTaskStore.getState().links.notes).toEqual({ cloudId, serverId: 'server' });
@@ -881,7 +876,7 @@ describe('the conversations the server started, as each connection shows them', 
       const stops = stopsAnswered(() => stopped.promise);
       listed = [];
       deleted = ['twice'];
-      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      installHost({ 'writeBack.list': () => [] });
       // The watch's list also shows another cloud task: the list is applied, in the same turn as
       // the watch hands the deleted copy to its delete, once that task shows.
       const other = { id: 'other', title: 'Other', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 6 };

@@ -1,13 +1,15 @@
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { attachmentsDigestSource } from '@abu/protocol';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { createConversationPaths } from '@/core/session/conversationPaths';
 import type { ConversationMeta } from '@/core/session/conversationStorage';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { Message } from '@/types';
-import { NO_RECORDS, uploadRecordAnswers } from '@/test/uploadRecordAnswers';
+import { NO_RECORDS } from '@/test/recordlessShell';
 import { pendingDatabase } from '@/test/pendingDatabase';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { MethodRouter } from '../../../server/src/link/session';
@@ -15,12 +17,12 @@ import { registerHandoffMethods } from '../../../server/src/daemon/handoff';
 import { openFileSession, type FileSession } from '../../../server/src/daemon/testing/fileServer';
 import { runsOf, script, startRunFixture, until, type RunFixture } from '../../../server/src/daemon/testing/runFixture';
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
-import { sendCloudTaskFromConversation } from './cloudTaskRuntime';
+import { joinConversation } from './cloudTaskRuntime';
 import { cloudConnection, type CloudConnection } from './connection';
 import { cloudConversationOf } from './conversationPlace';
 import { lineOf } from './dataLine';
 import { readConversationFiles } from './conversationMirror';
-import { followConversationLines, packConversation, refreshCloudCopy, setSent, useHandoffStore } from './handoff';
+import { followConversationLines, keepCloudTaskConversation, packConversation, refreshCloudCopy, setSent, useHandoffStore } from './handoff';
 import { setReadOnly } from './localCopy';
 
 // A conversation of this computer in the cloud — a cloud task it sent (S3) and a conversation it
@@ -83,15 +85,14 @@ describe('a conversation of this computer in the cloud', () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     vi.setSystemTime(NOW);
-    const records = { ...NO_RECORDS, ...uploadRecordAnswers() };
     const database = pendingDatabase();
     vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) => ({
-      ok: true, value: action.startsWith('inputs.') ? database.dispatch(action, request) : await records[action]!(request),
+      ok: true, value: action.startsWith('inputs.') ? database.dispatch(action, request) : NO_RECORDS[action]!(request),
     }) });
     resetGoalDriverForTest();
     desk.files.clear();
     useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, epochs: {}, sent: {}, serverConversations: {} });
-    useCloudTaskStore.setState({ links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {} });
+    useCloudTaskStore.setState({ links: {}, writeBackTurns: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {} });
   });
 
   afterEach(async () => {
@@ -153,11 +154,14 @@ describe('a conversation of this computer in the cloud', () => {
     const sent: Message = { id: 'sent', role: 'user', content: 'TASK_REPORT', timestamp: NOW };
     await conversation('local-report', [sent]);
 
-    await sendCloudTaskFromConversation(cloudConnection, 'local-report', {
-      task: { message: 'TASK_REPORT', permissionMode: 'standard', model: MODEL }, localFolderPath: null, attachments: [], messageId: sent.id,
+    const { conversationId: cloudId } = await session.client.call('tasks.create', {
+      conversationId: randomUUID(), messageId: sent.id, message: 'TASK_REPORT', permissionMode: 'standard', model: MODEL,
+      attachmentsDigest: createHash('sha256').update(attachmentsDigestSource([])).digest('hex'),
+      workspace: { kind: 'empty' }, origin: { deviceId: desk.deviceId }, clientRequestId: randomUUID(),
     });
-    expect(useCloudTaskStore.getState().links['local-report']).toEqual({ cloudId: expect.any(String), serverId: desk.serverId });
-    const { cloudId } = useCloudTaskStore.getState().links['local-report'];
+    joinConversation('local-report', cloudId, desk.serverId, undefined, undefined);
+    await keepCloudTaskConversation('local-report', cloudId, lineOf(cloudConnection.getSnapshot())!);
+    expect(useCloudTaskStore.getState().links['local-report']).toEqual({ cloudId, serverId: desk.serverId });
     await until(fixture, runsEnded(cloudId, 1));
     await showsInConversation('local-report', ['assistant', 'CLOUD_REPLY_MARKER']);
     expect(shown('local-report').filter(([role, content]) => role === 'user' && content === 'TASK_REPORT')).toHaveLength(1);

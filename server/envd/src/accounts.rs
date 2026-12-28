@@ -84,8 +84,9 @@ impl Image {
         command.current_dir("/").env_clear().env("HOME", "/home/abu-browser").env("USER", "abu-browser")
             .env("LANG", "C.UTF-8").env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("TMPDIR", "/home/abu-browser/runtime").env("XDG_RUNTIME_DIR", "/home/abu-browser/runtime")
+            // Shared memory goes to files in TMPDIR: /dev/shm of a container holds 64 MiB, and Chromium ends when it is full.
             .args(["--headless=new", "--remote-debugging-pipe", "--proxy-server=http://127.0.0.1:3128",
-                "--user-data-dir=/home/abu-browser/profile"]);
+                "--user-data-dir=/home/abu-browser/profile", "--disable-dev-shm-usage"]);
         if cfg!(target_arch = "aarch64") { command.arg("--disable-seccomp-filter-sandbox"); }
         child_identity(&mut command, BROWSER);
         Ok(command)

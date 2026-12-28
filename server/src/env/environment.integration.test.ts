@@ -201,6 +201,14 @@ async function checkBrowserIsolation(env: EnvHandle) {
     const [entry] = await env.file.list(home(directory));
     expect(Buffer.from(await env.file.read(home(directory + '/' + entry.name))).toString()).toBe('downloaded');
     await env.file.remove(home(directory + '/' + entry.name));
+
+    // Chromium copies each font file into shared memory, and those of the Chinese fonts are larger together than /dev/shm (64 MiB).
+    const text = ['sans-serif', 'serif', 'monospace'].flatMap(family => ['400', '700'].map(weight =>
+      `<p style="font-family: 'Noto Sans CJK SC', ${family}; font-weight: ${weight}">阿布</p>`
+      + `<p style="font-family: 'Noto Serif CJK SC', ${family}; font-weight: ${weight}">阿布</p>`));
+    await page.setContent(text.join(''));
+    expect(await page.screenshot()).toBeInstanceOf(Buffer);
+    expect(browser.isConnected()).toBe(true);
   } finally {
     await browser.close();
     pipe.destroy();

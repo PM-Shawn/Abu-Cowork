@@ -55,6 +55,14 @@ unset ABU_DATA_VOLUME ABU_HOST_DATA_DIR
 
 mkdir -p "$HOME"
 node /opt/abu/current/bin/abu-docker-update.mjs recover
+# Tasks run in the images this server was published with, under the names the driver uses.
+for image in "abu-task $ABU_TASK_IMAGE" "abu-connector $ABU_CONNECTOR_IMAGE"; do
+  tag="${image%% *}:$ABU_ENV_IMAGE_VERSION"
+  [ -z "$(docker image ls --quiet "$tag")" ] || continue
+  printf '正在下载 %s\n' "$tag"
+  docker pull "${image#* }"
+  docker image tag "${image#* }" "$tag"
+done
 if [ -n "${ABU_DOCKER_TRIAL_VERSION:-}" ] && [ -f "$ABU_DATA_DIR/update/pending" ] &&
    jq -e --arg version "$ABU_DOCKER_TRIAL_VERSION" '.to == $version' "$ABU_DATA_DIR/update/pending" >/dev/null; then
   export ABU_UPDATE_TRIAL=1
@@ -67,7 +75,11 @@ fi
 ) &
 exec abu daemon
 ENTRYPOINT
-ENV HOME=/var/lib/abu/home
+ARG ABU_ENV_IMAGE_VERSION
+ARG ABU_TASK_IMAGE
+ARG ABU_CONNECTOR_IMAGE
+ENV HOME=/var/lib/abu/home \
+    ABU_ENV_IMAGE_VERSION=$ABU_ENV_IMAGE_VERSION ABU_TASK_IMAGE=$ABU_TASK_IMAGE ABU_CONNECTOR_IMAGE=$ABU_CONNECTOR_IMAGE
 VOLUME ["/var/lib/abu"]
 EXPOSE 7810/tcp 7810/udp
 ENTRYPOINT ["/bin/sh", "/usr/local/bin/abu-container"]

@@ -489,13 +489,14 @@ describe('server release and installer contract', () => {
     expect(installSh).toContain('lima_as_user shell abu sudo env "ABU_MIRROR=$mirror" sh -s -- --host-checked --no-pair');
     expect(wslTask).toContain('"ABU_INSTALL_SOURCE=$Source"');
 
-    // Docker: compose.yaml environment + bin/abu launcher exported variables.
+    // Docker: compose.yaml environment + the image's own variables + bin/abu launcher exported variables.
     const binLauncherSection = releaseScript.slice(
       releaseScript.indexOf("join(program, 'bin/abu')"),
       releaseScript.indexOf('mode: 0o755'),
     );
     const dockerVars = new Set([
       ...Object.keys(compose.services.abu.environment),
+      ...[...dockerfile.slice(dockerfile.indexOf('\nENV ')).matchAll(/\b(ABU_[A-Z0-9_]+)=/g)].map((match) => match[1]),
       ...[...binLauncherSection.matchAll(/export (ABU_[A-Z0-9_]+)=/g)].map((match) => match[1]),
     ]);
     for (const requiredVar of REQUIRED_DAEMON_ENV_VARS) {

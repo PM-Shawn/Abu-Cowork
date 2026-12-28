@@ -27,7 +27,7 @@ afterEach(() => dir.remove());
 it.each([true, false])('preserves the container configuration and completes a Docker trial with health=%s', async healthy => {
   const root = job.dataDir;
   const old: Container = { Id: 'old', Name: '/abu', Image: 'local-image',
-    Config: { Env: ['HOME=/var/lib/abu/home', 'ABU_ENV_IMAGE_VERSION=v0'], User: '501:502', Labels: { compose: 'original' }, Hostname: 'old' },
+    Config: { Env: ['HOME=/var/lib/abu/home', 'ABU_ENV_IMAGE_VERSION=v0', 'ABU_TASK_IMAGE=task@v0', 'ABU_CONNECTOR_IMAGE=connector@v0'], User: '501:502', Labels: { compose: 'original' }, Hostname: 'old' },
     HostConfig: { RestartPolicy: job.policy, GroupAdd: ['997'], Binds: ['/var/run/docker.sock:/var/run/docker.sock'],
       Mounts: [{ Type: 'volume', Source: 'abu-data', Target: root, VolumeOptions: { Subpath: 'sites/one' } }],
       PortBindings: { '7810/udp': [{ HostPort: '7810' }] } },
@@ -49,6 +49,7 @@ it.each([true, false])('preserves the container configuration and completes a Do
       expect(config.HostConfig.PortBindings).toEqual(old.HostConfig.PortBindings);
       expect(config.NetworkingConfig.EndpointsConfig.project.Aliases).toEqual(['abu']);
       expect(config.Env).toContain('ABU_ENV_IMAGE_VERSION=v1');
+      expect(config.Env.filter(value => /^ABU_(TASK|CONNECTOR)_IMAGE=/u.test(value))).toEqual([]);
       expect(config.Labels.compose).toBe('original');
       expect(config.Image).toBe(job.image);
       containers.set('new', { ...old, Id: 'new', Name: '/' + name, Config: config,

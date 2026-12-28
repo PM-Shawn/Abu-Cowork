@@ -56,7 +56,8 @@ export function restartDocker(): Promise<void> {
 }
 
 export function cloneContainer(old: Container, job: Job) {
-  const env = old.Config.Env.filter(value => !/^(ABU_DATA_DIR|ABU_ENV_IMAGE_VERSION|ABU_DOCKER_TRIAL|ABU_DOCKER_TRIAL_VERSION|ABU_UPDATE_TRIAL)=/u.test(value));
+  // The names of the task images are the new server image's own.
+  const env = old.Config.Env.filter(value => !/^(ABU_DATA_DIR|ABU_ENV_IMAGE_VERSION|ABU_TASK_IMAGE|ABU_CONNECTOR_IMAGE|ABU_DOCKER_TRIAL|ABU_DOCKER_TRIAL_VERSION|ABU_UPDATE_TRIAL)=/u.test(value));
   const endpoints = Object.fromEntries(Object.entries(old.NetworkSettings.Networks).map(([name, endpoint]) => [
     name, { IPAMConfig: endpoint.IPAMConfig, Links: endpoint.Links, Aliases: endpoint.Aliases?.filter(alias => alias !== old.Id.slice(0, 12)),
       DriverOpts: endpoint.DriverOpts },

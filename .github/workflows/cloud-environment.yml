@@ -1,8 +1,19 @@
 name: Cloud task environment
 on:
   pull_request:
-    paths: ['server/envctl/**', 'server/envd/**', 'server/image/**', 'server/install/**', 'server/docker/**', 'server/src/update/**', 'scripts/release-server.mjs', '.github/workflows/cloud-environment.yml']
+    paths: ['server/envctl/**', 'server/envd/**', 'server/image/**', 'server/install/**', 'server/docker/**', 'server/src/update/**', 'link-native/**', 'scripts/release-server.mjs', '.github/workflows/cloud-environment.yml']
   workflow_dispatch:
+  # release.yml publishes what this call builds. Every other run signs with a key of its own
+  # and installs the result from this machine.
+  workflow_call:
+    inputs:
+      download-base:
+        description: 'Where servers download the release'
+        type: string
+        required: true
+    secrets:
+      ABU_RELEASE_SIGNING_KEY:
+        required: true
 
 permissions:
   contents: read
@@ -38,6 +49,22 @@ jobs:
             cargo +1.97.1 test --locked --manifest-path "server/$crate/Cargo.toml"
             cargo +1.97.1 clippy --locked --manifest-path "server/$crate/Cargo.toml" --all-targets -- -D warnings
           done
+      # Debian 12 is the oldest system a server may have, so its C library is the one to link against.
+      - name: Build the native programs on Debian 12
+        run: |
+          mkdir -p .agent/programs
+          case "${{ matrix.arch }}" in amd64) arch=x64 ;; arm64) arch=arm64 ;; esac
+          docker run --rm -v "$PWD:/src" -w /src -e CARGO_TARGET_DIR=/src/.agent/cargo-debian12 \
+            rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 \
+            sh -euc 'for crate in server/envctl link-native; do (cd "$crate" && cargo build --locked --release); done'
+          cp .agent/cargo-debian12/release/abu-envctl ".agent/programs/abu-envctl-$arch"
+          cp .agent/cargo-debian12/release/libabu_link_native.so ".agent/programs/abu-link-native.linux-$arch-gnu.node"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: abu-server-programs-${{ matrix.arch }}
+          path: .agent/programs/
+          include-hidden-files: true
+          if-no-files-found: error
       - name: Build OCI images and export the release filesystems
         run: |
           mkdir -p .agent/images
@@ -45,13 +72,10 @@ jobs:
           image_version=$(node -p '"v" + require("./package.json").version.replaceAll("-", "-h").replaceAll(".", "-d")')
           case "${{ matrix.arch }}" in amd64) arch=x64 ;; arm64) arch=arm64 ;; esac
           docker buildx create --driver docker-container --driver-opt image=moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c --use
-          docker buildx build -f server/image/task.Dockerfile -t "abu-task:$image_version" \
-            --output type=oci,dest=.agent/images/task.oci.tar \
-            --output type=tar,dest=.agent/images/task-rootfs.tar .
-          docker buildx build -f server/image/connector.Dockerfile -t "abu-connector:$image_version" \
-            --output type=oci,dest=.agent/images/connector.oci.tar \
-            --output type=tar,dest=.agent/images/connector-rootfs.tar .
           for kind in task connector; do
+            docker buildx build -f "server/image/$kind.Dockerfile" -t "abu-$kind:$image_version" --provenance=false \
+              --output "type=oci,dest=.agent/images/$kind-$arch.oci.tar" \
+              --output "type=tar,dest=.agent/images/$kind-rootfs.tar" .
             zstd --rm ".agent/images/$kind-rootfs.tar" -o ".agent/images/abu-$kind-$version-linux-$arch-rootfs.tar.zst"
           done
           docker buildx build -f server/install/wsl/rootfs.Dockerfile \
@@ -63,3 +87,92 @@ jobs:
           path: .agent/images/
           include-hidden-files: true
           if-no-files-found: error
+
+  package:
+    needs: [install-tests, build]
+    runs-on: ubuntu-24.04
+    env:
+      # A run that publishes nothing serves the release to the install job from its own machine.
+      DOWNLOAD_BASE: ${{ inputs.download-base || 'http://127.0.0.1:8080' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Make room for the images of both processors
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - run: sudo apt-get update && sudo apt-get install -y llvm zstd
+      - run: npm ci
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: abu-server-programs-*
+          merge-multiple: true
+          path: .agent/programs
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: abu-environments-linux-*
+          merge-multiple: true
+          path: .agent/images
+      - name: Take the signing key
+        env:
+          SIGNING_KEY: ${{ secrets.ABU_RELEASE_SIGNING_KEY }}
+          PUBLISHED: ${{ inputs.download-base != '' }}
+        run: |
+          umask 077
+          if [ "$PUBLISHED" = true ]; then
+            test -n "$SIGNING_KEY"
+            printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/release-key.pem"
+          else
+            openssl genpkey -algorithm ed25519 -out "$RUNNER_TEMP/release-key.pem"
+          fi
+      - name: Build and sign the release
+        env:
+          ABU_RELEASE_SIGNING_KEY: ${{ runner.temp }}/release-key.pem
+          REGISTRY: ghcr.io/${{ github.repository_owner }}
+        run: bash scripts/package-server-release.sh
+      - name: Remove the signing key
+        if: ${{ always() }}
+        run: rm -f "$RUNNER_TEMP/release-key.pem"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: abu-server-release
+          path: .agent/release/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: abu-server-images
+          path: .agent/server-images/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  install:
+    needs: package
+    if: ${{ !inputs.download-base }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: actions/download-artifact@v4
+        with:
+          name: abu-server-release
+          path: release
+      - name: Install the server with the command users run
+        run: |
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory release > server.log 2>&1 &
+          curl --retry 10 --retry-connrefused -fsS http://127.0.0.1:8080/latest.json > /dev/null
+          curl -fsSL http://127.0.0.1:8080/install.sh | sudo sh
+      - name: The server runs and gives a pairing code
+        run: |
+          sudo systemctl is-active abu.service abu-envctl.service
+          sudo abu status --wait
+          sudo abu pair
+      - name: Service logs
+        if: ${{ failure() }}
+        run: sudo journalctl -u abu.service -u abu-envctl.service --no-pager | tail -200

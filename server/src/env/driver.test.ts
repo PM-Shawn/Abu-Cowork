@@ -263,8 +263,8 @@ describe('environment image recipes', () => {
     const recipe = readFileSync(new URL(`../../image/${name}.Dockerfile`, import.meta.url), 'utf8');
     expect(recipe).toContain('USER 0:0');
     const bases = recipe.match(/^FROM .+$/gmu) ?? [];
-    expect(bases).toHaveLength(name === 'task' ? 3 : 2);
-    for (const base of bases) expect(base).toMatch(/@sha256:[0-9a-f]{64}(?: AS (?:builder|task))?$/u);
+    expect(bases).toHaveLength(name === 'task' ? 4 : 2);
+    for (const base of bases) expect(base).toMatch(/@sha256:[0-9a-f]{64}(?: AS (?:builder|proot|task))?$/u);
     expect(recipe).toContain('--require-hashes');
     expect(recipe).toContain('debian.sources');
     expect(recipe).toContain('ENTRYPOINT ["/usr/local/bin/envd"]');

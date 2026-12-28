@@ -528,8 +528,9 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     const other = await fixture();
     const hostEntries = async () => ({ root: (await readdir('/')).sort(), etc: (await readdir('/etc')).sort() });
     const before = await hostEntries();
-    // The overlay root refuses to rename a directory of the image (redirect_dir=off), and a mount point cannot be
-    // removed or moved, so no step can take a mount point or the agent out of its place.
+    // The overlay root refuses to rename a directory of the image (redirect_dir=off), a mount point cannot be
+    // removed or moved, and the agent and the skills folder lie in directories of root outside the task's root,
+    // so no step can take any of them out of its place.
     const attempts = [
       'import errno, json, os',
       'def attempt(action, *paths):',
@@ -548,8 +549,8 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     ].join('\n');
     expect(JSON.parse(await checked(f.env, ['python', '-c', attempts]))).toEqual({
       'rename /usr/local/bin': 'EXDEV', 'rename /opt': 'EXDEV',
-      'remove /usr/local/bin/envd': 'EBUSY', 'rename /usr/local/bin/envd': 'EBUSY',
-      'rmdir /workspace': 'EBUSY', 'rename /workspace': 'EBUSY', 'rename /opt/abu-skills': 'EBUSY',
+      'remove /usr/local/bin/envd': 'EACCES', 'rename /usr/local/bin/envd': 'EACCES',
+      'rmdir /workspace': 'EBUSY', 'rename /workspace': 'EBUSY', 'rename /opt/abu-skills': 'EACCES',
     });
     expect(await checked(f.env, ['/usr/bin/stat', '-c', '%F', '/workspace', '/opt/abu-skills', '/usr/local/bin/envd']))
       .toBe('directory\ndirectory\nregular file');
@@ -577,13 +578,17 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     const f = await fixture();
     const other = await fixture();
     // In its home the task leaves a tree deeper than a process may hold directories open, beside many files.
-    const prepare = [
-      'import os', 'os.makedirs("/home/abu/deep")', 'os.chdir("/home/abu/deep")',
-      'for i in range(200000): open("f%d" % i, "w").close()',
-      'for i in range(70000): os.mkdir("d"); os.chdir("d")',
-    ].join('\n');
-    await checked(f.env, ['python', '-c', prepare]);
+    // It grows at its top, so every path the task names stays short. The sandbox holds each level it made
+    // open, up to the limit of the service (65536), so the tree takes two sandboxes.
+    const deepen = 'for i in range(35000): os.mkdir("top"); os.rename("d", "top/d"); os.rename("top", "d")';
+    await checked(f.env, ['python', '-c', [
+      'import os', 'os.makedirs("/home/abu/deep/d")', 'os.chdir("/home/abu/deep")',
+      'for i in range(200000): open("f%d" % i, "w").close()', deepen,
+    ].join('\n')]);
     await f.env.reclaim();
+    const second = await f.recreate();
+    await checked(second, ['python', '-c', ['import os', 'os.chdir("/home/abu/deep")', deepen].join('\n')]);
+    await second.reclaim();
     const requests: number[] = [];
     let recreating = true;
     const watching = (async () => {

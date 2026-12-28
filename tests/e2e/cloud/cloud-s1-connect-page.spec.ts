@@ -26,7 +26,7 @@ import {
 const PORT = 27885;
 const READY_TIMEOUT = 45_000;
 const CHAT_PLACEHOLDER = '想让阿布帮你做点什么？';
-const REQUIREMENTS = '服务器要求：Linux、macOS 13.5 以上或 Windows；最低 2 核 4 GB，同时运行一个任务；推荐 4 核 8 GB，同时运行两个任务；磁盘 40 GB 以上；Windows 需要处理器开启虚拟化（云上的 Windows 服务器需要支持嵌套虚拟化），安装时重启一次。';
+const REQUIREMENTS = '服务器要求： Linux、macOS 13.5 以上或 Windows 最低 2 核 4 GB，同时运行一个任务 推荐 4 核 8 GB，同时运行两个任务 磁盘 40 GB 以上 Windows 需要处理器开启虚拟化（云上的 Windows 服务器需要支持嵌套虚拟化），安装时重启一次';
 const ROUTE_NOTE = '服务器装好后会通过阿布的线路和你的电脑连接，不需要设置网络。对话和文件经过加密，阿布看不到。想让这台电脑只通过自己的线路连接服务器，打开「使用自己的地址」。';
 
 let app: ElectronApplication | undefined;
@@ -48,8 +48,13 @@ async function expectConnectPage(page: Page): Promise<Locator> {
   const dialog = page.getByTestId('cloud-connect-page');
   await expect(dialog.getByRole('heading', { name: '连接服务器' })).toBeVisible();
   await expect(dialog.getByRole('heading', { name: '1. 在服务器上运行安装命令' })).toBeVisible();
-  await dialog.getByRole('button', { name: '查看服务器配置要求' }).click();
-  await expect(dialog.getByText(REQUIREMENTS, { exact: true })).toBeVisible();
+  await expect(page.getByRole('tooltip')).toHaveCount(0);
+  await dialog.getByRole('button', { name: '查看服务器配置要求' }).hover();
+  await expect(page.getByRole('tooltip')).toHaveText(REQUIREMENTS);
+  // Radix judges a leaving pointer by its next move, so one jump is not enough.
+  const heading = (await dialog.getByRole('heading', { name: '连接服务器' }).boundingBox())!;
+  await page.mouse.move(heading.x + 10, heading.y + 5, { steps: 10 });
+  await expect(page.getByRole('tooltip')).toHaveCount(0);
   await expect(dialog.getByText(ROUTE_NOTE, { exact: true })).toHaveCount(0);
   await expect(dialog.getByRole('heading', { name: '2. 填入服务器上显示的配对码' })).toBeVisible();
   await expect(dialog.getByLabel('配对码', { exact: true })).toBeEditable();

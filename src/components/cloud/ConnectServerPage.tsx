@@ -2,11 +2,13 @@ import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { format, useI18n } from '@/i18n';
 import { Button } from '@/components/ds/button';
 import { Dialog } from '@/components/ds/dialog';
-import { Disclosure } from '@/components/ds/disclosure';
+import { Icon } from '@/components/ds/icon';
+import { Pressable } from '@/components/ds/pressable';
 import { Spinner } from '@/components/ds/spinner';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { Switch } from '@/components/ds/switch';
 import { TextField } from '@/components/ds/text-field';
+import { Tooltip } from '@/components/ds/tooltip';
 import { AppIcons } from '@/components/ds/icons';
 import { useCloudConnection } from '@/hooks/useCloudConnection';
 import { OFFICIAL_ZONES, type PairOutcome } from '@/core/cloud/connection';
@@ -253,6 +255,8 @@ export default function ConnectServerPage({ open, onOpenChange, onFocusUnplaced 
       open={open}
       onOpenChange={onOpenChange}
       onFocusUnplaced={onFocusUnplaced}
+      // The first control is the requirements mark, whose tooltip opens on keyboard focus.
+      initialFocus={content => content.querySelector<HTMLElement>('[role="switch"]:not([disabled])')}
       description={manifest || pendingMigration ? t.cloud.migrationDescription : undefined}
       title={manifest || pendingMigration ? t.cloud.migrationTitle : t.cloud.connectServer}
       size="lg"
@@ -298,7 +302,14 @@ export default function ConnectServerPage({ open, onOpenChange, onFocusUnplaced 
       ) : pendingMigration ? null : (
       <div className="space-y-6">
         <section aria-labelledby={codeId + '-install'} className="space-y-3">
-          <h3 id={codeId + '-install'} className="text-title text-label">{t.cloud.installTitle}</h3>
+          <div className="flex items-center gap-1">
+            <h3 id={codeId + '-install'} className="text-title text-label">{t.cloud.installTitle}</h3>
+            <Tooltip side="bottom" content={<span className="whitespace-pre-line">{t.cloud.requirements}</span>}>
+              <Pressable aria-label={t.cloud.showRequirements} className="inline-flex size-6 items-center justify-center rounded-control text-label-secondary hover:bg-fill-hover">
+                <Icon icon={AppIcons.help} size="sm" />
+              </Pressable>
+            </Tooltip>
+          </div>
           {commands === 'loading' ? <Spinner size="sm" label={t.cloud.loadingCommands} /> : commands === 'unavailable' ? (
             <InlineMessage tone="warning" action={
               <Button size="sm" variant="secondary" onClick={() => {
@@ -313,9 +324,6 @@ export default function ConnectServerPage({ open, onOpenChange, onFocusUnplaced 
               <CommandBlock label={t.cloud.dockerUsage} command={commands.docker} />
             </div>
           )}
-          <Disclosure title={t.cloud.showRequirements}>
-            <p className="text-ui-sm text-label-secondary">{t.cloud.requirements}</p>
-          </Disclosure>
           {!officialRouteUnavailable && <p className="text-ui text-label">{t.cloud.routeNote}</p>}
           {officialRouteUnavailable && !useOwnAddress && <InlineMessage tone="warning">{t.cloud.routeUnavailable}</InlineMessage>}
         </section>

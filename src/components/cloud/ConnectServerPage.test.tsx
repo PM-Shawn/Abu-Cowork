@@ -67,14 +67,17 @@ describe('ConnectServerPage', () => {
     setLanguage('system');
   });
 
-  it('numbers the steps, folds requirements and offers another mirror check', async () => {
+  it('numbers the steps, shows the requirements in a tooltip and offers another mirror check', async () => {
     renderPage(connectionAnswering({ kind: 'paired' }).connection);
     expect(screen.getByText('1. 在服务器上运行安装命令')).toBeVisible();
     expect(screen.getByText('2. 填入服务器上显示的配对码')).toBeVisible();
     const requirements = screen.getByRole('button', { name: '查看服务器配置要求' });
-    expect(requirements).toHaveAttribute('aria-expanded', 'false');
-    fireEvent.click(requirements);
-    expect(screen.getByText(/^服务器要求/)).toBeVisible();
+    expect(screen.getByRole('switch', { name: '使用自己的地址' })).toHaveFocus();
+    expect(screen.queryByText(/^服务器要求/)).toBeNull();
+    fireEvent.keyDown(requirements, { key: 'Tab', code: 'Tab' });
+    act(() => requirements.focus());
+    expect(screen.getByRole('tooltip')).toHaveTextContent(/^服务器要求/);
+    act(() => requirements.blur());
     expect(screen.getByText('正在获取安装命令…')).toBeVisible();
     fireEvent.click(await screen.findByRole('button', { name: '重试' }));
     expect(screen.getByText('正在获取安装命令…')).toBeVisible();

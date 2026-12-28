@@ -43,7 +43,7 @@ export default function RunLocationSelect({ onLocationChange }: { onLocationChan
   return (
     <>
       <Select
-        size="sm"
+        bare
         value={effectiveLocation}
         options={options}
         label={t.cloud.runLocation}

@@ -2621,11 +2621,12 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
 
         {/* New-task context: hidden when the conversation/project already
             supplies a workspace. A temporary selection remains visible until
-            first send so it never vanishes before the task is actually bound. */}
+            first send so it never vanishes before the task is actually bound.
+            It hangs from the card's lower edge, inset past the card's corners. */}
         {showWorkspaceContextBar && (
           <div
             data-abu-workspace-context
-            className="mt-2 flex min-h-10 items-center gap-2 rounded-panel bg-fill px-2 py-1"
+            className="mx-3 flex min-h-9 items-center gap-1 rounded-b-panel bg-fill px-1 py-1"
           >
             {cloudAvailable && (
               <RunLocationSelect

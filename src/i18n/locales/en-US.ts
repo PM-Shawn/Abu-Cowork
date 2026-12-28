@@ -3888,7 +3888,7 @@ const enUS: TranslationDict = {
     migrationDescription: 'Cloud tasks use these settings. Expand model services and keys or connectors to uncheck items you want to keep on this computer. Future changes sync automatically.',
     migrationBusy: 'Transferring to the cloud…',
     migrationFailed: 'Could not transfer settings to the cloud. Check the server connection and retry the upload.',
-    requirements: 'Server requirements: Linux, macOS 13.5 or later, or Windows; at least 2 cores and 4 GB for one task at a time; 4 cores and 8 GB recommended for two tasks at a time; 40 GB of disk or more. Windows needs virtualization turned on in the processor (a Windows cloud server needs nested virtualization) and restarts once during installation.',
+    requirements: 'Server requirements:\nLinux, macOS 13.5 or later, or Windows\nAt least 2 cores and 4 GB for one task at a time\n4 cores and 8 GB recommended for two tasks at a time\n40 GB of disk or more\nWindows needs virtualization turned on in the processor (a Windows cloud server needs nested virtualization) and restarts once during installation',
     commandUnix: 'Linux and macOS',
     commandWindows: 'Windows (PowerShell opened as administrator)',
     dockerUsage: 'Docker image',

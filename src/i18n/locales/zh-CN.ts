@@ -3890,7 +3890,7 @@ const zhCN: TranslationDict = {
     migrationDescription: '云端运行任务时会用到这些设置。点开「模型服务和密钥」或「连接器」可以取消不想带过去的项目。以后在电脑上修改也会自动同步。',
     migrationBusy: '正在带到云端…',
     migrationFailed: '没能把设置带到云端，请检查服务器连接后点「重新上传」。',
-    requirements: '服务器要求：Linux、macOS 13.5 以上或 Windows；最低 2 核 4 GB，同时运行一个任务；推荐 4 核 8 GB，同时运行两个任务；磁盘 40 GB 以上；Windows 需要处理器开启虚拟化（云上的 Windows 服务器需要支持嵌套虚拟化），安装时重启一次。',
+    requirements: '服务器要求：\nLinux、macOS 13.5 以上或 Windows\n最低 2 核 4 GB，同时运行一个任务\n推荐 4 核 8 GB，同时运行两个任务\n磁盘 40 GB 以上\nWindows 需要处理器开启虚拟化（云上的 Windows 服务器需要支持嵌套虚拟化），安装时重启一次',
     commandUnix: 'Linux 和 macOS',
     commandWindows: 'Windows（用管理员身份打开 PowerShell）',
     dockerUsage: 'Docker 镜像',

@@ -35,8 +35,10 @@ function markAndName(option: SelectOption) {
 
 // Arrow keys on a closed select only open the list; inside the list they only move the
 // highlight. A value changes on Enter, Space or a click.
-export function Select({ value, onValueChange, onReselect, options, label, placeholder, disabled, open, defaultOpen = false, onOpenChange, onCloseAutoFocus: callerCloseAutoFocus, fullWidth = false, size = 'md' }: {
-  size?: 'sm' | 'md';
+export function Select({ value, onValueChange, onReselect, options, label, placeholder, disabled, open, defaultOpen = false, onOpenChange, onCloseAutoFocus: callerCloseAutoFocus, fullWidth = false, bare = false }: {
+  // For a bar that draws the surface itself: the closed select looks like the small plain
+  // menu buttons beside it, as wide as its value and with no fill until it is hovered or open.
+  bare?: boolean;
   value: string;
   onValueChange: (value: string) => void;
   // The user picked the option that is already chosen. For an option that opens something
@@ -97,15 +99,17 @@ export function Select({ value, onValueChange, onReselect, options, label, place
           if (event.repeat && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) event.preventDefault();
           if (event.key.length === 1 && event.key !== ' ' && !event.ctrlKey && !event.altKey && !event.metaKey) event.preventDefault();
         }}
-        className={cn(fullWidth ? 'flex w-full' : 'inline-flex min-w-32', 'items-center justify-between gap-2 rounded-control px-2 text-label data-[placeholder]:text-label-placeholder',
-          size === 'sm' ? 'h-6 bg-fill text-ui-sm font-medium' : 'h-7 border border-control-border bg-field text-ui', FOCUS_RING, DISABLED)}
+        className={cn(fullWidth ? 'flex w-full' : 'inline-flex', 'items-center justify-between rounded-control px-2 data-[placeholder]:text-label-placeholder',
+          bare
+            ? 'h-6 min-w-0 gap-1 text-ui-sm font-medium text-label-secondary hover:bg-fill-hover data-[state=open]:bg-fill-hover'
+            : cn(!fullWidth && 'min-w-32', 'h-7 gap-2 border border-control-border bg-field text-ui text-label'), FOCUS_RING, DISABLED)}
       >
         <span className="min-w-0 truncate">
           {/* The closed select draws the chosen option itself, so no list exists until it opens. */}
           <SelectPrimitive.Value placeholder={placeholder}>{chosen && markAndName(chosen)}</SelectPrimitive.Value>
         </span>
         <SelectPrimitive.Icon className="inline-flex text-label-secondary">
-          <Icon icon={AppIcons.selectorChevrons} size="sm" />
+          <Icon icon={bare ? AppIcons.expand : AppIcons.selectorChevrons} size="sm" />
         </SelectPrimitive.Icon>
       </SelectPrimitive.Trigger>
       {/* Mounted only while open. A closed Radix list would keep every option, and a React portal

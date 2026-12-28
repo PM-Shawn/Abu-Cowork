@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { methods, RpcErrorCode, type RerunPlan } from '@abu/protocol';
@@ -7,6 +7,7 @@ import type { z } from 'zod';
 import { CLOUD_WORKSPACE } from '@/core/cloud/attachments';
 import { chainsOf, judgeFile, type RecordedSide } from '@/core/session/turnRules';
 import { backupBusy } from '../backup/operation';
+import { shareEntry } from '../env/taskAccess';
 import { grantTaskFolder } from '../env/taskFolders';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter } from '../link/session';
@@ -165,7 +166,7 @@ async function copyFiles(store: Store, request: RestoreRequest, root: string, fi
  * in the place of the file is replaced, never followed. False when the folder is gone.
  */
 function place(root: string, path: string, side: Target, source: string, executable: boolean): boolean {
-  if (side.kind === 'file') storageOperation('Prepare a restored file', () => chmodSync(source, executable ? 0o770 : 0o660));
+  if (side.kind === 'file') storageOperation('Prepare a restored file', () => shareEntry(source, executable));
   const folders = namesOf(path);
   const name = folders.pop()!;
   return inFolder(root, folders, () => {

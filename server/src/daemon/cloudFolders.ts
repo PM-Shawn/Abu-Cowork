@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, copyFileSync, fchmodSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, unlinkSync, type Stats } from 'node:fs';
+import { closeSync, constants, copyFileSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, unlinkSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import { backupBusy } from '../backup/operation';
 import { environmentId } from '../env/driver';
+import { shareDescriptor } from '../env/taskAccess';
 import { grantTaskFolder } from '../env/taskFolders';
 import type { MethodRouter } from '../link/session';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
@@ -16,7 +17,7 @@ import { requireNotRevoked } from './inputs';
 import { leavingMessageFiles, recordMessageFiles } from './messageFiles';
 import { heldEntries, offerFolderFile, readInFolder } from './results';
 import { cleanupWithRetry } from './storage';
-import { attachmentGroup, cloudConversationWorkspace, nameKey, namesInside, spelledAsIs, workspaceDirectory } from './workspaces';
+import { attachmentGroup, cloudConversationWorkspace, makeWorkspace, nameKey, namesInside, spelledAsIs, workspaceDirectory } from './workspaces';
 
 type PutParams = z.output<(typeof methods)['cloudFolders.files.put']['params']>;
 type FolderFile = z.input<(typeof methods)['cloudFolders.files.list']['result']>['items'][number];
@@ -174,7 +175,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry, li
 
     create(name: string) {
       const folderId = randomUUID();
-      mkdirSync(workspaceDirectory(store.dataDir, 'cloudFolder', folderId), { recursive: true, mode: 0o770 });
+      makeWorkspace(store.dataDir, 'cloudFolder', folderId);
       store.db.prepare('INSERT INTO cloud_folders (id, name, created_at) VALUES (?, ?, ?)').run(folderId, name.trim(), store.now());
       return { folderId };
     },
@@ -250,8 +251,8 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry, li
           try {
             const stat = fstatSync(fd);
             if (!stat.isFile() || stat.nlink !== 1) throw new RpcFailure(RpcErrorCode.invalidParams, `${params.path} is not a file`);
-            fchmodSync(fd, params.executable ? 0o770 : 0o660);
             futimesSync(fd, params.mtime / 1000, params.mtime / 1000);
+            shareDescriptor(fd, params.executable);
           } finally {
             closeSync(fd);
           }

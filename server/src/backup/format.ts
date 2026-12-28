@@ -100,14 +100,6 @@ export function inTaskFolder(path: string, self = false): boolean {
   return match !== null && (self || path.length > match[0].length);
 }
 
-/**
- * Tasks write as their own account with the abu group as a supplementary group, so restored
- * task folders give that group what the owner has: directories 02770, files 0660 or 0770.
- */
-export function taskFolderMode(type: 'Directory' | 'File', executable: boolean): number {
-  return type === 'Directory' ? 0o2770 : executable ? 0o770 : 0o660;
-}
-
 export function specialType(stat: Stats): Skipped['type'] {
   if (stat.isFIFO()) return 'FIFO';
   if (stat.isSocket()) return 'Socket';

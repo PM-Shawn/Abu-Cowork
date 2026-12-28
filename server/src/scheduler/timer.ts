@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
 import { Script } from 'node:vm';
 import { z } from 'zod';
 import { computeTaskNextRunAt, applyCatchup } from '@/core/scheduler/nextRun';
@@ -13,7 +12,7 @@ import type { ScheduledTask } from '@/types/schedule';
 import type { Trigger, TriggerRun } from '@/types/trigger';
 import { SETTINGS_NOT_SYNCED, type RunFailureReason, type RunService } from '../daemon/runs';
 import { readTeam } from '../daemon/teams';
-import { workspaceDirectory } from '../daemon/workspaces';
+import { makeWorkspace } from '../daemon/workspaces';
 import type { EventLog } from '../link/events';
 import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
@@ -247,7 +246,7 @@ export class AutomationService {
       runPermissionCeiling: input.ceiling, catchup: input.catchup,
     }, runId => {
       // Every driver mounts the task folder and none creates it: a cloud folder exists already, an empty one is made here.
-      if (!input.cloudFolderId) mkdirSync(workspaceDirectory(this.store.dataDir, 'empty', input.conversationId), { recursive: true, mode: 0o770 });
+      if (!input.cloudFolderId) makeWorkspace(this.store.dataDir, 'empty', input.conversationId);
       this.store.db.prepare(`INSERT INTO conversations (id,title,location,location_epoch,workspace_kind,workspace_id,permission_mode,model,team_id,status,created_at,updated_at)
         VALUES (?,?,'cloud',${DATA_EPOCH_SQL},?,?,?,?,?,'queued',?,?)`).run(input.conversationId, input.name, input.cloudFolderId ? 'cloudFolder' : 'empty',
           input.cloudFolderId ?? null, mode, JSON.stringify(model), input.teamId ?? null, now, now);

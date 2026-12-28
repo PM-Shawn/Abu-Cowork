@@ -11,12 +11,13 @@ import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { createGunzip } from 'node:zlib';
 import { Header, Parser, type ReadEntry } from 'tar';
+import { taskFolderMode } from '../env/taskAccess';
 import { addressLabelOf, unpackKey } from '../link/keys';
 import { createSecretBox } from '../store/secrets';
 import { migratedSchemaObjects, SCHEMA_VERSION, schemaObjects } from '../store/store';
 import {
   allowedMember, backupFormat, backupManifest, checkLink, entryOverhead, entryType, inTaskFolder, outerMembers, payloadRoots, sha256,
-  taskFolderMode, verifyResolvedLink,
+  verifyResolvedLink,
   type Format, type Manifest, type Member,
 } from './format';
 

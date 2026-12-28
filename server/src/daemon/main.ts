@@ -54,6 +54,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import { RpcErrorCode } from '@abu/protocol';
 import { DockerDriver } from '../env/dockerDriver';
 import { envctlAdoptRestored, envctlGrantAccess, RunscDriver } from '../env/runscDriver';
+import { setTaskAccount } from '../env/taskAccess';
 import { dockerRestoredFolderOwner, setRestoredFolderOwner, setTaskFolderGrant } from '../env/taskFolders';
 import {
   localDiskSpace, localSpaceMeter, notifyLowSpace, registerManagementSettings, registerStorageMethods, startStorageMonitor, storageUsage, type SpaceMeter,
@@ -191,6 +192,11 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   // Register before startup cleanup: runsc tasks and connectors write as uid 1000.
   setTaskFolderGrant(driver instanceof RunscDriver ? (_dataDir, root, id) =>
     envctlGrantAccess({ workspace: { kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id } }) : undefined);
+  // An upload and a restore write task folders as the daemon's account; tasks of both drivers run as 1000:1000.
+  setTaskAccount(driver instanceof DockerDriver && process.getuid?.() === 0 ? { uid: 1000, gid: 1000 } : undefined);
+  setRestoredFolderOwner(driver instanceof RunscDriver
+    ? (_dataDir, root, id) => envctlAdoptRestored({ kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id })
+    : driver instanceof DockerDriver ? dockerRestoredFolderOwner(process.getuid?.()) : undefined);
   let stopStorage: (() => Promise<void>) | undefined;
   let resumeHandoffs: () => void;
   let automation: AutomationService | undefined;
@@ -325,10 +331,6 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       await once(localWebhook, 'listening');
     }
   }
-  // A restore writes task folders as the daemon's account; tasks of both drivers run as 1000:1000.
-  setRestoredFolderOwner(driver instanceof RunscDriver
-    ? (_dataDir, root, id) => envctlAdoptRestored({ kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id })
-    : driver instanceof DockerDriver ? dockerRestoredFolderOwner(process.getuid?.()) : undefined);
   const meter: SpaceMeter = driver instanceof DockerDriver
     ? { environmentBytes: async id => ({ bytes: await driver.writableBytes(id), includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false }), workspaceBytes: localSpaceMeter(store.dataDir).workspaceBytes }
     : driver instanceof RunscDriver ? driver.meter : localSpaceMeter(store.dataDir);

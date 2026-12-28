@@ -8,8 +8,9 @@ import { isConversationId } from '@/core/session/conversationPaths';
 import type { MethodRouter, SessionRegistry } from '../link/session';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import { DATA_EPOCH_SQL } from '../store/settings';
-import type { Store } from '../store/store';
+import { storageOperation, type Store } from '../store/store';
 import { environmentId, isReservedEnvironmentId, type Workspace } from '../env/driver';
+import { shareEntry } from '../env/taskAccess';
 import { Conclusion } from './commandAnswers';
 import { isRevokedRequest, recordedCommand } from './conversationLog';
 import { commandAnswer, refusalCodeOf } from './deviceCommands';
@@ -90,6 +91,13 @@ export function cloudFolderDeleted(store: Store, conversationId: string): boolea
 export function workspaceDirectory(dataDir: string, kind: WorkspaceKind, id: string): string {
   if (kind !== 'cloudFolder') rejectReservedConversationId(id);
   return join(dataDir, kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces', environmentId(id));
+}
+
+/** Makes the folder of a task or a cloud folder, unless it is there, and lets tasks write in it. */
+export function makeWorkspace(dataDir: string, kind: WorkspaceKind, id: string): void {
+  const root = workspaceDirectory(dataDir, kind, id);
+  makeDirectory(root);
+  storageOperation('Share task folder', () => shareEntry(root));
 }
 
 /** The name a path compares by: two names that are one name in NFC are the same file. */
@@ -223,7 +231,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       return { kind: 'cloudFolder', id: workspace.cloudFolderId };
     }
     store.afterCommit(() => {
-      makeDirectory(workspaceDirectory(store.dataDir, 'empty', conversationId), 0o770);
+      makeWorkspace(store.dataDir, 'empty', conversationId);
     }, 'storage');
     return { kind: 'empty', id: conversationId };
   }

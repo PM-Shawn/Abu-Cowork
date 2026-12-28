@@ -35,7 +35,7 @@ import {
   activeHandoff, clearMove, closeMove, moveStageOf, nextPackageVersion, openMove, packageVersion, pendingHandoff, pendingKey, readyKey, readyMove,
   reservationKey, stagedFiles, type MoveEnd,
 } from './moves';
-import { LAST_ENDED_RUN_SQL, rejectReservedConversationId, takeUploadedFolder, workspaceDirectory } from './workspaces';
+import { LAST_ENDED_RUN_SQL, makeWorkspace, rejectReservedConversationId, takeUploadedFolder } from './workspaces';
 
 type Bundle = z.output<typeof methods['handoff.toCloud']['params']>['package'];
 type Changes = z.output<typeof methods['results.changes']['result']>['changes'];
@@ -169,7 +169,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       throw new UnrecordedAnswer(() => ({ outcome: 'recordMismatch', record, replayed: false, now: conversationNow(store, device.deviceId, id) }));
     }
     if (uploadId) takeUploadedFolder(store, device.deviceId, id, { uploadId, manifestDigest: manifestDigest! });
-    else makeDirectory(workspaceDirectory(store.dataDir, 'empty', id));
+    else makeWorkspace(store.dataDir, 'empty', id);
     const saved = new Set(messages.filter(message => message.role === 'user').map(message => message.id));
     const waiting = moved.inputs.filter(({ record: { messageId } }) => !saved.has(messageId) && !saved.has(`steer-${messageId}`));
     takeMovedFiles(store, id, uploadId, waiting);

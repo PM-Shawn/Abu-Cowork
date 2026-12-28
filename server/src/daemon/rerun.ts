@@ -1,4 +1,4 @@
-import { constants,createWriteStream, existsSync, fchmodSync, lstatSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { constants,createWriteStream, existsSync, lstatSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -11,6 +11,7 @@ import { createLedgerEvent } from '@/core/session/messageLedger';
 import type { Message } from '@/types';
 import { redoScope } from '@/utils/rewindImpact';
 import { backupBusy } from '../backup/operation';
+import { shareDescriptor } from '../env/taskAccess';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodContext, MethodRouter } from '../link/session';
 import { storageOperation, type Store } from '../store/store';
@@ -119,7 +120,7 @@ async function copyFile(root: string, path: string, messageId: string, file: Inp
     const executable = (mode & 0o100) !== 0;
     const fd = inFolder(root, [CLOUD_ATTACHMENT_DIR, messageId], () => {
       const made = openSync(file.name, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o660);
-      fchmodSync(made, executable ? 0o770 : 0o660);
+      shareDescriptor(made, executable);
       return made;
     }, { create: true });
     // One byte more than the message names tells a file that has grown.

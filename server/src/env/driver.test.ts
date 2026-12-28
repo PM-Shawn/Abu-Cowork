@@ -171,7 +171,7 @@ describe('environment limits and launch arguments', () => {
     expect(() => taskRuntime('runsc', ['runc'])).toThrow();
     expect(() => taskRuntime('other', ['other'])).toThrow();
     const args = dockerCreateArgs('task-1', 'runc', 'v1', 'task', { kind: 'cloudFolder', id: 'shared' }, 8 * gib, false, { volume: 'abu-data' });
-    expect(args).toContain('type=volume,src=abu-data,volume-subpath=cloud-folders/shared,dst=/workspace');
+    expect(args).toContain('type=volume,src=abu-data,volume-subpath=cloud-folders/shared,volume-nocopy,dst=/workspace');
     expect(args).not.toContain('--storage-opt=size=20g');
   });
   it('sets both spellings for each proxy and enables Node fetch', () => {
@@ -184,7 +184,7 @@ describe('environment limits and launch arguments', () => {
   it('keeps the server volume subpath for both task mounts', () => {
     const args = dockerCreateArgs('task', 'runsc', 'v1', 'task', { kind: 'upload', id: 'files' }, 3 * gib, false,
       { volume: 'abu-data', subpath: 'servers/one' });
-    expect(args).toContain('type=volume,src=abu-data,volume-subpath=servers/one/workspaces/files,dst=/workspace');
+    expect(args).toContain('type=volume,src=abu-data,volume-subpath=servers/one/workspaces/files,volume-nocopy,dst=/workspace');
     expect(args).toContain('type=volume,src=abu-data,volume-subpath=servers/one/envs/task/skills,dst=/opt/abu-skills,readonly');
     expect(args).toContain('type=volume,src=abu-data,volume-subpath=servers/one/images/v1/envd,dst=/usr/local/bin/envd,readonly');
   });

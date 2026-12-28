@@ -1,6 +1,7 @@
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { RpcErrorCode } from '@abu/protocol';
+import { shareEntry } from '../env/taskAccess';
 import { RpcFailure } from '../link/rpcFailure';
 import { nameKey } from './workspaces';
 
@@ -47,6 +48,7 @@ export function inFolder<T>(root: string, folders: readonly string[], work: () =
       let stat = lstatSync(name, { throwIfNoEntry: false });
       if (!stat && options.create) {
         mkdirSync(name, { mode: 0o770 });
+        shareEntry(name);
         stat = lstatSync(name);
       }
       if (options.unavailable && !stat?.isDirectory()) return options.unavailable();

@@ -64,6 +64,7 @@ describe('cloud folders', () => {
     expect(await put(folderId, 'clients/acme.md', contract)).toEqual({ ok: true });
     expect(await put(folderId, 'tools/run.sh', script, true)).toEqual({ ok: true });
     expect(lstatSync(join(root, 'tools/run.sh')).mode & 0o777).toBe(0o770);
+    for (const folder of ['.', 'clients', 'tools']) expect(lstatSync(join(root, folder)).mode & 0o7777).toBe(0o2770);
     expect((await call('cloudFolders.files.list', { folderId })).items).toEqual([
       { path: 'clients/acme.md', size: contract.length, sha256: sha(contract), mtime: MTIME, executable: false },
       { path: 'tools/run.sh', size: script.length, sha256: sha(script), mtime: MTIME, executable: true },

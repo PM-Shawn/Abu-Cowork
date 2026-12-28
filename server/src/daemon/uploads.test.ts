@@ -5,8 +5,9 @@ import {
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
+import { setRestoredFolderOwner } from '../env/taskFolders';
 import { createPayload } from '../backup/create';
 import { withBackupOperation } from '../backup/operation';
 import { prepareRestoreDatabase } from '../backup/restore';
@@ -291,8 +292,16 @@ describe('uploads', () => {
     const files = [fileEntry('bin/run.sh', script, true), fileEntry('notes.txt', notes), linkEntry('docs/current.txt', '../notes.txt')];
     const started = await begin(files);
     await uploadAll(started.uploadId, [{ bytes: script }, { bytes: notes }], started.missing);
+    const handed: string[] = [];
+    setRestoredFolderOwner(async (dataDir, folder, id) => {
+      expect(existsSync(join(dataDir, folder, id, 'notes.txt'))).toBe(true);
+      handed.push(`${folder}/${id}`);
+    });
+    onTestFinished(() => setRestoredFolderOwner(undefined));
     const { workspaceId } = await commit(started.uploadId);
+    expect(handed).toEqual([`workspaces/${workspaceId}`]);
     const root = workspace(workspaceId);
+    for (const folder of ['.', 'bin', 'docs']) expect(lstatSync(join(root, folder)).mode & 0o7777).toBe(0o2770);
     expect(lstatSync(join(root, 'bin/run.sh')).mode & 0o777).toBe(0o770);
     expect(lstatSync(join(root, 'notes.txt')).mode & 0o777).toBe(0o660);
     expect(lstatSync(join(root, 'notes.txt')).mtimeMs).toBe(MTIME);

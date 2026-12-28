@@ -1,8 +1,9 @@
 import type { Duplex, Readable, Writable } from 'node:stream';
-import { chmod, mkdir, rm } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { SkillSources } from './skills';
+import { shareEntry } from './taskAccess';
 
 export interface Workspace { kind: 'upload' | 'cloudFolder' | 'empty'; id: string }
 /** Tasks run in the task image, connector probes in the connector image of the same version. */
@@ -120,9 +121,9 @@ export async function withCleanup<T>(run: () => Promise<T>, cleanup: () => Promi
 export async function withProbeDirectory<T>(base: string, id: string, run: (path: string) => Promise<T>, beforeRemove?: () => Promise<void>) {
   const path = join(base, environmentId(id));
   await mkdir(base, { recursive: true, mode: 0o770 });
-  await mkdir(path, { mode: 0o2770 });
+  await mkdir(path, { mode: 0o770 });
   return withCleanup(async () => {
-    await chmod(path, 0o2770);
+    shareEntry(path);
     return await run(path);
   }, () => removeProbeDirectory(base, id, beforeRemove));
 }

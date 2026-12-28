@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { testDir, type TestDir } from '../testing/fixtures';
@@ -37,7 +37,7 @@ describe('work in a held folder', () => {
     expect(() => inFolder(root, ['link'], () => writeFileSync('x', 'x'))).toThrow('link is not inside a folder');
     expect(() => inFolder(root, ['new'], () => 1)).toThrow('File not found');
     expect(inFolder(root, ['new', 'deeper'], () => 2, { create: true })).toBe(2);
-    expect(existsSync(join(root, 'new', 'deeper'))).toBe(true);
+    for (const made of ['new', 'new/deeper']) expect(statSync(join(root, made)).mode & 0o7777).toBe(0o2770);
     expect(existsSync(join(outside, 'x'))).toBe(false);
   });
 

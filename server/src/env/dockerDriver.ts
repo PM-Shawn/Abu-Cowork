@@ -47,7 +47,8 @@ function mountSource(data: DataMount, subpath: string): string {
 function workspaceMount(data: DataMount, workspace: Workspace) {
   if (!['upload', 'empty', 'cloudFolder'].includes(workspace.kind)) throw new Error('Invalid workspace kind');
   const folder = workspace.kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces';
-  return mountSource(data, folder + '/' + environmentId(workspace.id)) + ',dst=/workspace';
+  // Docker gives an empty folder of a volume the owner and mode of the image's folder unless told not to.
+  return mountSource(data, folder + '/' + environmentId(workspace.id)) + ('volume' in data ? ',volume-nocopy' : '') + ',dst=/workspace';
 }
 
 export function dockerCreateArgs(
@@ -135,7 +136,7 @@ function containerName(id: string, directoryId?: string) {
 const handles = new Map<string, Promise<EnvHandle>>();
 const attachments = new WeakMap<Promise<EnvHandle>, { containerId: string; connect(): Promise<void>; close(): void }>();
 interface ConfiguredMount {
-  Type: 'bind' | 'volume'; Source: string; Target: string; ReadOnly?: boolean; VolumeOptions?: { Subpath?: string };
+  Type: 'bind' | 'volume'; Source: string; Target: string; ReadOnly?: boolean; VolumeOptions?: { NoCopy?: boolean; Subpath?: string };
 }
 interface Container {
   Id: string;
@@ -210,8 +211,9 @@ function verifyConfig(container: Container, runtime: string, data: DataMount, id
   for (const spec of host.Mounts) {
     const effective = container.Mounts.find(m => m.Destination === spec.Target);
     const source = spec.Type === 'volume' ? effective?.Name : effective?.Source;
-    const subpath = spec.Type === 'volume' ? ',volume-subpath=' + spec.VolumeOptions?.Subpath : '';
-    const serialized = 'type=' + spec.Type + ',src=' + spec.Source + subpath + ',dst=' + spec.Target + (spec.ReadOnly ? ',readonly' : '');
+    const volume = spec.Type === 'volume'
+      ? ',volume-subpath=' + spec.VolumeOptions?.Subpath + (spec.VolumeOptions?.NoCopy ? ',volume-nocopy' : '') : '';
+    const serialized = 'type=' + spec.Type + ',src=' + spec.Source + volume + ',dst=' + spec.Target + (spec.ReadOnly ? ',readonly' : '');
     check('Mounts', effective?.Type === spec.Type && effective.RW === !spec.ReadOnly && source === spec.Source && expected.delete(serialized));
   }
   const mount = host.Mounts.find(spec => spec.Target === '/workspace');
@@ -442,11 +444,11 @@ export class DockerDriver implements RuntimeEnvDriver {
   }
 
   withProbeDirectories<T>(dataDir: string, id: string, run: () => Promise<T>) {
-    return withProbeDirectory(posix.join(dataDir, 'workspaces'), id, () =>
-      withProbeDirectory(posix.join(dataDir, 'envs'), id, async bundle => {
-        await mkdir(posix.join(bundle, 'skills'), { mode: 0o755 });
-        return await run();
-      }));
+    const envs = posix.join(dataDir, 'envs');
+    return withProbeDirectory(posix.join(dataDir, 'workspaces'), id, () => withCleanup(async () => {
+      await mkdir(posix.join(envs, id, 'skills'), { recursive: true, mode: 0o755 });
+      return await run();
+    }, () => removeProbeDirectory(envs, id)));
   }
   removeProbeDirectory(base: string, id: string) {
     return removeProbeDirectory(base, id);

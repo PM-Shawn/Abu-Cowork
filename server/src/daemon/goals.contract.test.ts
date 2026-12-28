@@ -1146,7 +1146,7 @@ describe('writable layer removal', () => {
       } else {
         inspected.HostConfig.Memory = 0;
         inspected.HostConfig.MemorySwap = 0;
-        inspected.HostConfig.Mounts[0].VolumeOptions = { Subpath: 'workspaces/foreign' };
+        inspected.HostConfig.Mounts[0].VolumeOptions = { NoCopy: true, Subpath: 'workspaces/foreign' };
       }
       const driver: EnvDriver = f.local;
       const status = vi.spyOn(driver, 'status').mockImplementation(docker.status.bind(docker));
@@ -2150,7 +2150,7 @@ async function checkDockerBinding(id: string, original: EnvironmentOptions, diff
   const docker = new DockerDriver('runsc', total, true, mount, 'unused', f.store.dataDir);
   const args = dockerCreateArgs(id, 'runsc', original.imageVersion, 'task', original.workspace, total, true, mount);
   const mounts = [
-    { Type: 'volume' as const, Source: 'data', Target: '/workspace', VolumeOptions: { Subpath: 'workspaces/' + original.workspace.id } },
+    { Type: 'volume' as const, Source: 'data', Target: '/workspace', VolumeOptions: { NoCopy: true, Subpath: 'workspaces/' + original.workspace.id } },
     { Type: 'volume' as const, Source: 'data', Target: '/opt/abu-skills', ReadOnly: true, VolumeOptions: { Subpath: `envs/${id}/skills` } },
     { Type: 'volume' as const, Source: 'data', Target: '/usr/local/bin/envd', ReadOnly: true, VolumeOptions: { Subpath: 'images/test/envd' } },
   ];

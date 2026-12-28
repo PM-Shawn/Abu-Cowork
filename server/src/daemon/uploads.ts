@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
-import { chmod, lstat, mkdir, open, readFile, rename, rm, stat, symlink, unlink, utimes } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, rename, rm, stat, symlink, unlink, utimes } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { manifestDigestSource, methods, portablePathKey, RpcErrorCode, UPLOAD_CHUNK_BYTES, uploadChunkSizes, uploadSpaceNeeded } from '@abu/protocol';
 import type { z } from 'zod';
 import { CLOUD_ATTACHMENT_DIR } from '@/core/cloud/attachments';
 import { isReservedEnvironmentId, type Workspace } from '../env/driver';
+import { shareEntry } from '../env/taskAccess';
+import { handToTaskAccount } from '../env/taskFolders';
 import type { MethodRouter } from '../link/session';
 import { backupBusy } from '../backup/operation';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
@@ -444,9 +446,12 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         if (written !== file.size) retryable(`The content of ${file.path} does not have its length`);
         if (hash.digest('hex') !== file.sha256) retryable(`The content of ${file.path} does not match its digest`);
       }
-      await chmod(target, file.executable ? 0o770 : 0o660);
       await utimes(target, file.mtime / 1000, file.mtime / 1000);
+      shareEntry(target, file.executable);
     }
+    const folders = new Set(['.']);
+    for (const { path } of files) for (let folder = dirname(path); !folders.has(folder); folder = dirname(folder)) folders.add(folder);
+    for (const folder of folders) shareEntry(join(assembled, folder));
   }
 
   // At the start: commits a stopped daemon left halfway, and upload folders kept past their record.
@@ -686,6 +691,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         if (committing.has(uploadId)) retryable('The upload is being committed');
         settleCommit(uploadId);
         row = upload(deviceId, uploadId);
+        // The folder was moved into place by a commit that ended before it could hand the folder over.
+        if (row.state === 'committed' && targetConversation(uploadId) === null) await handToTaskAccount(store.dataDir, 'workspaces', uploadId);
       }
       if (row.state === 'committed') return { moved: false, managed: false };
       if (row.state !== 'open') invalid('The upload is no longer open');
@@ -722,6 +729,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         rmSync(target, { recursive: true, force: true });
         mkdirSync(dirname(target), { recursive: true, mode: 0o750 });
         renameSync(join(directory(uploadId), 'assembled'), target);
+        await handToTaskAccount(store.dataDir, 'workspaces', uploadId);
       } catch (error) {
         release();
         throw error;

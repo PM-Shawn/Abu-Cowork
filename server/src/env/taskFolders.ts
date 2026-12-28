@@ -51,10 +51,10 @@ export async function grantTaskFolders(dataDir: string): Promise<void> {
 }
 
 /**
- * A restore writes task and cloud folders as the daemon's account, and a task may change modes
- * and times only of what it owns. The daemon sets how a restored folder goes to the task account:
- * through envctl with runsc, by itself with Docker, where it runs as root; the local test driver
- * runs tasks as the daemon's own account, so nothing is set.
+ * An upload and a restore write task and cloud folders as the daemon's account, and a task may
+ * change modes and times only of what it owns. The daemon sets how such a folder goes to the task
+ * account: through envctl with runsc, by itself with Docker, where it runs as root; the local test
+ * driver runs tasks as the daemon's own account, so nothing is set.
  */
 let restoredOwner: TaskFolderGrant | undefined;
 
@@ -64,6 +64,11 @@ export function setRestoredFolderOwner(next: TaskFolderGrant | undefined): void 
 export function dockerRestoredFolderOwner(uid: number | undefined): TaskFolderGrant | undefined {
   if (uid !== 0) return undefined;
   return async (dataDir, root, id) => handRestoredFolder(join(dataDir, root, id), uid, 1000, 1000);
+}
+
+/** Hands a folder the daemon has just put in place to the task account. */
+export async function handToTaskAccount(dataDir: string, root: Root, id: string): Promise<void> {
+  await restoredOwner?.(dataDir, root, environmentId(id));
 }
 
 /** Hands every restored task and cloud folder to the task account, once the restore put them in place. */

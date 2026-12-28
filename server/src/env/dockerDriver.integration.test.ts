@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { text } from 'node:stream/consumers';
 import { promisify } from 'node:util';
 import { expect, it, onTestFinished } from 'vitest';
-import { DockerDriver } from './dockerDriver';
+import { DockerDriver, dockerCreateArgs } from './dockerDriver';
 import { environmentLimits } from './driver';
 
 const execFileAsync = promisify(execFile);
@@ -48,6 +48,24 @@ it.runIf(process.env.ABU_TEST_LOCAL_DOCKER === '1')(
     expect(processes.stdout).not.toContain(`--name ${id}`);
     const containers = await execFileAsync('docker', ['--host', 'unix://' + socket, 'container', 'ls', '--all', '--quiet', '--filter', `name=^/${id}$`]);
     expect(containers.stdout.trim()).toBe('');
+  });
+
+// `docker run` of the server keeps its data in a named volume, whose empty folders Docker would fill from the image.
+it.runIf(process.env.ABU_TEST_LOCAL_DOCKER === '1')(
+  'lets a task write in an empty task folder of a named volume', { timeout: 900_000 }, async () => {
+    const docker = (...args: string[]) => execFileAsync('docker', ['--host', 'unix://' + socket, ...args], { maxBuffer: 16 * 2 ** 20 });
+    await docker('build', '--quiet', '-f', 'tests/e2e/cloud/task-image.Dockerfile', '-t', 'abu-task:e2e', '.');
+    const id = `volume-${randomUUID()}`;
+    const volume = `abu-test-${id}`;
+    await docker('volume', 'create', volume);
+    onTestFinished(async () => { await docker('volume', 'rm', volume); });
+    const inVolume = (script: string) => docker('run', '--rm', '--network=none', '--user=0:0', '--entrypoint=sh', '-v', `${volume}:/data`, 'abu-task:e2e', '-c', script);
+    await inVolume(`install -d -o 1000 -g 1000 -m 2770 /data/workspaces/${id}`);
+    const args = dockerCreateArgs(id, 'runc', 'e2e', 'task', { kind: 'empty', id }, 8 * 2 ** 30, false, { volume });
+    const mount = args[args.indexOf('--mount') + 1];
+    await docker('run', '--rm', '--network=none', '--user=1000:1000', '--entrypoint=sh', '--mount', mount, 'abu-task:e2e', '-c', 'echo written > /workspace/note.txt');
+    const { stdout } = await inVolume(`stat -c '%u:%g %a' /data/workspaces/${id}; cat /data/workspaces/${id}/note.txt`);
+    expect(stdout).toBe('1000:1000 2770\nwritten\n');
   });
 
 // The image is the E2E task image (`tests/e2e/cloud/task-image.Dockerfile`); Docker's build cache makes repeats fast.

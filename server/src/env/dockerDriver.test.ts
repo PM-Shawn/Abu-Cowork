@@ -62,9 +62,9 @@ function fixture(rejectAttach = false, agentPlaced = true, memory = 8) {
     NetworkMode: 'none', NanoCpus: 2e9, Memory: opts.limits.memoryBytes, MemorySwap: opts.limits.memoryBytes,
     PidsLimit: 1024, StorageOpt: { size: '20g' },
     Mounts: [
-      { Type: 'volume', Source: 'data', Target: '/workspace', VolumeOptions: { Subpath: 'workspaces/files' } },
-      { Type: 'volume', Source: 'data', Target: '/opt/abu-skills', ReadOnly: true, VolumeOptions: { Subpath: 'envs/example/skills' } },
-      { Type: 'volume', Source: 'data', Target: '/usr/local/bin/envd', ReadOnly: true, VolumeOptions: { Subpath: 'images/v1/envd' } },
+      { Type: 'volume', Source: 'data', Target: '/workspace', VolumeOptions: { NoCopy: true, Subpath: 'workspaces/files' } },
+      { Type: 'volume', Source: 'data', Target: '/opt/abu-skills', ReadOnly: true, VolumeOptions: { NoCopy: false, Subpath: 'envs/example/skills' } },
+      { Type: 'volume', Source: 'data', Target: '/usr/local/bin/envd', ReadOnly: true, VolumeOptions: { NoCopy: false, Subpath: 'images/v1/envd' } },
     ],
   };
   const mounts = host.Mounts.map(m => ({ Type: 'volume', Name: 'data', Source: '/var/lib/docker/volumes/data/_data',
@@ -1049,8 +1049,7 @@ it.each<[string, (f: ReturnType<typeof fixture>) => void]>([
   ['malformed JSON', f => { f.labels['org.abu.binding'] = 'not-valid-json'; }],
   ['a non-array binding', f => { f.labels['org.abu.binding'] = '{}'; }],
   ['empty arguments', f => { f.labels['org.abu.binding'] = '[]'; }],
-  ['a different workspace', f => { f.host.Mounts[0].VolumeOptions.Subpath = 'workspaces/foreign'; }],
-  ['an invalid workspace identifier', f => {
+  ['a different workspace', f => { f.host.Mounts[0].VolumeOptions.Subpath = 'workspaces/foreign'; }],  ['an invalid workspace identifier', f => {
     f.labels['org.abu.binding'] = f.labels['org.abu.binding'].replace('workspaces/files', 'workspaces/bad_id');
     f.host.Mounts[0].VolumeOptions.Subpath = 'workspaces/bad_id';
   }],
@@ -1074,6 +1073,7 @@ it.each<[string, (f: ReturnType<typeof fixture>) => void]>([
   ['no isolated accounts label', f => { delete f.labels['org.abu.isolated-accounts']; }],
   ['writable skills', f => { f.mounts[1].RW = true; }],
   ['a missing agent mount', f => { f.host.Mounts.pop(); f.mounts.pop(); }],
+  ['a workspace that takes the owner of the image', f => { f.host.Mounts[0].VolumeOptions.NoCopy = false; }],
   ['Runtime', f => { f.host.Runtime = 'runc'; }],
   ['Privileged', f => { f.host.Privileged = true; }],
   ['CapDrop', f => { f.host.CapDrop = []; }],

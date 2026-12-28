@@ -1266,6 +1266,27 @@ export function useExtensionsSearchQuery(tab?: ExtensionsTab): string {
   return useSettingsStore((s) => s.extensionsSearchQueries[tab ?? s.activeExtensionsTab] ?? '');
 }
 
+let hydration = Promise.resolve();
+
+function trackHydration(finish: (state?: SettingsStore, error?: unknown) => void) {
+  let settled = () => {};
+  hydration = new Promise(resolve => { settled = resolve; });
+  return (state?: SettingsStore, error?: unknown) => {
+    settled();
+    finish(state, error);
+  };
+}
+
+/**
+ * Resolves when the latest hydration has ended, also when it failed
+ * (`persist.hasHydrated()` tells which). Settings of an earlier version are
+ * written back under the storage lock first, so their hydration ends later
+ * than the creation of the store.
+ */
+export function settingsHydrationEnded(): Promise<void> {
+  return hydration;
+}
+
 export const useSettingsStore = create<SettingsStore>()(
   persist(
     (set, get) => ({
@@ -3045,7 +3066,7 @@ export const useSettingsStore = create<SettingsStore>()(
           ? migrateBrowserPermissionConfig({ ...persisted, browserPermissionConfigV2: (persisted as Partial<SettingsState>).browserPermissionConfigV2 ?? {} })
           : current.browserPermissionConfigV2,
       }),
-      onRehydrateStorage: () => (state, error) => {
+      onRehydrateStorage: () => trackHydration((state, error) => {
         if (error || !state) return;
         // Initialize i18n module with persisted language setting
         if (state.language) {
@@ -3088,7 +3109,7 @@ export const useSettingsStore = create<SettingsStore>()(
         // Main owns the runtime gate. Restore it only from persisted user
         // settings; Computer Use tools are never allowed to enable themselves.
         syncComputerUseGate(state.computerUseEnabled);
-      },
+      }),
     }
   )
 );

@@ -5,7 +5,7 @@ import { useScheduleStore } from '@/stores/scheduleStore';
 import { useTriggerStore } from '@/stores/triggerStore';
 import { useIMChannelStore } from '@/stores/imChannelStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
-import { useSettingsStore } from '@/stores/settingsStore';
+import { settingsHydrationEnded, useSettingsStore } from '@/stores/settingsStore';
 import { projectKey } from './projectKey';
 import { memoryHash } from './privateMemory';
 import { setProjectStartup } from './projectAccess';
@@ -50,27 +50,31 @@ async function updatePending(workspacePath?: string) {
   if (entries === useSettingsStore.getState().pendingMemoryAudit) saveMemoryAudit(pending.value);
 }
 
-export function startProjectMigration(): Promise<void> {
-  // These stores use synchronous localStorage. A failed hydration leaves hasHydrated false.
+/** The folders every source names, or null when one of the sources could not be read. */
+function readProjectPaths(): string[] | null {
   const stores = [useChatStore, useProjectStore, useScheduleStore,
     useTriggerStore, useIMChannelStore, useWorkspaceStore, useSettingsStore];
-  let paths: string[] | null = null;
-  if (stores.every(store => store.persist?.hasHydrated())) {
-    try {
-      paths = collectProjectPaths({
-        conversationIndex: useChatStore.getState().conversationIndex,
-        projects: useProjectStore.getState().projects,
-        tasks: useScheduleStore.getState().tasks,
-        triggers: useTriggerStore.getState().triggers,
-        channels: useIMChannelStore.getState().channels,
-        recentPaths: useWorkspaceStore.getState().recentPaths,
-      });
-    } catch {
-      console.error('[projects] Failed to read workspace sources');
-    }
+  if (!stores.every(store => store.persist?.hasHydrated())) return null;
+  try {
+    return collectProjectPaths({
+      conversationIndex: useChatStore.getState().conversationIndex,
+      projects: useProjectStore.getState().projects,
+      tasks: useScheduleStore.getState().tasks,
+      triggers: useTriggerStore.getState().triggers,
+      channels: useIMChannelStore.getState().channels,
+      recentPaths: useWorkspaceStore.getState().recentPaths,
+    });
+  } catch {
+    console.error('[projects] Failed to read workspace sources');
+    return null;
   }
+}
+
+export function startProjectMigration(): Promise<void> {
   const startup = (async () => {
-    await invoke('project_start', { paths });
+    // Only the settings can still be hydrating here; the other stores read localStorage synchronously.
+    if (!useSettingsStore.persist?.hasHydrated()) await settingsHydrationEnded();
+    await invoke('project_start', { paths: readProjectPaths() });
     await updatePending();
   })();
   setProjectStartup(startup, updatePending, (ws, filename) => {

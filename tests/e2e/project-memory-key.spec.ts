@@ -169,6 +169,37 @@ async function confirmDelete(page: Page, folder: string, name: string) {
   await expect(dialog).toBeHidden();
 }
 
+test('the first start with settings of an earlier version migrates the projects', async () => {
+  test.setTimeout(120_000);
+  const root = createElectronDataRoot();
+  let app: ElectronApplication | undefined;
+  try {
+    app = (await launchAbuElectron(root)).app;
+    const page = await app.firstWindow({ timeout: READY_TIMEOUT });
+    await waitForApp(page);
+    const current = await page.evaluate(() => {
+      const settings = JSON.parse(localStorage.getItem('abu-settings')!) as { version: number };
+      localStorage.setItem('abu-settings', JSON.stringify({ ...settings, version: settings.version - 1 }));
+      return settings.version;
+    });
+    await closeAbuElectron(app);
+    app = undefined;
+    const dirs = seedUpgrade(root);
+
+    app = (await launchAbuElectron(root)).app;
+    const upgraded = await app.firstWindow({ timeout: READY_TIMEOUT });
+    await waitForApp(upgraded);
+    for (const dir of [dirs.a, dirs.b]) {
+      await expect.poll(() => fs.existsSync(path.join(dir, '.abu-project.json'))).toBe(true);
+      expectSkills(dir, dirs.old);
+    }
+    expect(await upgraded.evaluate(() => (JSON.parse(localStorage.getItem('abu-settings')!) as { version: number }).version)).toBe(current);
+  } finally {
+    if (app) await closeAbuElectron(app);
+    removeElectronDataRoot(root);
+  }
+});
+
 test('an upgrade separates colliding workspaces and protects private memories across restart', async () => {
   test.setTimeout(180_000);
   const root = createElectronDataRoot();

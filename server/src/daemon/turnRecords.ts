@@ -282,6 +282,15 @@ export function createTurnRecords(store: Store, { copyLimitBytes = MAX_CONVERSAT
     /** The path of the copy of what a file held before the run, which may be gone. `hash` is that of the file's entry. */
     copyBefore: (conversationId: string, runId: string, hash: string): string => join(beforeOf(conversationId, runId), hash),
 
+    /** The `/workspace` paths the settled runs of the conversation changed, made or removed. */
+    changedPaths(conversationId: string): string[] {
+      const paths = Object.keys(loadIndex(conversationId)).flatMap((runId) => {
+        const saved = readText(join(directoryOf(conversationId), `${runId}.json`));
+        return (saved === undefined ? null : parseTurnChanges(saved))?.files.map(({ path }) => path) ?? [];
+      });
+      return [...new Set(paths)];
+    },
+
     /** The runs a redo deletes, in the order given, with what each changed and its undo record. */
     async read(conversationId: string, runIds: readonly string[]): Promise<DeletedTurn[]> {
       const index = loadIndex(conversationId);

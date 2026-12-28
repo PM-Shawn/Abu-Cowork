@@ -143,6 +143,51 @@ describe('MessageGroup files of a cloud task', () => {
       expect(openPreview).toHaveBeenCalledExactlyOnceWith('/kept/report.md', { keptCopyOf: '/workspace/out/report.md' });
     });
 
+    it('opens the last file a reply presented by itself once the results of the watched run are here', async () => {
+      const messages = reply('run-1', ['/workspace/plan.md', '/workspace/out/report.md', '/workspace/photo.png']);
+      setConversation(messages);
+      usePreviewStore.setState({ currentConversationId: ID });
+      const files = [result('plan.md'), result('out/report.md'), result('photo.png'), result('zzz.csv')];
+      useCloudTaskStore.getState().setResultFiles(ID, files);
+      const host = hostAnswers({ 'file.keep': (input) => `/kept/${input.name}` });
+      const { rerender } = render(group(messages, { running: true }));
+      rerender(group(messages));
+      await act(async () => {});
+      // The list is still the one from before the run ended.
+      expect(host.mock.calls.filter(([, input]) => input.name === 'report.md')).toEqual([]);
+
+      await act(async () => { useCloudTaskStore.getState().setResultFiles(ID, [...files]); });
+      await waitFor(() => expect(openPreview).toHaveBeenCalledExactlyOnceWith('/kept/report.md', { keptCopyOf: '/workspace/out/report.md' }));
+      await act(async () => { useCloudTaskStore.getState().setResultFiles(ID, [...files]); });
+      expect(openPreview).toHaveBeenCalledTimes(1);
+    });
+
+    it('opens a presented file by itself when the results arrive before the end of the reply has been shown', async () => {
+      const messages = reply('run-1', ['/workspace/report.md']);
+      const streaming = messages.map((message, index) => (index === messages.length - 1 ? { ...message, isStreaming: true } : message));
+      setConversation(streaming);
+      usePreviewStore.setState({ currentConversationId: ID });
+      hostAnswers({ 'file.keep': () => '/kept/report.md' });
+      const { rerender } = render(group(streaming, { running: true }));
+      rerender(group(streaming));
+      await act(async () => { useCloudTaskStore.getState().setResultFiles(ID, [result('report.md')]); });
+      expect(openPreview).not.toHaveBeenCalled();
+
+      setConversation(messages);
+      rerender(group(messages));
+      await waitFor(() => expect(openPreview).toHaveBeenCalledExactlyOnceWith('/kept/report.md', { keptCopyOf: '/workspace/report.md' }));
+    });
+
+    it('opens nothing by itself for a run that had ended when the reply was shown', async () => {
+      const messages = reply('run-1', ['/workspace/report.md']);
+      setConversation(messages);
+      usePreviewStore.setState({ currentConversationId: ID });
+      hostAnswers({ 'file.keep': () => '/kept/report.md' });
+      render(group(messages));
+      await act(async () => { useCloudTaskStore.getState().setResultFiles(ID, [result('report.md')]); });
+      expect(openPreview).not.toHaveBeenCalled();
+    });
+
     it('says that the server is offline when there is no copy to open and nothing to save from', async () => {
       const messages = reply('run-1', ['/workspace/report.md']);
       setConversation(messages);
@@ -257,6 +302,21 @@ describe('MessageGroup files of a cloud task', () => {
       await waitFor(() => expect(names()).toEqual(['report (cloud).md', 'plan.md']));
       fireEvent.click(cards()[1]);
       expect(openPreview).toHaveBeenCalledWith('/Users/demo/work/plan.md');
+    });
+
+    it('opens a presented file by itself once the write-back of the watched run has ended, under the name it got there', async () => {
+      const messages = reply('run-1', ['/workspace/report.md']);
+      setConversation(messages, '/Users/demo/work');
+      usePreviewStore.setState({ currentConversationId: ID });
+      // An earlier version is in the folder already.
+      onDisk = new Set(['/Users/demo/work/report.md', '/Users/demo/work/report (cloud).md']);
+      const { rerender } = render(group(messages, { running: true }));
+      rerender(group(messages));
+      await waitFor(() => expect(names()).toEqual(['report.md']));
+      expect(openPreview).not.toHaveBeenCalled();
+
+      act(() => useCloudTaskStore.getState().addWriteBackTurn(ID, turn({ runId: 'run-1', root: '/Users/demo/work', asideNames: { 'report.md': 'report (cloud).md' } })));
+      await waitFor(() => expect(openPreview).toHaveBeenCalledExactlyOnceWith('/Users/demo/work/report (cloud).md'));
     });
 
     it('opens the file on this computer that the reply names in its text', async () => {

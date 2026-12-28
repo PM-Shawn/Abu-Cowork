@@ -4,9 +4,10 @@ import type { CloudTaskSettings } from '@/stores/cloudTaskStore';
 import { CloudRpcError, type CloudClient } from './client';
 import { cloudCommandFailure, type CloudGoalOutcome } from './cloudGoals';
 
-/** What the person picked; a `teamId` of null leaves the conversation without a team. */
+/** What the person picked; a `teamId` of null leaves the conversation without a team, and `title` is its new name. */
 export interface CloudTaskChange extends Pick<CloudTaskSettings, 'model' | 'permissionMode'> {
   teamId?: string | null;
+  title?: string;
 }
 
 /**

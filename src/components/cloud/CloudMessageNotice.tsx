@@ -70,9 +70,10 @@ export default function CloudMessageNotice({ conversationId, message, onSend }: 
       {/* The message field holds no image edit. */}
       {(!offered || !task.imageEdit) && (
         <Button variant="secondary" size="sm" busy={acting} onClick={() => void act(async () => {
-          if (!offered) return returnMessage(message);
-          await editOffer(conversationId, message.opId);
-          focusComposer();
+          if (offered) await editOffer(conversationId, message.opId);
+          else await returnMessage(message);
+          // An image edit that is cancelled stays in the conversation.
+          if (!task.imageEdit) focusComposer();
         })}>{offered ? t.cloud.editAndSend : task.imageEdit ? t.cloud.cancelSending : t.cloud.putBackInComposer}</Button>
       )}
       {offered && <Button variant="secondary" size="sm" busy={acting} onClick={() => void act(() => dropMessage(conversationId, message))}>{t.common.delete}</Button>}

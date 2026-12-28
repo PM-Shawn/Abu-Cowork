@@ -1,6 +1,7 @@
 import { events, RpcErrorCode } from '@abu/protocol';
 import { redactFailureText } from '@/core/diagnostic/scrub';
 import { getI18n } from '@/i18n';
+import { useChatStore } from '@/stores/chatStore';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import { useToastStore } from '@/stores/toastStore';
 import { useTriggerStore } from '@/stores/triggerStore';
@@ -9,10 +10,12 @@ import { observeBackupConnection } from './backupCopy';
 import { receiveCloudTodos } from './cloudTodos';
 import { cloudConnection } from './connection';
 import { CloudRpcError } from './client';
+import { localConversationId } from './handoffStore';
 import { observeManagementNotices } from './managementNotices';
 import { runFailureText } from './runFailure';
-import { reconcileScheduleLocations } from './scheduleLocation';
+import { reconcileScheduleLocations, type AutomationSession } from './scheduleLocation';
 import { showServerConversations } from './serverConversations';
+import { isServerStarted } from './serverStartedRecord';
 
 /** The text of a failure is for the console; a notice says what did not happen in the reader's words. */
 function logFailure(error: unknown): void {
@@ -36,6 +39,12 @@ export function startAutomationConnection(): void {
   observeManagementNotices(cloudConnection);
   let revision = -1;
   let serverId: string | undefined;
+  const showConversations = (session: AutomationSession) => {
+    void showServerConversations(session).then(undefined, (error: unknown) => {
+      // The connection ended or changed meanwhile: the next connection shows the rest.
+      if (!isConnectionLoss(error)) throw error;
+    });
+  };
   const refresh = () => {
     const session = cloudConnection.automationSession();
     if (!session) return;
@@ -44,10 +53,7 @@ export function startAutomationConnection(): void {
       logFailure(error);
       useToastStore.getState().addToast({ type: 'error', title: getI18n().cloud.automationReadFailed });
     });
-    void showServerConversations(session).then(undefined, (error: unknown) => {
-      // The connection ended or changed meanwhile: the next connection shows the rest.
-      if (!isConnectionLoss(error)) throw error;
-    });
+    showConversations(session);
   };
   const receiveTodos = () => {
     const session = cloudConnection.automationSession();
@@ -84,6 +90,19 @@ export function startAutomationConnection(): void {
     }
     if (type === 'notification' || type === 'automation.failed' || type === 'automations.changed') refresh();
     if (type === 'todos.changed') receiveTodos();
+    // Another computer gave a conversation to the cloud, where it runs.
+    if (type === 'run.state') {
+      const { conversationId } = events['run.state'].parse(payload);
+      const session = cloudConnection.automationSession();
+      if (session && !useChatStore.getState().conversationIndex[localConversationId(conversationId, session.serverId)]) showConversations(session);
+    }
+    // A computer took a conversation shown here from the cloud, and syncs it now.
+    if (type === 'conversation.mirrorChanged') {
+      const { conversationId } = events['conversation.mirrorChanged'].parse(payload);
+      const session = cloudConnection.automationSession();
+      const { server } = cloudConnection.getSnapshot();
+      if (session && server && isServerStarted(server, conversationId)) showConversations(session);
+    }
   });
   void cloudConnection.start();
 }

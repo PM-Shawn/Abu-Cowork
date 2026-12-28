@@ -9,6 +9,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
 import { inFolder, requireEntryName } from './heldFolder';
+import { createTurnRecords, namesInTask } from './turnRecords';
 import { LAST_ENDED_RUN_SQL, nameKey, namesInside, rejectReservedConversationId, resolveInside, workspaceDirectory } from './workspaces';
 
 type ChangesResult = z.input<(typeof methods)['results.changes']['result']>;
@@ -224,6 +225,7 @@ export async function offerFolderFile(transfers: TransferRegistry, deviceId: str
 interface ManifestRow { path: string; kind: 'file' | 'symlink'; size: number; sha256: string; executable: number; link_target: string | null }
 
 export function createResults(store: Store, transfers: TransferRegistry) {
+  const turnRecords = createTurnRecords(store);
   function conversation(conversationId: string) {
     rejectReservedConversationId(conversationId);
     const row = store.db.prepare(`SELECT workspace_kind, workspace_id, origin_device_id, result_revision FROM conversations
@@ -281,6 +283,17 @@ export function createResults(store: Store, transfers: TransferRegistry) {
         excluded: excluded.sort(byPath).map((entry) => ({ name: shownName(entry.path), reason: entry.reason })) };
     },
 
+    /** What the runs of the task changed or made, as the folder holds it now (`results.files`). */
+    async files(conversationId: string): Promise<z.input<(typeof methods)['results.files']['result']>> {
+      const workspace = conversation(conversationId);
+      if (workspace.kind === 'cloudFolder') throw new RpcFailure(RpcErrorCode.invalidParams, 'A cloud folder stays on the server');
+      const changed = new Set(turnRecords.changedPaths(conversationId).flatMap((path) => namesInTask(path)?.map(nameKey).join('/') ?? []));
+      if (changed.size === 0) return { files: [] };
+      const { entries } = await listFolder(workspace.root);
+      return { files: [...entries].filter(([path, entry]) => entry.kind === 'file' && changed.has(path))
+        .map(([path, { size, sha256, executable }]) => ({ path, size, sha256, executable })).sort(byPath) };
+    },
+
     async get(deviceId: string, conversationId: string, path: string) {
       const workspace = conversation(conversationId);
       // The list holds such a name back: no computer writes it, under the same rule.
@@ -328,6 +341,7 @@ export type Results = ReturnType<typeof createResults>;
 
 export function registerResultMethods(router: MethodRouter, results: Results): void {
   router.register('results.changes', (params) => results.changes(params.conversationId));
+  router.register('results.files', (params) => results.files(params.conversationId));
   router.register('results.get', (params, context) => results.get(context.device.deviceId, params.conversationId, params.path));
   router.registerCommand('results.applied', ({ conversationId }) => ({ conversationId, kind: 'results.applied' }), (params, context) => results.applied(context.device.deviceId, params));
 }

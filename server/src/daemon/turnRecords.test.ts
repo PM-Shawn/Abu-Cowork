@@ -72,6 +72,14 @@ describe('what a run changed', () => {
     expect(readFileSync(join(changes, 'r1', 'before', await pathHashOf('/workspace/plan.md')), 'utf8')).toBe('one\n');
   });
 
+  it('names each path the runs changed once, removed ones included', async () => {
+    expect(records.changedPaths(ID)).toEqual([]);
+    put('old.md', 'gone\n');
+    await run('r1', { 'plan.md': 'one\n', 'old.md': null });
+    await run('r2', { 'plan.md': 'two\n', 'notes.md': 'hello\n' });
+    expect(records.changedPaths(ID).sort()).toEqual(['/workspace/notes.md', '/workspace/old.md', '/workspace/plan.md']);
+  });
+
   it('keeps the first content of a file that is written more than once', async () => {
     put('plan.md', 'one\n');
     await records.begin(ID, 'r1');

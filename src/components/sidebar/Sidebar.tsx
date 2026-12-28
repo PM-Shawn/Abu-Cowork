@@ -39,6 +39,7 @@ import { readTextFile } from '@tauri-apps/plugin-fs';
 import ShareExportDialog from '@/components/share/ShareExportDialog';
 import ConversationMoveMenuItems from '@/components/cloud/ConversationMoveMenuItems';
 import DeleteConversationMenuItem from '@/components/cloud/DeleteConversationMenuItem';
+import RenameConversationMenuItem from '@/components/cloud/RenameConversationMenuItem';
 import { RowMenus } from './RowMenus';
 import { conversationRowElement, useConversationRowFocus } from './conversationRowFocus';
 import { useDeleteConversation } from './useDeleteConversation';
@@ -266,9 +267,7 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
       <>
         {/* Rename and export start from the menu's close-focus hook; see runAfterMenuClose. */}
         {(convMeta || mirror?.location === 'device') && (
-          <MenuItem icon={AppIcons.rename} disabled={!!reason} title={reason} onSelect={() => { renameAfterClose.current = convId; }}>
-            {t.sidebar.renameConversation}
-          </MenuItem>
+          <RenameConversationMenuItem conversationId={convId} disabledReason={reason} onSelect={() => { renameAfterClose.current = convId; }} />
         )}
         <MenuItem icon={AppIcons.download} disabled={!!unavailable} title={unavailable} onSelect={() => {
           exportAfterClose.current = () => {

@@ -140,15 +140,18 @@ export async function startCloudDesk(desk: Desk, now: number, options: CloudDesk
   const served = serveCloudDesk(desk, { store, events, service, envDriver }, options);
   // The permission mode new tasks get, as this computer synced it.
   await served.sync(served.paired.deviceId, { language: 'en-US', permissionMode: 'smart', activeModel: { providerId: 'p', modelId: 'm' } });
+  const inCloud = (id: string, line: string, updatedAt: number, origin: string | null) => {
+    store.db.prepare(`INSERT INTO conversations (id,title,location,location_epoch,origin_device_id,workspace_kind,status,created_at,updated_at)
+      VALUES (?,?,'cloud',${DATA_EPOCH_SQL},?,'empty','finished',?,?)`).run(id, 'Report ' + id, origin, updatedAt, updatedAt);
+    mkdirSync(conversationDirectory(store.dataDir, id), { recursive: true });
+    writeFileSync(join(conversationDirectory(store.dataDir, id), 'messages.jsonl'), line);
+  };
   return {
     ...served, store, clock, events,
     /** A run of a cloud scheduled task created this conversation, with no computer's run settings. */
-    scheduled(id: string, line: string, updatedAt = clock()) {
-      store.db.prepare(`INSERT INTO conversations (id,title,location,location_epoch,workspace_kind,status,created_at,updated_at)
-        VALUES (?,?,'cloud',${DATA_EPOCH_SQL},'empty','finished',?,?)`).run(id, 'Report ' + id, updatedAt, updatedAt);
-      mkdirSync(conversationDirectory(store.dataDir, id), { recursive: true });
-      writeFileSync(join(conversationDirectory(store.dataDir, id), 'messages.jsonl'), line);
-    },
+    scheduled: (id: string, line: string, updatedAt = clock()) => inCloud(id, line, updatedAt, null),
+    /** The computer `deviceId` gave this conversation to the cloud. */
+    sentBy: (deviceId: string, id: string, line: string) => inCloud(id, line, clock(), deviceId),
     /** The run writes another line; its time is the server's clock. */
     write(id: string, line: string) {
       appendFileSync(join(conversationDirectory(store.dataDir, id), 'messages.jsonl'), line);

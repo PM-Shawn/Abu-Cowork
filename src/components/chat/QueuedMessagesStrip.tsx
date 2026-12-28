@@ -66,7 +66,8 @@ function QueuedMessagesStrip({
   remote?: WaitingRow[];
   /** What the last snapshot of the conversation in the cloud said. */
   copy?: CloudCopy;
-  onChangeCloud?: (row: WaitingRow, action: 'send' | 'return' | 'drop' | 'defer') => Promise<void>;
+  /** Resolves true once the change is on its way. */
+  onChangeCloud?: (row: WaitingRow, action: 'send' | 'return' | 'drop' | 'defer') => Promise<boolean>;
   onRetryNow?: (wait: SeenWait) => Promise<void>;
   onResumeCloud?: (rows: WaitingRow[]) => Promise<void>;
   offline?: boolean;
@@ -117,7 +118,7 @@ function QueuedMessagesStrip({
     setChanged(new Set(changing.current));
     try {
       if (action === 'send' && row.mayHaveRun && !await confirmAgain(row)) return;
-      await onChangeCloud(row, action);
+      if (await onChangeCloud(row, action) && action === 'return') focusComposer();
     } finally {
       changing.current.delete(row.id);
       setChanged(new Set(changing.current));

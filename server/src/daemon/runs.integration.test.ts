@@ -1320,6 +1320,27 @@ describe('RunService', () => {
       await task.close();
     }, 60_000);
 
+    it('ends the command of an expert that is stopped, and the other expert goes on', async () => {
+      const LONG = { calls: [{ id: 'call-long', name: 'run_command', input: { command: 'touch started; sleep 6067', timeout: 300 } }] };
+      const task = await openTask('TASK_A', [BATCH, 'Done.'], name => [name === 'reader' ? LONG : { calls: [RM] }, 'Checked.'], undefined, 1);
+      const { fixture } = task;
+      const started = path.join(workspaceOf(fixture, 'a'), 'started');
+      while (!existsSync(started)) await new Promise(resolve => setImmediate(resolve));
+      const [checker] = waitingExperts(task);
+      expect(await stopExpert(task, checker.replace(/1$/u, '0'))).toMatchObject({ ok: true, stopped: true });
+      // The run waits for the person once no expert works any more.
+      await until(fixture, stateIs(fixture, 'a', 'waiting', 'finished', 'failed'));
+      expect(execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').map(line => line.trim())).not.toContain('sleep 6067');
+      expect(waitingExperts(task)).toEqual([checker]);
+      allow(task);
+      await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+      expect(runOf(fixture, 'a').state).toBe('finished');
+      const [read, check] = sections(task);
+      expect(read).toContain(interrupted());
+      expect(check).toContain('Checked.');
+      await task.close();
+    }, 60_000);
+
     it('stops one expert that waits for the person, and leaves the wait of the other one', async () => {
       const task = await openTask('TASK_A', [BATCH, 'Done.'], () => [{ calls: [RM] }, 'Checked.']);
       const { fixture } = task;
@@ -2258,6 +2279,23 @@ describe('RunService', () => {
           .toEqual({ location: 'cloud', location_epoch: 'epoch-of-the-backup', model: null });
         expect(fixture.store.db.prepare("SELECT count(*) AS count FROM runs WHERE conversation_id='a'").get()).toEqual({ count: 0 });
       } finally { await desk.close(); }
+    }, 60_000);
+
+    it('ends the command a stopped run waits for, and the run ends at once', async () => {
+      const fixture = await open({ answer: script({
+        TASK_A: [{ calls: [{ id: 'call-long', name: 'run_command', input: { command: 'touch started; sleep 6053', timeout: 300 } }] }, 'Not reached.'],
+      }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      const started = path.join(workspaceOf(fixture, 'a'), 'started');
+      while (!existsSync(started)) await new Promise(resolve => setImmediate(resolve));
+      const stopped = Date.now();
+      fixture.service.stopConversation('a');
+      // The clock stands still, so nothing here is the end of a worker that did not exit in time.
+      await until(fixture, stateIs(fixture, 'a', 'stopped'));
+      expect(fixture.store.db.prepare('SELECT ended_at FROM runs WHERE id = ?').get(runOf(fixture, 'a').id)).toEqual({ ended_at: stopped });
+      expect(fixture.model.calls).toHaveLength(1);
+      expect(execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').map(line => line.trim())).not.toContain('sleep 6053');
     }, 60_000);
 
     it('ends the worker of a stopped run that has not exited 10 s after the stop, and the run ends as stopped', async () => {

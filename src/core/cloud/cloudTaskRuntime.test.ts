@@ -500,6 +500,31 @@ describe('cloud task runtime', () => {
       }
     });
 
+    it('gives the copy of a cloud conversation the name another computer changed, and leaves one this computer writes alone', async () => {
+      vi.useFakeTimers({ now: 1000 });
+      installHost({ 'writeBack.list': () => [] });
+      let title = 'Report';
+      const of = (id: string) => ({ id, title, location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1 });
+      const { connection, emit } = fakeConnection(async method => method === 'cloudFolders.list' ? { items: [] }
+        : { items: [of('copy'), of('own')], deletedIds: [], deletedCursor: 0 });
+      const entry = (id: string) => ({ id, title: 'Report', createdAt: 1, updatedAt: 1, messageCount: 1, lastUserMessageAt: 1 });
+      useChatStore.setState({ conversationIndex: { copy: { ...entry('copy'), readOnly: true }, own: entry('own') } });
+      const { serverId } = connection.getSnapshot().server!;
+      useCloudTaskStore.setState({ links: { copy: { cloudId: 'copy', serverId }, own: { cloudId: 'own', serverId } } });
+      const stop = startCloudTaskWatch(connection);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        title = 'Weekly report';
+        emit({ type: 'conversation.mirrorChanged', seq: 1, conversationId: 'copy', payload: { conversationId: 'copy', receivedLines: 0 } });
+        await vi.advanceTimersByTimeAsync(0);
+        const { copy, own } = useChatStore.getState().conversationIndex;
+        expect([copy.title, own.title]).toEqual(['Weekly report', 'Report']);
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+    });
+
     it('keeps the reason a failed run.state names until the conversation runs again', async () => {
       vi.useFakeTimers({ now: 1000 });
       installHost({ 'writeBack.list': () => [] });
@@ -1198,6 +1223,31 @@ describe('cloud task runtime', () => {
       const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
       await vi.waitFor(() => expect(useCloudTaskStore.getState().resultFiles['local-3']).toHaveLength(1));
       expect(useCloudTaskStore.getState().resultFiles['local-3']![0]!.path).toBe('poem.md');
+      stop();
+    });
+
+    it('lists what a task changed in the folder of another computer, without the attachments, and writes nothing back here', async () => {
+      useCloudTaskStore.getState().link('local-4', 'cloud-4', 's1');
+      installHost({ 'writeBack.list': () => [] });
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'conversations.list') {
+          return { items: [{ id: 'cloud-4', title: 'Trip', location: 'cloud', status: 'finished', updatedAt: 1, workspaceKind: 'upload',
+            origin: { deviceId: 'd2', path: '/Users/laptop/trip' }, writeBackPending: true }] };
+        }
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method === 'results.files') {
+          return { files: [
+            { path: '.abu-attachments/m1/map.png', size: 9, sha256: SHA('b'), executable: false },
+            { path: 'plan.md', size: 12, sha256: SHA('c'), executable: false },
+          ] };
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      await vi.waitFor(() => expect(useCloudTaskStore.getState().resultFiles['local-4'])
+        .toEqual([{ path: 'plan.md', size: 12, sha256: SHA('c'), executable: false }]));
+      expect(vi.mocked(connection.call).mock.calls.map(([method]) => method)).not.toContain('results.changes');
       stop();
     });
 

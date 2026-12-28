@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { MAX_EXCLUDED_NAME_BYTES, methods, RpcErrorCode } from '@abu/protocol';
@@ -8,6 +8,7 @@ import { TransferRegistry, TRANSFER_TTL_MS } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
 import { createResults, heldEntries, MAX_PENDING_DOWNLOADS, openInFolder, readInFolder, shownName } from './results';
 import { bulkDownload, memoryBulk } from './testing/fileServer';
+import { createTurnRecords } from './turnRecords';
 import { markWriteBackPending, workspaceDirectory } from './workspaces';
 
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
@@ -40,6 +41,38 @@ function taskFolder(base: Record<string, string>) {
     db.dispose();
   } };
 }
+
+describe('the files of a task for a computer without its folder', () => {
+  it('lists what the runs changed as the folder holds it now, written back or not', async () => {
+    const task = taskFolder({ 'plan.md': 'one', 'untouched.md': 'same' });
+    try {
+      writeFileSync(join(task.root, 'plan.md'), 'one');
+      writeFileSync(join(task.root, 'untouched.md'), 'same');
+      expect(await task.results.files(task.id)).toEqual({ files: [] });
+
+      const records = createTurnRecords(task.store);
+      await records.begin(task.id, 'run-1');
+      for (const [path, text] of [['plan.md', 'two'], [NFD, 'sample'], ['draft.md', 'draft']]) {
+        await records.capture(task.id, 'run-1', `/workspace/${path}`);
+        writeFileSync(join(task.root, path), text);
+      }
+      await records.settle(task.id, 'run-1');
+      rmSync(join(task.root, 'draft.md'));
+      const listed = { files: [
+        { path: NFC, size: 6, sha256: sha('sample'), executable: false },
+        { path: 'plan.md', size: 3, sha256: sha('two'), executable: false },
+      ] };
+      expect(methods['results.files'].result.parse(await task.results.files(task.id))).toEqual(listed);
+
+      task.results.applied('desktop-a', { conversationId: task.id, revision: 1, clientRequestId: REQUEST, applied: [
+        { path: 'plan.md', outcome: 'written', newSha256: sha('two') }, { path: NFC, outcome: 'written', newSha256: sha('sample') },
+      ] });
+      expect(await task.results.files(task.id)).toEqual(listed);
+    } finally {
+      task.dispose();
+    }
+  });
+});
 
 describe('task results', () => {
   describe('names in another Unicode spelling', () => {

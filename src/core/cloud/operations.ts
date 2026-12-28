@@ -139,8 +139,6 @@ export const localTask = z.strictObject({
   imageEdit: jsonObject.optional(),
   /** The names of the attachments this computer never got from the server. */
   missing: z.array(id).min(1).optional(),
-  /** The failed run the person tries again with this message. */
-  retryOf: id.optional(),
   /** The conversation runs again from an earlier message: with words the person has edited, or with the same ones. */
   again: z.enum(['edit', 'same']).optional(),
   /** What the server said of the message when the person took it back from there. */

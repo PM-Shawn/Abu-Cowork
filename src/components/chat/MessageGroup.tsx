@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback, useRef, useEffect } from 'react';
+import { useState, useMemo, useCallback, useRef, useEffect, type ComponentProps } from 'react';
 import type { BackgroundCommandRef, BatchIdentity, FileChange, Message, MessageContent, ToolCall } from '@/types';
 import { makeBatchKey } from '@/types';
 import { TOOL_NAMES, isDisplayHiddenStepBackedTool } from '@/core/tools/toolNames';
@@ -29,9 +29,13 @@ import { MAX_FILE_CARDS_SHOWN } from './fileCardLimit';
 import CloudReplyFiles from '@/components/cloud/CloudReplyFiles';
 import CloudWriteBacks from '@/components/cloud/CloudWriteBacks';
 import { CLOUD_WORKSPACE } from '@/core/cloud/attachments';
+import { keepCloudResultFile } from '@/core/cloud/cloudTaskRuntime';
+import { cloudConnection } from '@/core/cloud/connection';
+import { workspaceRelativePath } from '@/core/cloud/resultFiles';
 import { useCloudReply } from '@/hooks/useCloudReply';
 import SourcesSection from './SourcesSection';
 import { getConversationAgentState, useChatStore, useActiveConversation } from '@/stores/chatStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { usePreviewStore } from '@/stores/previewStore';
 import { useAppDraftStore } from '@/stores/appDraftStore';
 import { useMCPStore } from '@/stores/mcpStore';
@@ -77,6 +81,7 @@ import {
 
 interface MessageGroupProps {
   failure?: React.ReactNode;
+  failedRun?: ComponentProps<typeof MessageBubble>['failedRun'];
   readOnly?: boolean;
   cloudConversation?: boolean;
   /** The cloud task waits for the user. */
@@ -578,7 +583,7 @@ export function streamingTurnHasRenderableContent(msg: Message | undefined, live
  * User messages render standalone, assistant messages share one avatar.
  * Renders text → merged tool steps, with consecutive tool-only turns combined.
  */
-export default function MessageGroup({ conversationId, messages, failure, readOnly, cloudConversation, cloudWaiting, cloudActivity, cloudRunning, isLastGroup: isLastGroupProp = false, isLastGroupOfLoop = false, highlightMessageId = null, expandedCompactIds, onToggleCompactSummary }: MessageGroupProps) {
+export default function MessageGroup({ conversationId, messages, failure, failedRun, readOnly, cloudConversation, cloudWaiting, cloudActivity, cloudRunning, isLastGroup: isLastGroupProp = false, isLastGroupOfLoop = false, highlightMessageId = null, expandedCompactIds, onToggleCompactSummary }: MessageGroupProps) {
   const { t } = useI18n();
   // The run's own request leads the group. A user message later in the group
   // was steered into the run and is a 'user' segment at its step, so it is
@@ -976,26 +981,50 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
   // has ended (the cards an earlier mount left do not count). It opens the
   // last presented non-image file, or the last image when every file is an
   // image; an empty answer opens nothing, also when a file reaches the disk
-  // later.
+  // later. The messages and the results of a cloud run arrive on their own
+  // after it has ended: it is decided once both are here, and a file the
+  // server holds opens from its kept copy.
   const sawRunInProgressRef = useRef(false);
   const declaredPreviewDecidedRef = useRef(false);
+  const cloudResultsBeforeEndRef = useRef<unknown>(undefined);
   useEffect(() => {
-    if (!declaredMode || !isLastGroupProp || useChatStore.getState().conversations[conversationId]?.readOnly) return;
-    if (!isAgentDone) {
+    if (!isLastGroupProp) return;
+    if (!cloudConversation && (!declaredMode || useChatStore.getState().conversations[conversationId]?.readOnly)) return;
+    const { resultFiles, writeBackTurns: writtenBack } = useCloudTaskStore.getState();
+    const cloudResults = resultFiles[conversationId] ?? writtenBack[conversationId];
+    if (!isAgentDone || cloudTurnActive) {
       sawRunInProgressRef.current = true;
+      // The results can arrive while the end of the reply is still streaming here.
+      if (cloudTurnActive) cloudResultsBeforeEndRef.current = cloudResults;
       return;
     }
-    if (!sawRunInProgressRef.current || declaredPreviewDecidedRef.current) return;
+    if (!declaredMode || !sawRunInProgressRef.current || declaredPreviewDecidedRef.current) return;
+    if (cloudConversation && cloudResults === cloudResultsBeforeEndRef.current) return;
     if (!onDiskChecked || onDiskFiles === null) return;
+    const inView = () => {
+      const chat = useChatStore.getState();
+      return !!chat.conversations[conversationId]
+        && chat.activeConversationId === conversationId
+        && usePreviewStore.getState().currentConversationId === conversationId;
+    };
+    const toOpen = <T extends { path: string }>(files: readonly T[]) => files.filter((file) => !isImageFile(file.path)).at(-1) ?? files.at(-1);
+    if (cloudConversation && resultFiles[conversationId]) {
+      const presented = new Set(presentedFiles.map((file) => workspaceRelativePath(file.path)));
+      const target = toOpen(cloudFiles.filter((file) => presented.has(file.path)));
+      if (!target) return;
+      declaredPreviewDecidedRef.current = true;
+      if (!inView()) return;
+      void keepCloudResultFile(cloudConnection, conversationId, target).then((kept) => {
+        if (kept !== null && inView()) openPreview(kept, { keptCopyOf: `${CLOUD_WORKSPACE}/${target.path}` });
+      });
+      return;
+    }
+    const target = toOpen(onDiskFiles);
+    if (cloudConversation && !target) return;
     declaredPreviewDecidedRef.current = true;
-    if (onDiskFiles.length === 0) return;
-    const nonImageFiles = onDiskFiles.filter((file) => !isImageFile(file.path));
-    const target = nonImageFiles[nonImageFiles.length - 1] ?? onDiskFiles[onDiskFiles.length - 1];
-    const chat = useChatStore.getState();
-    if (chat.conversations[conversationId]
-      && chat.activeConversationId === conversationId
-      && usePreviewStore.getState().currentConversationId === conversationId) openPreview(target.path);
-  }, [declaredMode, isLastGroupProp, isAgentDone, onDiskFiles, onDiskChecked, conversationId, openPreview]);
+    if (target && inView()) openPreview(target.path);
+  }, [declaredMode, isLastGroupProp, isAgentDone, cloudConversation, cloudTurnActive, writeBacks, presentedFiles, cloudFiles,
+    onDiskFiles, onDiskChecked, conversationId, openPreview]);
 
   // The retry of a failed step runs the turn again from its user message and
   // deletes what follows (retryTurn); the redo question is rendered with the group.
@@ -1352,7 +1381,7 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
       )}
     >
       {/* User message renders standalone */}
-      {userMsg && <MessageErrorBoundary><MessageBubble message={userMsg} readOnly={readOnly} cloudRunning={cloudRunning} failure={failure} /></MessageErrorBoundary>}
+      {userMsg && <MessageErrorBoundary><MessageBubble message={userMsg} readOnly={readOnly} cloudRunning={cloudRunning} failure={failure} failedRun={failedRun} /></MessageErrorBoundary>}
 
       {/* Multiple assistant messages grouped with single avatar */}
       {(assistantMsgs.length > 0 || isStopped || hasImageJob) && (

@@ -15,6 +15,7 @@ import { opensOnKey } from '@/components/sidebar/rowKeys';
 import type { RowMenuControls } from '@/components/sidebar/RowMenus';
 import { cloudRunStatusLabel } from '@/core/cloud/cloudTaskRuntime';
 import { cloudConnection } from '@/core/cloud/connection';
+import { renameConversation } from '@/core/cloud/renameConversation';
 import { resolveText } from '@/core/app/appBinding';
 import { getPlatformShortLabel } from '@/core/im/platformLabels';
 import type { ConversationMeta } from '@/core/session/conversationWriter';
@@ -137,7 +138,7 @@ export default memo(function ConversationRow({
             onClick={e => e.stopPropagation()}
             onBlur={e => {
               const value = e.target.value.trim();
-              if (value && value !== rawTitle) useChatStore.getState().renameConversation(id, value);
+              if (value && value !== rawTitle) void renameConversation(id, value);
               onFinishEdit?.(null);
             }}
             onKeyDown={e => {

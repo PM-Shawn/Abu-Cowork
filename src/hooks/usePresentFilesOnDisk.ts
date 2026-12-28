@@ -7,6 +7,7 @@ const NO_FILES: PresentedFile[] = [];
 
 interface DiskCheck {
   key: string;
+  revision: number;
   files: PresentedFile[];
 }
 
@@ -29,7 +30,7 @@ function rememberedAnswer(key: string, declared: readonly PresentedFile[]): Pres
 export interface PresentFilesOnDisk {
   /** The files to show: this mount's answer, else the last answer for the list, else `null`. */
   files: PresentedFile[] | null;
-  /** Whether this mount's check of the list has answered. */
+  /** Whether this mount's check of the list has answered for the current `revision`. */
   checked: boolean;
 }
 
@@ -61,7 +62,7 @@ export function usePresentFilesOnDisk(files: readonly PresentedFile[], enabled: 
       if (cancelled || runId !== latestRun) return;
       const onDisk = declared.filter((_, index) => present[index]);
       useRenderMemoryStore.getState().rememberPresentFiles(key, onDisk.map((file) => file.path));
-      setCheck({ key: serialized, files: onDisk });
+      setCheck({ key: serialized, revision, files: onDisk });
     };
 
     void run();
@@ -74,6 +75,6 @@ export function usePresentFilesOnDisk(files: readonly PresentedFile[], enabled: 
   }, [serialized, key, active, revision]);
 
   if (!active) return { files: NO_FILES, checked: true };
-  if (check !== null && check.key === serialized) return { files: check.files, checked: true };
+  if (check !== null && check.key === serialized) return { files: check.files, checked: check.revision === revision };
   return { files: rememberedAnswer(key, files), checked: false };
 }

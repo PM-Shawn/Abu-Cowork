@@ -23,6 +23,7 @@ import {
   type CloudSendFailure,
   type CloudWaitingFor,
 } from '@/stores/cloudTaskStore';
+import { isCloudAttachmentPath } from './attachments';
 import { CloudHostError, invokeCloud, isConnectionLoss, type CloudAction } from './bridge';
 import { cloudConnection, type CloudConnection, type CloudSnapshot } from './connection';
 import { lineOf } from './dataLine';
@@ -148,6 +149,16 @@ function conversationShowing(cloudId: string, server: { serverId: string; device
   const handoff = useHandoffStore.getState();
   const localId = localIdForCloud(cloudTasks.links, cloudId, server.serverId) ?? localConversationId(cloudId, server.serverId);
   return cloudConversationOf(localId, { snapshot: { server }, handoff, cloudTasks }) === cloudId ? localId : undefined;
+}
+
+/** The read-only copies here of conversations in the cloud take the names the server has: another computer may have changed one. */
+function takeTitles(items: readonly { id: string; title: string; location: string }[], server: { serverId: string; deviceId: string }): void {
+  const { conversationIndex, renameConversation } = useChatStore.getState();
+  for (const { id, title, location } of items) {
+    const localId = location === 'cloud' && title ? conversationShowing(id, server) : undefined;
+    const entry = localId === undefined ? undefined : conversationIndex[localId];
+    if (entry?.readOnly && !entry.importedFrom && entry.title !== title) renameConversation(entry.id, title);
+  }
 }
 
 /**
@@ -370,20 +381,37 @@ export async function keepCloudResultFile(connection: CloudConnection, localId: 
   return keepResultFile(deps, cloudId, localId, file, () => connection.getSnapshot().status === 'connected');
 }
 
-/**
- * A task without a folder of this computer — a new empty folder, one that holds only the
- * attachments, or a cloud folder — shows its files in its replies from the server.
- */
-function offersResultFiles(item: Pick<CloudConversationState, 'workspaceKind' | 'origin'>): boolean {
-  return item.workspaceKind === 'empty' || item.workspaceKind === 'cloudFolder' || (item.workspaceKind === 'upload' && !item.origin?.path);
+/** The task works in a folder of another computer, which its results are written back into. */
+function inFolderElsewhere({ workspaceKind, origin }: Pick<CloudConversationState, 'workspaceKind' | 'origin'>, deviceId: string): boolean {
+  return workspaceKind === 'upload' && !!origin?.path && origin.deviceId !== deviceId;
 }
 
-async function loadResultFiles(deps: CloudTaskDeps, localId: string, item: Pick<CloudConversationState, 'id' | 'workspaceKind' | 'cloudFolderId'>): Promise<void> {
-  if (linkedCloudId(useCloudTaskStore.getState().links, localId, deps.serverId) !== item.id) return;
+/**
+ * A task without a folder of this computer — a new empty folder, one that holds only the
+ * attachments, a folder of another computer, or a cloud folder — shows its files in its replies
+ * from the server.
+ */
+function offersResultFiles(item: Pick<CloudConversationState, 'workspaceKind' | 'origin'>, deviceId: string): boolean {
+  return item.workspaceKind === 'empty' || item.workspaceKind === 'cloudFolder' || (item.workspaceKind === 'upload' && !item.origin?.path)
+    || inFolderElsewhere(item, deviceId);
+}
+
+type TaskPlace = Pick<CloudConversationState, 'id' | 'workspaceKind' | 'cloudFolderId' | 'origin'>;
+
+async function resultFilesOnServer(deps: CloudTaskDeps, item: TaskPlace): Promise<CloudResultFile[]> {
+  // The other computer may have the results already, which `results.changes` leaves out then.
+  if (inFolderElsewhere(item, deps.deviceId)) {
+    const { files } = await deps.call('results.files', { conversationId: item.id });
+    return files.filter((file) => !isCloudAttachmentPath(file.path));
+  }
   const folderId = item.workspaceKind === 'cloudFolder' ? item.cloudFolderId : undefined;
-  const files = folderId === undefined
-    ? resultFilesOf((await deps.call('results.changes', { conversationId: item.id })).changes)
-    : (await listCloudFolderFiles(deps, folderId)).map(({ path, size, sha256, executable }) => ({ path, size, sha256, executable, folderId }));
+  if (folderId === undefined) return resultFilesOf((await deps.call('results.changes', { conversationId: item.id })).changes);
+  return (await listCloudFolderFiles(deps, folderId)).map(({ path, size, sha256, executable }) => ({ path, size, sha256, executable, folderId }));
+}
+
+async function loadResultFiles(deps: CloudTaskDeps, localId: string, item: TaskPlace): Promise<void> {
+  if (linkedCloudId(useCloudTaskStore.getState().links, localId, deps.serverId) !== item.id) return;
+  const files = await resultFilesOnServer(deps, item);
   const current = useCloudTaskStore.getState();
   if (linkedCloudId(current.links, localId, deps.serverId) !== item.id) return;
   current.setResultFiles(localId, files);
@@ -478,6 +506,7 @@ export function startCloudTaskWatch(
       const deleted = new Set(result.deletedIds);
       useCloudTaskStore.getState().setConversations(result.items, snapshot, changes.filter((event) => !deleted.has(event.conversationId)),
         connection.connectionClock()?.hello.dataEpoch);
+      takeTitles(result.items, deps);
       // A cloud task the server deleted (in a session of this computer that ended before the
       // answer came, or from another device) takes the read-only copy that shows it with it. A
       // conversation this computer writes stays and shows no cloud task any more.
@@ -506,7 +535,7 @@ export function startCloudTaskWatch(
     for (const [localId, link] of Object.entries(store.links)) {
       if (link.serverId !== deps.serverId) continue;
       const item = store.conversations[link.cloudId];
-      if (item && offersResultFiles(item) && item.status === 'finished') {
+      if (item && offersResultFiles(item, deps.deviceId) &&item.status === 'finished') {
         await loadResultFiles(deps, localId, item).then(undefined, (error: unknown) => { failures.push(error); });
       }
     }
@@ -632,7 +661,7 @@ export function startCloudTaskWatch(
       if (!current(snapshot)) return;
       const item = items.find((entry) => entry.id === payload.conversationId);
       if (!item) return;
-      if (offersResultFiles(item)) await loadResultFiles(deps, localId, item);
+      if (offersResultFiles(item, deps.deviceId)) await loadResultFiles(deps, localId, item);
       else if (item.origin?.deviceId === deps.deviceId && item.origin.path) {
         // A folder the person chose for the task (「选择存放位置」) takes the place of the one it was sent from.
         const chosen = await deps.host<string | null>('writeBack.folder', { serverId: deps.serverId, conversationId: item.id });

@@ -23,6 +23,7 @@ export const proposalSignal = z.strictObject({
   triggerLevel: z.enum(['companion', 'butler']),
 }).refine(value => value.triggerLevel === 'butler' || value.toolCallCount >= 5);
 export const generatedTitle = z.string().trim().min(1).max(120).regex(/^[^\r\n]+$/);
+const pickedTitle = z.string().trim().min(1).max(1000).regex(/^[^\r\n]+$/);
 /**
  * Why a run failed or an automation occurrence did not start: the reason of a failed `run.state`
  * and of a failed conversation in `conversations.list`, and the error of a refused schedule or
@@ -398,12 +399,14 @@ export const taskMethods = {
   // The model, the permission mode or the team the person picked in a cloud conversation; `teamId`
   // null takes the team away. A run in progress keeps its model and its team, and its next step
   // works under the new permission mode; the answer comes once the worker took the mode. A model
-  // the server cannot run answers `noModelConfigured`.
+  // the server cannot run answers `noModelConfigured`. `title` is a name the person gave the
+  // conversation; `conversation.mirrorChanged` has every computer read it from the list.
   'tasks.configure': {
     params: mutation({
       conversationId: id, model: modelRef.optional(), permissionMode: permissionMode.optional(), teamId: id.nullable().optional(),
-    }).refine(({ model, permissionMode: mode, teamId }) => model !== undefined || mode !== undefined || teamId !== undefined, {
-      message: 'A change of the settings names a model, a permission mode or a team',
+      title: pickedTitle.optional(),
+    }).refine(({ model, permissionMode: mode, teamId, title }) => [model, mode, teamId, title].some(value => value !== undefined), {
+      message: 'A change of the settings names a model, a permission mode, a team or a title',
     }),
     result: ack,
   },

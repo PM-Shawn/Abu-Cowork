@@ -15,9 +15,9 @@ type ProgramOutput = Awaited<ReturnType<ToolFileAccess['runProcessor']>>;
  * The answer has the form the computer's command host gives: a stopped program and a cut
  * output carry the host's marks, which the document reader looks for.
  */
-export async function runEnvPython(env: Pick<EnvFiles, 'exec'>, target: string, args: readonly (string | null)[], toolUseId: string): Promise<ProgramOutput> {
+export async function runEnvPython(env: Pick<EnvFiles, 'exec'>, target: string, args: readonly (string | null)[], toolUseId: string, signal?: AbortSignal): Promise<ProgramOutput> {
   const result = await env.exec([ENV_PYTHON, '-I', ...args.map(arg => arg ?? target)], {
-    toolUseId, cwd: ENV_WORKSPACE, timeoutMs: PROBE_TIMEOUT_SECONDS * 1000, maxOutputBytes: MAX_OUTPUT_BYTES,
+    toolUseId, cwd: ENV_WORKSPACE, timeoutMs: PROBE_TIMEOUT_SECONDS * 1000, maxOutputBytes: MAX_OUTPUT_BYTES, signal,
   });
   if (result.timedOut) {
     return { stdout: result.stdout, stderr: `${result.stderr}\n[Command timed out after ${PROBE_TIMEOUT_SECONDS}s and was killed]`, code: 1 };

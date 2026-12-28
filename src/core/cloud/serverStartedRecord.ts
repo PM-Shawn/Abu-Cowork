@@ -7,8 +7,8 @@ type Computer = Pick<PairedServer, 'serverId' | 'deviceId'>;
 
 const PREFIX = 'abu-cloud-server-conversations:';
 /**
- * Per server and computer, the conversations the server started by itself that this computer
- * knows, under the server's `dataEpoch`: the server's `contentRevision` each was read at (none
+ * Per server and computer, the conversations of the cloud this computer did not send there and
+ * knows (the server started them by itself, or another computer has them there), under the server's `dataEpoch`: the server's `contentRevision` each was read at (none
  * while its copy here is joined to the server's but not read under this `dataEpoch`), and whether
  * this computer shows no copy of it (a trigger's run, or a conversation of this computer under
  * the same id). Every conversation joined here is listed, so unpairing finds each one.
@@ -32,7 +32,7 @@ export function saveServerStarted(computer: Computer, record: ServerStartedRecor
   localStorage.setItem(recordKey(computer), JSON.stringify(record));
 }
 
-/** The conversation `id` is a copy, shown here, of one the paired server started by itself. */
+/** The conversation `id` is a copy, shown here, of one the paired server started by itself or another computer has there. */
 export function isServerStarted(computer: Computer, id: string): boolean {
   const read = readServerStarted(computer)?.conversations[id];
   return read !== undefined && !read.hidden;

@@ -312,6 +312,13 @@ describe('RPC validation', () => {
     expect(params.safeParse({ ...change, permissionMode: 'unlimited' }).success).toBe(false);
   });
 
+  it('takes the name a person gave a cloud conversation, in one line and without the blanks around it', () => {
+    const { params } = methods['tasks.configure'];
+    const change = { conversationId: 'c1', clientRequestId: '00000000-0000-4000-8000-000000000001' };
+    expect(params.parse({ ...change, title: ' Weekly report ' })).toEqual({ ...change, title: 'Weekly report' });
+    for (const title of ['', '  ', 'two\nlines', 'x'.repeat(1001)]) expect(params.safeParse({ ...change, title }).success, title).toBe(false);
+  });
+
   it('tells how a compaction stands in its run state', () => {
     const compaction = { conversationId: 'c1', runId: 'run-1', state: 'finished' };
     for (const outcome of ['running', 'done', 'tooFew', 'failed', 'stopped']) {

@@ -13,6 +13,8 @@ import { CloudDisconnectedError, CloudRequestTimeoutError, COPY_REQUEST_TIMEOUT_
 import { cloudConnection } from './connection';
 import { useHandoffStore } from './handoff';
 import { isConnectionLoss } from './bridge';
+// Loaded before a connection starts: the test runner gives a second import of a module that is still loading its unfinished exports.
+import './leftLine';
 import { showServerConversations } from './serverConversations';
 import { readServerStarted } from './serverStartedRecord';
 
@@ -80,6 +82,55 @@ describe('the conversations the server started, over the real connection', () =>
     await vi.waitFor(() => expect(sidebar()['weekly-1']).toMatchObject({ readOnly: true, messageCount: 1, permissionMode: 'smart' }));
     expect(useCloudTaskStore.getState().links['weekly-1']).toEqual({ cloudId: 'weekly-1', serverId: cloud.paired.serverId });
     expect(useHandoffStore.getState().conversations['weekly-1']).toBe('cloud');
+  });
+
+  it('shows what another computer has in the cloud, and leaves out what this computer sent or has under another id', async () => {
+    const laptop = await cloud.otherComputer('Laptop');
+    cloud.sentBy(laptop.device.deviceId, 'laptop-1', line('reply', 'Trip planned.'));
+    cloud.sentBy(laptop.device.deviceId, 'laptop-2', line('reply', 'Budget ready.'));
+    cloud.sentBy(cloud.paired.deviceId, 'own-1', line('reply', 'Notes sorted.'));
+    useHandoffStore.setState({ serverConversations: { 'copy-2': { serverId: cloud.paired.serverId, conversationId: 'laptop-2' } } });
+    await cloudConnection.start();
+    await showServerConversations(session());
+    expect(sidebar()['laptop-1']).toMatchObject({ readOnly: true, messageCount: 1 });
+    expect(useCloudTaskStore.getState().links['laptop-1']).toEqual({ cloudId: 'laptop-1', serverId: cloud.paired.serverId });
+    expect(Object.keys(sidebar())).toEqual(['laptop-1']);
+    expect(Object.keys(readServerStarted(cloud.paired)!.conversations)).toEqual(['laptop-1']);
+  });
+
+  it('gives way to the computer that takes a conversation from the cloud, and keeps a copy with words of the person', async () => {
+    await cloud.close();
+    cloud = await startCloudDesk(desk, NOW, { followEvents: true });
+    const laptop = await cloud.otherComputer('Laptop');
+    for (const id of ['laptop-3', 'typed-3']) cloud.sentBy(laptop.device.deviceId, id, line('reply', 'Trip planned.'));
+    startAutomationConnection();
+    await vi.waitFor(() => expect(Object.keys(sidebar()).sort()).toEqual(['laptop-3', 'typed-3']));
+    await vi.waitFor(() => expect(Object.values(readServerStarted(cloud.paired)!.conversations)
+      .filter(({ revision }) => revision !== undefined)).toHaveLength(2));
+    vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown> = {}) => (
+      action === 'inputs.list' && request.localConversationId === 'typed-3' ? { ok: true, value: [{}] } : recordlessShell().cloud(action, request)) });
+
+    cloud.store.db.prepare("UPDATE conversations SET location='device',device_id=?").run(laptop.device.deviceId);
+    cloud.events.publishEvent('conversation.mirrorChanged', 'laptop-3', { conversationId: 'laptop-3', receivedLines: 1 });
+    await vi.waitFor(() => expect(readServerStarted(cloud.paired)!.conversations).toEqual({}));
+    expect(useCloudTaskStore.getState().links).toEqual({});
+    expect(Object.keys(sidebar())).toEqual(['typed-3']);
+    const onDisk = JSON.parse(await desk.fs.readTextFile(INDEX)).entries;
+    expect(onDisk).toHaveProperty('typed-3');
+    expect(onDisk).not.toHaveProperty('laptop-3');
+    expect(await desk.fs.exists(ledgerOf('laptop-3'))).toBe(false);
+  });
+
+  it('shows the task another computer sends while this one is connected, once it runs', async () => {
+    await cloud.close();
+    cloud = await startCloudDesk(desk, NOW, { followEvents: true });
+    startAutomationConnection();
+    await connected();
+    await vi.waitFor(() => expect(cloud.sent('conversations.list').length).toBeGreaterThan(0));
+    const laptop = await cloud.otherComputer('Laptop');
+    cloud.sentBy(laptop.device.deviceId, 'laptop-4', line('reply', 'Trip planned.'));
+    cloud.events.publishEvent('run.state', 'laptop-4', { conversationId: 'laptop-4', runId: 'run-4', inputId: 'message-4', state: 'running' });
+    await vi.waitFor(() => expect(sidebar()['laptop-4']).toMatchObject({ readOnly: true }));
   });
 
   it('reads a conversation the server changed while this computer was away, whatever the server clock says', async () => {

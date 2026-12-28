@@ -216,7 +216,7 @@ export function refreshCloudCopy(id: string): Promise<'gone' | 'moving' | undefi
  * New lines of a conversation on the server `serverId` (`conversation.lines`, `conversation.mirrorChanged`)
  * refresh this computer's copy of it, under the id this computer knows it by: the messages and
  * steps of a cloud task or of a conversation moved to the cloud show in its conversation here.
- * A copy of a conversation the server started is deleted once the server no longer gives it
+ * A copy `showServerConversations` made is deleted once the server no longer gives it
  * (`deleteCopyOfDeleted`); a copy that stays is tried again by the next showing.
  */
 export async function followConversationLines(serverId: string, event: CloudEvent): Promise<void> {
@@ -284,7 +284,7 @@ export async function keepCloudTaskConversation(localId: string, cloudId: string
 }
 
 /**
- * What became of a conversation the server started: `shown` as a copy here, `kept` because a
+ * What became of a conversation of the cloud: `shown` as a copy here, `kept` because a
  * conversation of this computer has its id, `gone` because the server no longer gives its copy,
  * `moving` because a move of it to this computer is under way and its copy is not read meanwhile.
  * `staying`: the server no longer gives its copy, and the copy here was not deleted
@@ -298,7 +298,7 @@ function moving(id: string): boolean {
 }
 
 /**
- * A read-only copy of a conversation the server started is its cloud task: joined to it and shown
+ * A read-only copy of a conversation of the cloud is its cloud task: joined to it and shown
  * as in the cloud. A move of it under way (「移回这台电脑」) keeps its own state.
  */
 export function joinServerConversation(id: string, serverId: string): void {
@@ -317,7 +317,7 @@ function requireConnected(host: CloudTaskDeps): void {
 
 /**
  * Shows a conversation the server started by itself (the run of a cloud scheduled task or of a
- * cloud listener) on this computer under the server's id, as a read-only copy of the server's
+ * cloud listener), or one of another computer, here under the server's id, as a read-only copy of the server's
  * joined to its cloud task, as one sent from here is: the results of what runs in the cloud are
  * read in the sidebar. A copy in the sidebar is read again, and deleted when the server no longer
  * gives it (`deleteCopyOfDeleted`). Any other is entered once its copy is read, an index entry
@@ -433,12 +433,17 @@ export async function resumePendingHandoffs(): Promise<void> {
   if (earlier.status === 'rejected') throw earlier.reason;
 }
 
-/** Reads the copies of the conversations this computer has in the cloud, and of those nobody writes. */
+/**
+ * Reads the copies of the conversations this computer has in the cloud, of those another computer
+ * gave to the cloud that have an id of their own here, and of those nobody writes. The others in
+ * the cloud are read by `showServerConversations`.
+ */
 async function refreshCopies(host: CloudTaskDeps): Promise<void> {
   const { items } = await listConversations(host);
   for (const item of items) {
-    if (!item.locationCurrent || (item.location === 'cloud' && item.origin?.deviceId === host.deviceId)) {
-      await refreshCloudCopy(localConversationId(item.id, host.serverId));
+    const localId = localConversationId(item.id, host.serverId);
+    if (!item.locationCurrent || (item.location === 'cloud' && (item.origin?.deviceId === host.deviceId || localId !== item.id))) {
+      await refreshCloudCopy(localId);
     }
   }
 }

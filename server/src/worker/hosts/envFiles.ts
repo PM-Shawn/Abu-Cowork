@@ -66,7 +66,10 @@ export interface EnvFiles {
   /** The entry kind at a path, or null when nothing is there. */
   kind(target: string): Promise<EnvEntryKind | null>;
   makeDirectories(target: string): Promise<void>;
-  exec(cmd: string[], options: { toolUseId: string; cwd: string; timeoutMs: number; maxOutputBytes: number; stdin?: string }): Promise<EnvExecResult>;
+  /** Runs a command and gives its result. An abort of `signal` ends the command. */
+  exec(cmd: string[], options: {
+    toolUseId: string; cwd: string; timeoutMs: number; maxOutputBytes: number; stdin?: string; signal?: AbortSignal;
+  }): Promise<EnvExecResult>;
 }
 
 export function withEnvSkillFiles(nodeFiles: RuntimeHost['resourceFiles'], env: EnvFiles): RuntimeHost['resourceFiles'] {
@@ -148,10 +151,20 @@ export function createEnvFiles(daemon: Pick<DaemonChannel, 'request'>): EnvFiles
     async makeDirectories(target) {
       await file({ op: 'mkdir', path: writablePath(target) }, target);
     },
-    async exec(cmd, options) {
-      toEnvPath(options.cwd);
-      return daemon.request('env.exec', { toolUseId: options.toolUseId, cmd, cwd: options.cwd, env: {}, timeoutMs: options.timeoutMs, maxOutputBytes: options.maxOutputBytes,
-        ...(options.stdin === undefined ? {} : { stdin: Buffer.from(options.stdin, 'utf8').toString('base64') }) });
+    async exec(cmd, { toolUseId, cwd, timeoutMs, maxOutputBytes, stdin, signal }) {
+      toEnvPath(cwd);
+      const command = daemon.request('env.exec', { toolUseId, cmd, cwd, env: {}, timeoutMs, maxOutputBytes,
+        ...(stdin === undefined ? {} : { stdin: Buffer.from(stdin, 'utf8').toString('base64') }) });
+      if (!signal) return command;
+      const stopping = Promise.withResolvers<unknown>();
+      const stop = () => stopping.resolve(daemon.request('env.exec.stop', { toolUseId }));
+      if (signal.aborted) stop();
+      else signal.addEventListener('abort', stop, { once: true });
+      const [result] = await Promise.all([command.finally(() => {
+        signal.removeEventListener('abort', stop);
+        stopping.resolve(undefined);
+      }), stopping.promise]);
+      return result;
     },
   };
   return files;

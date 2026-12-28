@@ -162,7 +162,7 @@ export function createEnvFileAccess(
       return { searchable: true, matches, bytesRead: bytes.byteLength };
     },
     // Every program a file tool runs is a Python script with the file as its argument.
-    runProcessor: (target, _program, args) => runEnvPython(env, checked(target), args, scopedId(requireCall(), 'program', String(++programs))),
+    runProcessor: (target, _program, args) => runEnvPython(env, checked(target), args, scopedId(requireCall(), 'program', String(++programs)), signal),
     // The bytes come through the environment like any read, and go back like any write.
     processImage: async (target, outputPath, operation, params) => {
       const output = outputPath === null ? null : checked(outputPath);

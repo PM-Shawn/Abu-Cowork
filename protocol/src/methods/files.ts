@@ -86,6 +86,7 @@ export const excludedResult = z.strictObject({
   reason: z.enum(['nameConflict', 'hardLink', 'linkOutside', 'special', 'unportableName']),
 });
 const resultRevision = uint;
+const resultFile = z.strictObject({ path: filePath, size: uint, sha256, executable: z.boolean() });
 const appliedFile = z.discriminatedUnion('outcome', [
   z.strictObject({ path: filePath, outcome: z.literal('written'), newSha256: sha256 }),
   z.strictObject({ path: filePath, outcome: z.enum(['deleted', 'savedAside', 'skipped']), newSha256: sha256.optional() }),
@@ -143,6 +144,14 @@ export const fileMethods = {
   'results.changes': {
     params: z.strictObject({ conversationId: id }),
     result: z.strictObject({ revision: resultRevision, runId: id.optional(), runIds: z.array(id).optional(), changes: fileChanges, excluded: z.array(excludedResult) }),
+  },
+  /**
+   * What the runs of a task changed or made, as its folder holds it now, for a computer that has
+   * no copy of the folder. Written back or not makes no difference.
+   */
+  'results.files': {
+    params: z.strictObject({ conversationId: id }),
+    result: z.strictObject({ files: z.array(resultFile) }),
   },
   'results.get': {
     params: z.strictObject({ conversationId: id, path: filePath }),

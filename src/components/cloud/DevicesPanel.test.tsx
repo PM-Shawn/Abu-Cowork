@@ -246,7 +246,10 @@ describe('DevicesPanel', () => {
     renderPanel(connection);
     await screen.findByText('我的手机');
     fireEvent.click(screen.getAllByRole('button', { name: '修改名称' })[1]);
-    fireEvent.change(screen.getByRole('textbox', { name: '设备名称' }), { target: { value: '旧手机' } });
+    const field = screen.getByRole('textbox', { name: '设备名称' });
+    fireEvent.change(field, { target: { value: '  ' } });
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    fireEvent.change(field, { target: { value: '旧手机' } });
     fireEvent.click(screen.getByRole('button', { name: '保存' }));
     expect(await screen.findByText('旧手机')).toBeInTheDocument();
     expect(connection.renameDevice).toHaveBeenCalledWith(LINE, 'phone', '旧手机');

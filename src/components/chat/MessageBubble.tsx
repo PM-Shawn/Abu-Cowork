@@ -12,6 +12,7 @@ import { cn } from '@/lib/utils';
 import { Button, IconButton } from '@/components/ds/button';
 import { Pressable } from '@/components/ds/pressable';
 import { copyToField } from '@/core/cloud/messageEdits';
+import { runFailureText, type RunFailureReason } from '@/core/cloud/runFailure';
 import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
 import { InlineMessage } from '@/components/ds/inline-message';
@@ -420,6 +421,7 @@ function EditInput({
 export default function MessageBubble({
   message,
   failure,
+  failedRun,
   readOnly: locked,
   cloudRunning = false,
   hideAvatar = false,
@@ -427,6 +429,8 @@ export default function MessageBubble({
 }: {
   message: Message;
   failure?: React.ReactNode;
+  /** The latest run of the cloud is this message's and failed, for `reason` when the server named one. */
+  failedRun?: { reason?: RunFailureReason };
   readOnly?: boolean;
   /** The conversation's cloud task is on its way to the server, queued or running. */
   cloudRunning?: boolean;
@@ -447,7 +451,7 @@ export default function MessageBubble({
   const inCloud = useCloudConversationId(activeConv?.id) !== undefined;
   const readOnly = locked || !runsHere;
   const isConvRunning = cloudRunning || activeConv?.status === 'running';
-  const hasRunFailure = message.runState === 'failed' || message.runState === 'connection-failed';
+  const hasRunFailure = message.runState === 'failed' || message.runState === 'connection-failed' || failedRun !== undefined;
   // The application closed while this turn was running: what it produced is
   // kept, and the row offers to send the message again.
   const closedMidway = message.runState === 'interrupted' && message.runInterruptCause === 'app_exit';
@@ -766,9 +770,11 @@ export default function MessageBubble({
                     <div className="flex flex-col gap-1">
                       <span>
                         {isOversizeFailure && t.chat.payloadTooLarge}
-                        {!isOversizeFailure && message.runState === 'failed' && t.chat.runFailed}
-                        {!isOversizeFailure && message.runState === 'connection-failed' && t.chat.runConnectionFailed}
+                        {!isOversizeFailure && (message.runState === 'connection-failed' ? t.chat.runConnectionFailed : t.chat.runFailed)}
                       </span>
+                      {failedRun?.reason && (
+                        <p className="break-words text-ui-sm text-label-secondary">{runFailureText(failedRun.reason)}</p>
+                      )}
                       {showFailureReason && message.runError && (
                         <p className="break-words text-ui-sm text-label-secondary">
                           {message.runError}

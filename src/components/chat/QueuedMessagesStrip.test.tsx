@@ -10,6 +10,7 @@ import { render as renderBare, screen, cleanup, act, waitFor } from '@testing-li
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps, ReactElement, ReactNode } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { TextArea } from '@/components/ds/text-area';
 import QueuedMessagesStrip from './QueuedMessagesStrip';
 import { AgentLoopDispatchError } from '@/core/agent/agentLoopDispatchError';
 import type { ImageEditRequest } from '@/types/media';
@@ -301,7 +302,7 @@ describe('QueuedMessagesStrip', () => {
 
     it('sends one that may have run only after the person has confirmed it', async () => {
       const row = waiting('a', ['resend', 'return', 'drop'], { mayHaveRun: true });
-      const change = vi.fn(async () => {});
+      const change = vi.fn(async () => true);
       render(strip({ remote: [row], onChangeCloud: change }));
       await act(async () => screen.getByRole('button', { name: '重新发送' }).click());
       expect(change).not.toHaveBeenCalled();
@@ -309,8 +310,20 @@ describe('QueuedMessagesStrip', () => {
       expect(change.mock.calls).toEqual([[row, 'send']]);
     });
 
+    it('gives the focus to the message field once a message is on its way back into it', async () => {
+      const change = vi.fn(async () => false);
+      render(<>{strip({ remote: [waiting('a', ['send', 'return', 'drop'])], onChangeCloud: change })}<TextArea data-chat-composer="" /></>);
+      const button = screen.getByRole('button', { name: '放回输入框' });
+      const user = userEvent.setup();
+      await user.click(button);
+      expect(button).toHaveFocus();
+      change.mockResolvedValue(true);
+      await user.click(button);
+      expect(screen.getByRole('textbox')).toHaveFocus();
+    });
+
     it('is busy with one message until its decision is on its way', async () => {
-      const change = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+      const change = vi.fn(() => new Promise<boolean>(resolve => { finish = () => resolve(true); }));
       let finish = () => {};
       render(strip({ remote: [waiting('a', ['send', 'return', 'drop']), waiting('b', ['send', 'return', 'drop'])], onChangeCloud: change }));
       const returns = () => screen.getAllByRole('button', { name: '放回输入框' });
@@ -382,7 +395,7 @@ describe('QueuedMessagesStrip', () => {
   it('asks the server once: a message being decided about and a queue going on take no second press', async () => {
     const user = userEvent.setup();
     const line = { serverId: 's', deviceId: 'd', dataEpoch: 'e' };
-    const change = vi.fn(async () => {});
+    const change = vi.fn(async () => true);
     const resume = vi.fn().mockResolvedValue(true);
     const two: WaitingRow = { id: 'two', text: 'Two', timestamp: 2, paused: true, actions: ['drop'] };
     const strip = (asked: ComponentProps<typeof QueuedMessagesStrip>['asked']) => (

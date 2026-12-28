@@ -28,7 +28,7 @@ function commandOptions(input: Record<string, unknown>, toolUseId: string) {
 
 export async function runEnvCommand(env: EnvFiles, input: Record<string, unknown>, toolUseId: string, context?: ToolExecutionContext) {
   const options = commandOptions(input, toolUseId);
-  const result = await env.exec(options.cmd, options);
+  const result = await env.exec(options.cmd, { ...options, signal: context?.abortSignal });
   const stderr = [result.stderr, result.timedOut ? `Command timed out after ${options.timeoutMs / 1000} seconds` : '',
     result.truncated ? 'Output was truncated' : ''].filter(Boolean).join('\n');
   return formatCommandResult({ stdout: result.stdout, stderr, code: result.exitCode ?? -1 }, context);

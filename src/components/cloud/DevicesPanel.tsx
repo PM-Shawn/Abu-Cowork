@@ -61,7 +61,7 @@ function RenameForm({ device, disabled, onDone, save }: {
         autoFocus
         className="h-7"
       />
-      <Button size="sm" variant="secondary" type="submit" busy={busy} disabled={disabled && !busy}>{t.common.save}</Button>
+      <Button size="sm" variant="secondary" type="submit" busy={busy} disabled={!busy && (disabled || name.trim() === '')}>{t.common.save}</Button>
       <Button size="sm" variant="plain" onClick={onDone}>{t.common.cancel}</Button>
       {failure && <InlineMessage tone="danger">{t.cloud.renameFailed[failure]}</InlineMessage>}
     </form>

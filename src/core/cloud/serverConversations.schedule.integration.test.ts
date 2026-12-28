@@ -73,7 +73,7 @@ afterEach(async () => {
 
 const sidebar = () => useChatStore.getState().conversationIndex;
 
-it('shows each run a cloud schedule made while this computer was closed, and the next one once it ends', async () => {
+it('shows each run a cloud schedule made while this computer was closed, and the next one with what it wrote', async () => {
   fixture = await startRunFixture({ workerPath, scratch, answer: () => REPLY });
   const server = fixture;
   automations = new AutomationService(server.store, server.service, () => server.events);
@@ -108,7 +108,7 @@ it('shows each run a cloud schedule made while this computer was closed, and the
     expect(useCloudTaskStore.getState().links[run.conversationId]).toEqual({ cloudId: run.conversationId, serverId: served!.paired.serverId });
   }
 
-  // Connected, the third morning's run is in the sidebar once it has ended.
+  // Connected, the third morning's run is in the sidebar, with what it wrote once it has ended.
   await nextMorning('07', 3);
   const third = runs()[0].conversationId;
   await vi.waitFor(async () => {

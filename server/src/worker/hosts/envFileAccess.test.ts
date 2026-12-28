@@ -73,6 +73,57 @@ it('runs the programs of a file tool in the environment, each under an identity 
   expect(new Set(exec.mock.calls.map(([, options]) => options.toolUseId)).size).toBe(2);
 });
 
+describe('a command and the signal of the run', () => {
+  const ended = { stdout: '', stderr: '', exitCode: 137, timedOut: false, truncated: false };
+  const options = { toolUseId: 'use-1', cwd: '/workspace', timeoutMs: 1000, maxOutputBytes: 10 };
+
+  /** A daemon whose command answers once it is ended. */
+  function daemonWithCommand() {
+    const command = Promise.withResolvers<typeof ended>();
+    const methods: string[] = [];
+    const request = vi.fn((method: string) => {
+      methods.push(method);
+      if (method === 'env.exec') return command.promise;
+      command.resolve(ended);
+      return Promise.resolve({ ok: true });
+    });
+    return { command, methods, request, env: createEnvFiles({ request: request as unknown as DaemonChannel['request'] }) };
+  }
+
+  it('ends the command that runs when the signal aborts, and gives its result', async () => {
+    const { env, request } = daemonWithCommand();
+    const controller = new AbortController();
+    const result = env.exec(['sleep', '60'], { ...options, signal: controller.signal });
+    controller.abort();
+    expect(await result).toEqual(ended);
+    expect(request).toHaveBeenLastCalledWith('env.exec.stop', { toolUseId: 'use-1' });
+  });
+
+  it('ends the program of a file tool the same way', async () => {
+    const { env, methods } = daemonWithCommand();
+    const controller = new AbortController();
+    const result = createEnvFileAccess(env, noResults, {}, controller.signal, 'call').runProcessor('/workspace/a.zip', 'python3', ['-c', 'list', null]);
+    controller.abort();
+    expect(await result).toMatchObject({ code: 137 });
+    expect(methods).toEqual(['env.exec', 'env.exec.stop']);
+  });
+
+  it('ends a command whose signal aborted before it started', async () => {
+    const { env, methods } = daemonWithCommand();
+    expect(await env.exec(['sleep', '60'], { ...options, signal: AbortSignal.abort() })).toEqual(ended);
+    expect(methods).toEqual(['env.exec', 'env.exec.stop']);
+  });
+
+  it('asks for nothing when the signal aborts after the command has ended', async () => {
+    const { env, command, methods } = daemonWithCommand();
+    const controller = new AbortController();
+    command.resolve(ended);
+    await env.exec(['true'], { ...options, signal: controller.signal });
+    controller.abort();
+    expect(methods).toEqual(['env.exec']);
+  });
+});
+
 it('refuses a program on a path outside the environment before it starts', () => {
   const env = { ...createEnvFiles({ request: vi.fn() }), exec: vi.fn() };
   const files = createEnvFileAccess(env, noResults, {}, new AbortController().signal, 'call');

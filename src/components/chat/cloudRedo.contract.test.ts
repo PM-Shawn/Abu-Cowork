@@ -11,6 +11,7 @@ import type { LocalOffer } from '@/core/cloud/operations';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { keepCopyState, readSnapshot } from '@/core/cloud/copyRead';
 import { returnMessage } from '@/core/cloud/cloudFollowUp';
+import { runFailureText } from '@/core/cloud/runFailure';
 import { format, getI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -416,6 +417,22 @@ describe('redoing a turn in the cloud', { timeout: 60_000 }, () => {
       fireEvent.click(button(t().chat.runRetry)!);
       await vi.waitFor(() => expect(added()).toMatchObject([{ words: 'Words of m3' }]), { timeout: 10_000 });
       await home.noRecords();
+      expect(shown()).not.toContain('m3');
+    });
+
+    it('asks about the files a failed run changed before it goes again, as soon as the state of the run says that it failed', async () => {
+      put('report.md', 'first');
+      await turn('r3', { 'report.md': 'marked' });
+      await read();
+      const message = useChatStore.getState().conversations[ID].messages.find(({ id }) => id === 'm3')!;
+      show(createElement(MessageBubble, { message, failedRun: { reason: 'environmentLost' } }));
+      expect(screen.getByRole('alert')).toHaveTextContent(`${t().chat.runFailed}${runFailureText('environmentLost')}`);
+      fireEvent.click(button(t().chat.runRetry)!);
+      expect(await dialog()).toHaveTextContent(`report.md${t().chat.undoActionWriteBefore}`);
+      await press(t().chat.redoRetryConfirm);
+      await vi.waitFor(() => expect(added()).toMatchObject([{ words: 'Words of m3' }]), { timeout: 10_000 });
+      await home.noRecords();
+      expect(text('report.md')).toBe('first');
       expect(shown()).not.toContain('m3');
     });
 

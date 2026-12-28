@@ -11,9 +11,7 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import TaskProgressPanel from '@/components/panel/TaskProgressPanel';
 import { useCloudTaskStore, type CloudSendState } from '@/stores/cloudTaskStore';
-import { runFailureReason } from '@abu/protocol';
-import { runFailureText } from '@/core/cloud/runFailure';
-import CloudTaskStatus, { CloudTaskFailure } from './CloudTaskStatusCard';
+import CloudTaskStatus from './CloudTaskStatusCard';
 import ConversationLocationBadge from './ConversationLocationBadge';
 
 const LOCAL_ID = 'local-1';
@@ -39,7 +37,6 @@ function send(patch: Partial<CloudSendState>): CloudSendState {
 function renderStatus() {
   render(
     <DesignSystemProvider>
-      <CloudTaskFailure conversationId={LOCAL_ID} onRetry={vi.fn()} />
       <CloudTaskStatus conversationId={LOCAL_ID} />
     </DesignSystemProvider>,
   );
@@ -121,7 +118,6 @@ describe('CloudTaskStatus', () => {
 
     act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'failed' }));
     expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
-    expect(screen.getByText('发送失败')).toBeInTheDocument();
   });
 
   it('keeps capacity and cloud settings out of the composer', () => {
@@ -258,30 +254,6 @@ describe('CloudTaskStatus', () => {
     expect(screen.queryByText(reason)).toBeNull();
   });
 
-  it('shows the failure reason under the message when supplied', () => {
-    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
-    useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'running' });
-    renderStatus();
-    const status = () => screen.getByText('发送失败').parentElement!;
-    for (const reason of runFailureReason.options) {
-      act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', runId: 'r1', state: 'failed', reason }));
-      expect(status()).toHaveTextContent(`发送失败${runFailureText(reason)}`);
-    }
-
-    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'running' }));
-    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', runId: 'r2', state: 'failed' }));
-    expect(status().textContent).toBe('发送失败');
-  });
-
-  it('shows the reason of a failed run the conversation list reports', () => {
-    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
-    useCloudTaskStore.getState().setConversations([{
-      id: 'cloud-1', title: '整理', location: 'cloud', locationCurrent: true, status: 'failed', updatedAt: 1, contentRevision: 1, reason: 'environmentLost',
-    }]);
-    renderStatus();
-    expect(screen.getByText(runFailureText('environmentLost'))).toBeInTheDocument();
-  });
-
   it('offers 在云端浏览器里接管 beside a wait for a sign-in, a verification or a payment, and opens it for the cloud conversation', () => {
     useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
     useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'waiting', waitingFor: 'approval' });
@@ -295,17 +267,6 @@ describe('CloudTaskStatus', () => {
     fireEvent.click(screen.getByRole('button', { name: '在云端浏览器里接管' }));
     expect(getCloudTakeoverState()).toEqual({ open: true, conversationId: 'cloud-1' });
     act(() => closeCloudTakeover());
-  });
-
-  it('shows what the model service answered for a failed run', () => {
-    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
-    useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'failed' }, PAIRED.server!.serverId);
-    render(
-      <DesignSystemProvider>
-        <CloudTaskFailure conversationId={LOCAL_ID} details={{ status: 400, summary: 'Rejected' }} onRetry={vi.fn()} />
-      </DesignSystemProvider>,
-    );
-    expect(screen.getByRole('alert')).toHaveTextContent('发送失败HTTP 400Rejected');
   });
 
   it('names the missing workspace when its path is known', () => {

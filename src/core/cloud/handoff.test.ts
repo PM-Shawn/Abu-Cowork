@@ -531,7 +531,7 @@ describe('the conversations the server started, as each connection shows them', 
 
   it('shows every conversation the server started, however many ran while this computer was closed', async () => {
     const runs = Array.from({ length: 25 }, (_, i) => started('run-' + i));
-    listed = [...runs, { ...started('sent'), origin: { deviceId: 'home' } }, started('moved', 6, 'device')];
+    listed = [...runs, { ...started('sent'), origin: { deviceId: 'office' } }, started('moved', 6, 'device')];
     await showServerConversations(session);
     expect(reads()).toEqual(runs.map((run) => run.id));
     for (const run of runs) expect(index()[run.id]).toMatchObject({ readOnly: true, messageCount: 1 });

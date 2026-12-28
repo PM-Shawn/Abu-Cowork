@@ -28,6 +28,7 @@ import type { TurnUndoRecord } from '@/core/session/turnUndoRecord';
 import { checkWritePath } from '@/core/tools/pathSafety';
 import { createLogger } from '@/core/logging/logger';
 import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore, type CloudWriteBackTurn } from '@/stores/cloudTaskStore';
 import { canonicalizeElectronPathForPolicy } from '@/utils/electronHost';
 import { normalizeSeparators } from '@/utils/pathUtils';
 import type { Conversation, ToolCall } from '@/types';
@@ -167,6 +168,7 @@ type MessageFact = string | number | boolean | ToolCall[] | undefined;
 
 const NO_FACTS: MessageFact[] = [];
 const NO_FILES: ConversationChangedFile[] = [];
+const NO_WRITE_BACKS: CloudWriteBackTurn[] = [];
 const LOADING_FILES = { status: 'loading' as const, files: NO_FILES };
 
 /**
@@ -220,9 +222,25 @@ function turnsOf(facts: MessageFact[]): TurnsOfMessages {
 }
 
 /**
+ * The turns of the messages with the write-backs of cloud runs in their places: each after the
+ * turn of its run, and one whose run has no message here after the last turn.
+ */
+function withWriteBacks(turns: TurnsOfMessages['turns'], writeBacks: readonly CloudWriteBackTurn[]): TurnsOfMessages['turns'] {
+  if (writeBacks.length === 0) return turns;
+  const last = turns.at(-1);
+  const known = new Set(turns.map((turn) => turn.loopId));
+  const saved = writeBacks.flatMap(({ loopId, runId }) => (loopId === null ? [] : [{ loopId, runId }]));
+  const placed = (turn: TurnsOfMessages['turns'][number]) => saved
+    .filter(({ runId }) => (runId !== undefined && known.has(runId) ? runId === turn.loopId : turn === last))
+    .map(({ loopId }) => ({ ...turn, loopId }));
+  return turns.flatMap((turn) => [turn, ...placed(turn)]);
+}
+
+/**
  * The files a conversation changed, for the task summary: the saved turns of
- * its messages from the changes index, and the file tools' changes of the
- * turn that runs. Loading until the index has been read.
+ * its messages and the write-backs of its cloud runs from the changes index,
+ * and the file tools' changes of the turn that runs. Loading until the index
+ * has been read.
  */
 export function useConversationChangedFiles(conversationId: string): { status: 'loading' | 'ready'; files: ConversationChangedFile[] } {
   useEffect(() => {
@@ -231,15 +249,16 @@ export function useConversationChangedFiles(conversationId: string): { status: '
   const index = useSyncExternalStore(subscribe, () => indexRecords.get(conversationId) ?? null);
   const facts = useChatStore(useShallow((s) => messageFacts(s.conversations[conversationId])));
   const messageTurns = useMemo(() => turnsOf(facts), [facts]);
+  const writeBacks = useCloudTaskStore((s) => s.writeBackTurns[conversationId] ?? NO_WRITE_BACKS);
   return useMemo(() => {
     if (!index) return LOADING_FILES;
     const turns: ConversationTurn[] = [];
-    for (const turn of messageTurns.turns) {
+    for (const turn of withWriteBacks(messageTurns.turns, writeBacks)) {
       const entry = index[turn.loopId];
       if (entry) turns.push({ ...turn, files: entry.files, undone: entry.undone === true });
     }
     return { status: 'ready' as const, files: collectConversationChangedFiles(turns, messageTurns.running) };
-  }, [index, messageTurns]);
+  }, [index, messageTurns, writeBacks]);
 }
 
 /** The index entry of a turn as last read, for an action taken on it; null when it has not been read. */

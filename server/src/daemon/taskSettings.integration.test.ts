@@ -67,7 +67,7 @@ describe('tasks.configure', () => {
   }
 
   const send = (message: string) => session.client.call('tasks.send', sendParams('a', message));
-  const configure = (change: { model?: typeof SECOND; permissionMode?: 'standard' | 'smart' | 'autonomous' }) =>
+  const configure = (change: { model?: typeof SECOND; permissionMode?: 'standard' | 'smart' | 'autonomous'; title?: string }) =>
     session.client.call('tasks.configure', {
       conversationId: 'a', clientRequestId: randomUUID(), ...change,
     });
@@ -166,6 +166,20 @@ describe('tasks.configure', () => {
     const item = await listed();
     expect(item).toMatchObject({ model: SECOND, permissionMode: 'smart', updatedAt });
     expect(item.contentRevision).toBeGreaterThan(contentRevision);
+  });
+
+  it('keeps the name the person gave a conversation during its first run, and tells every computer to read the list', async () => {
+    const held = heldAnswer();
+    await open([held.promise]);
+    await send('Clean up');
+    await until(fixture, () => taskCalls().length === 1);
+    const { updatedAt } = await listed();
+    await configure({ title: 'Spring cleaning' });
+    expect(fixture.published.filter(event => event.type === 'conversation.mirrorChanged').map(event => event.conversationId)).toEqual(['a']);
+    expect(await listed()).toMatchObject({ title: 'Spring cleaning', updatedAt });
+    held.release('Done.');
+    await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+    expect(await listed()).toMatchObject({ title: 'Spring cleaning', status: 'finished' });
   });
 
   it('refuses a model the server has not, another data epoch and a conversation that is not in the cloud, and changes nothing', async () => {

@@ -281,6 +281,32 @@ async function deleteCopy(copy: CopyOfServerConversation, connection: CopyConnec
 }
 
 /**
+ * The conversation `cloudId` went from the cloud to another computer: its copy here gives way to
+ * what that computer syncs, which the sidebar lists with the computer's name and where the person
+ * goes on with it from here. A conversation in view stays in view. A copy with something of the
+ * person that the server never showed, or shown from other server data, stays read-only, no longer
+ * a cloud task. Resolves to false while a request about the conversation is open: the next list
+ * tries again.
+ */
+export async function giveWayToComputer({ localId, cloudId, serverId, deviceId, dataEpoch }: CopyOfServerConversation): Promise<boolean> {
+  if ((await invokeCloud<Operation[]>('operations.list')).some(({ subject }) => subject === cloudId)) return false;
+  const entry = await entryHere(localId);
+  const goes = entry && !writtenHere(entry) && dataEpoch !== undefined && !isLeftBehind(localId, entry, { serverId, deviceId, dataEpoch })
+    && !await holdsOwnContent(localId);
+  if (goes) {
+    await deleteConversationFiles(localId, { strict: true });
+    useChatStore.setState((state) => {
+      delete state.conversationIndex[localId];
+      if (state.activeConversationId !== localId) delete state.conversations[localId];
+    });
+    await removeIndexEntry(localId);
+    await flushIndex();
+  }
+  leaveCloud(localId, serverId);
+  return true;
+}
+
+/**
  * The conversations only the server had, and has no longer by its list `items` and `deletedIds`:
  * one that holds something of the person begins to stay here, before the list takes it away.
  */

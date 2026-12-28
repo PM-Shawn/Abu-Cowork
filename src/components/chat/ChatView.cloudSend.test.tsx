@@ -228,6 +228,8 @@ describe('ChatView cloud sends', () => {
     fireEvent.click(screen.getByRole('button', { name: /发送/ }));
 
     await waitFor(() => expect(newTasks(host)).toHaveLength(1));
+    // The chat page took the place of the page the message was typed on.
+    await waitFor(() => expect(document.querySelector('[data-chat-composer]')).toBe(document.activeElement));
     const [request] = newTasks(host);
     const convId = useChatStore.getState().activeConversationId!;
     const [message] = useChatStore.getState().conversations[convId]!.messages;
@@ -1563,22 +1565,26 @@ describe('ChatView cloud sends', () => {
       expect(getQueuedInputs(id)).toEqual([]);
     });
 
-    it('offers no second retry of a failed run while its message goes again, after a remount as well', async () => {
+    it('offers to try a failed run again once the server can cut the conversation there, and sends no message of its own', async () => {
       sizeTranscript();
       const host = installHost();
       const id = handedOffConversation();
-      const first = render(<ChatView />);
-      act(() => useCloudTaskStore.getState().applyRunState({ conversationId: id, state: 'failed', inputId: FIRST.id, runId: 'r' }));
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: '重试' })));
-      const [{ operation: { local } }] = laterMessages(host);
-      expect(local).toMatchObject({ content: FIRST.content, retryOf: 'r' });
-      act(() => useCloudTaskStore.setState({ messages: { [id]: [{
-        opId: 'op-1', messageId: 'again', state: 'sending', origin: { line: LINE, conversationId: id }, task: local as never,
-      }] } }));
-      first.unmount();
+      vi.mocked(cloudConnection.connectionClock).mockReturnValue({ hello: { capabilities: ['rerun'], dataEpoch: 'epoch-1' } } as never);
+      const version = { seq: 1, contentRevision: 1 };
+      call.mockImplementation(async (method: string) => (method === 'tasks.rerunPlan'
+        ? { version, laterTurns: 1, willRestore: [], wontRestore: [] } : serveConversation(method)));
       render(<ChatView />);
+      act(() => useCloudTaskStore.getState().applyRunState({ conversationId: id, state: 'failed', inputId: FIRST.id, runId: 'r', reason: 'environmentLost' }));
+      const failed = () => screen.getByText('发送失败').closest('[data-message-id]');
+      expect(failed()).toHaveTextContent(runFailureText('environmentLost'));
       expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
-      expect(screen.getByTestId('cloud-message-notice').closest('[data-message-id]')).toHaveAttribute('data-message-id', 'again');
+      act(() => useCloudTaskStore.setState({ copies: { [id]: { line: LINE, version, now: {}, hold: 'none', preparation: {}, records: [], positions: [] } as never } }));
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: '重试' })));
+      expect(call).toHaveBeenCalledWith('tasks.rerunPlan', { conversationId: id, fromMessageId: FIRST.id });
+      expect(await screen.findByTestId('redo-turn-dialog')).toHaveTextContent('重试这一轮？');
+      expect(laterMessages(host)).toEqual([]);
+      act(() => useCloudTaskStore.getState().applyRunState({ conversationId: id, state: 'finished', runId: 'r2' }));
+      expect(screen.queryByText('发送失败')).toBeNull();
     });
 
     it('waits for the failed run input instead of borrowing a previous message', async () => {
@@ -1586,28 +1592,11 @@ describe('ChatView cloud sends', () => {
       const id = handedOffConversation();
       render(<ChatView />);
       act(() => useCloudTaskStore.getState().applyRunState({ conversationId: id, state: 'failed', runId: 'run', inputId: 'missing' }));
-      expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
+      expect(screen.queryByText('发送失败')).toBeNull();
       await act(async () => useChatStore.setState(state => {
         state.conversations[id].messages.push({ ...FIRST, id: 'missing', content: 'failed input', loopId: 'run' }, { ...FIRST, id: 'later', content: 'later' });
       }));
-      expect(screen.getByRole('button', { name: '重试' }).closest('[data-message-id]')).toHaveTextContent('failed input');
-    });
-
-    it('submits one retry of a failed run while its message is being saved', async () => {
-      sizeTranscript();
-      const base = installHost();
-      let release!: () => void;
-      const saved = new Promise(resolve => { release = () => resolve({ ok: true, value: null }); });
-      const host = vi.fn((action: string, request?: Record<string, unknown>) => action === 'upload.prepareTask' ? saved : base(action, request));
-      (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
-      const id = handedOffConversation();
-      render(<ChatView />);
-      act(() => useCloudTaskStore.getState().applyRunState({ conversationId: id, state: 'failed', inputId: FIRST.id, runId: 'r' }));
-      const retry = screen.getByRole('button', { name: '重试' });
-      await act(async () => { retry.click(); retry.click(); });
-      expect(host.mock.calls.filter(([action]) => action === 'upload.prepareTask')).toHaveLength(1);
-      expect(retry).toHaveAttribute('aria-disabled', 'true');
-      await act(async () => release());
+      expect(screen.getByText('发送失败').closest('[data-message-id]')).toHaveTextContent('failed input');
     });
 
     it('sends a message typed into it to the server, under the id the server knows the conversation by', async () => {
@@ -1734,7 +1723,7 @@ describe('ChatView cloud sends', () => {
       expect(status).toBeEmptyDOMElement();
       act(() => useCloudTaskStore.getState().applyRunState({ conversationId: convId, state: 'failed', inputId: FIRST.id, runId: 'r' }));
       expect(status).toBeEmptyDOMElement();
-      expect(screen.getByRole('button', { name: '重试' }).closest('[data-message-id]')).toHaveTextContent('整理周报');
+      expect(screen.getByText('发送失败').closest('[data-message-id]')).toHaveTextContent('整理周报');
     });
 
     it('runs a message on this computer again, with no cloud state, once 移回这台电脑 has finished', async () => {

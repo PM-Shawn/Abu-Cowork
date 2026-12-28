@@ -1,6 +1,6 @@
 /**
  * S3 在云端开始任务, in the real Electron shell against a real server (tests/e2e/cloud/cloudHelpers.ts).
- * The desktop has the loopback model, pairs through 「使用自己的地址」 and carries its settings; each
+ * The desktop has the loopback model, pairs through the address of the server and carries its settings; each
  * task then runs in a real environment of the server (Docker, image `abu-task:e2e`), driven by
  * scripted model replies that run commands and write files.
  */

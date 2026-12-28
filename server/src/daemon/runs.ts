@@ -341,8 +341,8 @@ interface Attempt {
   /** A reclaim requests a step boundary before the abort and the end of the process. */
   escalatingStop?: boolean;
   stopTimer?: ReturnType<typeof setTimeout>;
-  /** The commands the worker is waiting on (`env.exec`). */
-  commands: Set<ExecSession>;
+  /** The commands the worker is waiting on (`env.exec`), each with its tool use. */
+  commands: Map<ExecSession, string>;
   diskFailure?: DiskFailureReason;
   /** The environment stops when the attempt ends; other attempts pause theirs. */
   stopEnvironment?: boolean;
@@ -546,7 +546,7 @@ export class RunService {
     if (reason === 'workspaceUnreadable') return;
     // The worker goes first, so it takes no further step with the stopped command's result.
     await Promise.all([
-      attempt.worker?.kill(), ...[...attempt.commands].map(command => command.terminate()),
+      attempt.worker?.kill(), ...[...attempt.commands.keys()].map(command => command.terminate()),
       this.envJobs.get(attempt.conversationId)?.interruptAll(),
     ]);
   }
@@ -1376,6 +1376,15 @@ export class RunService {
     });
   }
 
+  /** The person named a cloud conversation from the computer `deviceId`. A name of its first reply no longer takes the place of this one. */
+  rename(conversationId: string, title: string, deviceId: string): void {
+    this.store.transaction(() => {
+      this.requireCloudConversation(conversationId);
+      this.store.db.prepare('UPDATE conversations SET title = ? WHERE id = ?').run(title, conversationId);
+      this.listChanged(conversationId, deviceId);
+    });
+  }
+
   /** Tells the worker of the conversation its permission mode; resolves once the worker works under it or has stopped. */
   async syncPermissionMode(conversationId: string): Promise<void> {
     await Promise.all([...this.attempts.values()].filter(attempt => attempt.conversationId === conversationId)
@@ -2126,7 +2135,7 @@ export class RunService {
     const attempt: Attempt = {
       mode: (run.state_revision ?? 0) > 0 ? 'resume' : 'new',
       runId, conversationId, source: run.source, started: false, stopRequested: false,
-      commands: new Set(), opening: new AbortController(), logins: new TaskBrowserLogins(this.browserLogins),
+      commands: new Map(), opening: new AbortController(), logins: new TaskBrowserLogins(this.browserLogins),
     };
     let recoveryTexts: RecoveryTexts | undefined;
     if (this.options.settings()) {
@@ -3002,6 +3011,9 @@ export class RunService {
       case 'env.exec':
         requireActiveAttempt();
         return this.exec(attempt, environment.handle, params);
+      case 'env.exec.stop':
+        await Promise.all([...attempt.commands].filter(([, toolUseId]) => toolUseId === params.toolUseId).map(([command]) => command.terminate()));
+        return { ok: true };
       case 'env.file':
         if (params.op !== 'read' && params.op !== 'list' && params.op !== 'digest') requireActiveAttempt();
         return answerFileRequest(environment.handle, params);
@@ -3200,7 +3212,7 @@ export class RunService {
     const session = handle.exec(params.cmd as string[], {
       cwd: params.cwd as string, env: params.env as Record<string, string>, stdin: params.stdin !== undefined,
     });
-    attempt.commands.add(session);
+    attempt.commands.set(session, params.toolUseId as string);
     if (session.stdin) {
       // A command may end without reading its input. Its exit gives the result.
       session.stdin.on('error', () => {});
@@ -3787,8 +3799,9 @@ export function registerRunMethods(router: MethodRouter, get: () => RunService |
     return { ok: true };
   });
   router.guard('tasks.configure', ({ conversationId }) => finished(conversationId));
-  router.registerCommand('tasks.configure', about('configure'), (change) => {
+  router.registerCommand('tasks.configure', about('configure'), ({ title, ...change }, { device: { deviceId } }) => {
     runs().configure(change);
+    if (title !== undefined) runs().rename(change.conversationId, title, deviceId);
     return { ok: true };
   });
   router.onCommitted('tasks.configure', ({ conversationId }) => runs().syncPermissionMode(conversationId));

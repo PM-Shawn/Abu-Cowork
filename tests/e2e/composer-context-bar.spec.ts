@@ -54,7 +54,8 @@ test('the bar hangs from the composer card and 云端 opens the connect window w
     await page.getByRole('option', { name: '云端' }).click();
     const dialog = page.getByTestId('cloud-connect-page');
     await expect(dialog.getByRole('heading', { name: '1. 在服务器上运行安装命令' })).toBeVisible();
-    await expect(dialog.getByRole('switch', { name: '使用自己的地址' })).toBeFocused();
+    await expect(dialog.getByLabel('地址', { exact: true })).toBeFocused();
+    await expect(dialog.getByRole('switch')).toHaveCount(0);
     await expect(page.getByText(/^服务器要求/)).toHaveCount(0);
     await dialog.getByRole('button', { name: '查看服务器配置要求' }).hover();
     await expect(page.getByRole('tooltip')).toHaveText(/^服务器要求/);

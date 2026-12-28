@@ -72,7 +72,7 @@ describe('ConnectServerPage', () => {
     expect(screen.getByText('1. 在服务器上运行安装命令')).toBeVisible();
     expect(screen.getByText('2. 填入服务器上显示的配对码')).toBeVisible();
     const requirements = screen.getByRole('button', { name: '查看服务器配置要求' });
-    expect(screen.getByRole('switch', { name: '使用自己的地址' })).toHaveFocus();
+    expect(screen.getByLabelText('地址')).toHaveFocus();
     expect(screen.queryByText(/^服务器要求/)).toBeNull();
     fireEvent.keyDown(requirements, { key: 'Tab', code: 'Tab' });
     act(() => requirements.focus());
@@ -83,30 +83,24 @@ describe('ConnectServerPage', () => {
     expect(screen.getByText('正在获取安装命令…')).toBeVisible();
     expect(await screen.findByText(/^暂时无法获取安装命令/)).toBeVisible();
     expect(screen.queryByText(ROUTE_NOTE)).toBeNull();
-    const ownAddress = screen.getByRole('switch', { name: '使用自己的地址' });
     const note = screen.getByText(WINDOWS_NOTE);
     expect(screen.getByLabelText('地址').parentElement).toBe(note.parentElement);
-    fireEvent.click(ownAddress);
-    expect(screen.queryByText(WINDOWS_NOTE)).toBeNull();
     expect(screen.getByLabelText('配对码')).toBeInTheDocument();
   });
 
-  it('pairs through the selected route and locks both fields during pairing', async () => {
+  it('asks for the address with no switch while Abu has no route, and locks both fields during pairing', async () => {
     const { connection, pair } = connectionAnswering({ kind: 'expired' });
     renderPage(connection);
-    fireEvent.click(screen.getByRole('switch'));
-    await submitCode('K7M2-9QXA-P4TB');
-    await waitFor(() => expect(pair).toHaveBeenCalledWith('K7M2-9QXA-P4TB', null));
-    // The switch is disabled while the pairing is in flight; the outcome shows once it ends.
-    expect(await screen.findByText('配对码已过期')).toBeInTheDocument();
-    expect(screen.getByRole('switch', { name: '使用自己的地址' })).toBeEnabled();
-
-    fireEvent.click(screen.getByRole('switch', { name: '使用自己的地址' }));
+    expect(screen.queryByRole('switch')).toBeNull();
+    expect(screen.queryByText(/暂时无法通过/)).toBeNull();
     fireEvent.change(screen.getByLabelText('地址'), { target: { value: '100.64.0.5' } });
-    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    await submitCode('K7M2-9QXA-P4TB');
     expect(screen.getByLabelText('地址')).toBeDisabled();
     expect(screen.getByLabelText('配对码')).toBeDisabled();
-    await waitFor(() => expect(pair).toHaveBeenLastCalledWith('K7M2-9QXA-P4TB', '100.64.0.5'));
+    await waitFor(() => expect(pair).toHaveBeenCalledWith('K7M2-9QXA-P4TB', '100.64.0.5'));
+    // The server answers a wrong, an expired and a used code alike.
+    expect(await screen.findByText('配对码不正确或已过期')).toBeInTheDocument();
+    expect(screen.getByLabelText('地址')).toBeEnabled();
   });
 
   it('shows 「云端需要更新」 when the server is too old', async () => {
@@ -114,15 +108,6 @@ describe('ConnectServerPage', () => {
     await submitCode('K7M2-9QXA-P4TB');
     expect(await screen.findByText('云端需要更新')).toBeInTheDocument();
     expect(screen.queryByText('已连接服务器「办公室服务器」')).toBeNull();
-  });
-
-  it('explains how to connect when the official route is unavailable', async () => {
-    renderPage(connectionAnswering({ kind: 'routeUnavailable' }).connection);
-    expect(screen.queryByText(/暂时无法通过/)).toBeNull();
-    fireEvent.click(screen.getByRole('switch'));
-    expect(screen.getByText('暂时无法通过阿布的线路连接。请打开「使用自己的地址」。')).toBeInTheDocument();
-    await submitCode('K7M2-9QXA-P4TB');
-    expect(await screen.findByText('暂时无法通过阿布的线路连接。请打开「使用自己的地址」。')).toBeInTheDocument();
   });
 
   it('gives examples for invalid addresses and safe guidance for failed pairing', async () => {
@@ -181,7 +166,7 @@ describe('ConnectServerPage', () => {
   it('says the code expired and gives the command that makes a new one', async () => {
     renderPage(connectionAnswering({ kind: 'expired' }).connection);
     await submitCode('K7M2-9QXA-P4TB');
-    expect(await screen.findByText('配对码已过期')).toBeInTheDocument();
+    expect(await screen.findByText('配对码不正确或已过期')).toBeInTheDocument();
     expect(screen.getByText('abu pair')).toBeInTheDocument();
     const write = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
     fireEvent.click(screen.getByRole('button', { name: '复制' }));

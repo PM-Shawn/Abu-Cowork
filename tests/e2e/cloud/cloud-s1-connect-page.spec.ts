@@ -1,6 +1,6 @@
 /**
  * S1 安装服务器并连接: the 「连接服务器」 page in the real Electron shell, opened from the
- * composer and from 「设置 → 云端」, and pairing with a real server through 「使用自己的地址」
+ * composer and from 「设置 → 云端」, and pairing with a real server through its address
  * (tests/e2e/cloud/cloudHelpers.ts). Expired codes, an offline server and a newer server are in
  * cloud-connect.spec.ts.
  */
@@ -56,6 +56,8 @@ async function expectConnectPage(page: Page): Promise<Locator> {
   await page.mouse.move(heading.x + 10, heading.y + 5, { steps: 10 });
   await expect(page.getByRole('tooltip')).toHaveCount(0);
   await expect(dialog.getByText(ROUTE_NOTE, { exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole('switch')).toHaveCount(0);
+  await expect(dialog.getByLabel('地址', { exact: true })).toBeEditable();
   await expect(dialog.getByRole('heading', { name: '2. 填入服务器上显示的配对码' })).toBeVisible();
   await expect(dialog.getByLabel('配对码', { exact: true })).toBeEditable();
   await expect(dialog.getByRole('button', { name: '连接', exact: true })).toBeVisible();
@@ -94,7 +96,7 @@ test.describe('S1 安装服务器并连接', () => {
     await expectConnectPage(page);
   });
 
-  test('S1 Given his own address, When 使用自己的地址 is on and the address and code are entered, Then this computer connects through it, and the address field shows the Windows note', async () => {
+  test('S1 Given a server with an address, When the address and code are entered, Then this computer connects through it, and the address field shows the Windows note', async () => {
     const page = await open();
     server = new CloudServer(dataRoot!.rootDir, { port: PORT });
     await server.start();

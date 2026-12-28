@@ -293,6 +293,8 @@ export const daemonMethods = {
       truncated: z.boolean(),
     }),
   },
+  // Ends the command `env.exec` runs for a tool use, whose request then answers. One that has ended takes nothing.
+  'env.exec.stop': { params: z.strictObject({ toolUseId: id }), result: ack },
   'env.file': { params: fileParams, result: fileResult },
   'env.fetch': {
     params: z.strictObject({ toolUseId: id, method: id, url: id.max(2000), headers, body: fetchBody.optional() }),

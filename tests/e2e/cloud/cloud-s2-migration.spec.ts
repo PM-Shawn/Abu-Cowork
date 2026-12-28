@@ -3,7 +3,7 @@
  * (tests/e2e/cloud/cloudHelpers.ts). The desktop starts with memory, a skill, an expert, a model
  * service, connectors the user added (a web address, an address on this computer and, where a
  * spec needs it, a program on this computer) besides the browser connector Abu sets up itself,
- * and a site permission; it pairs through 「使用自己的地址」 and confirms 「要带到云端的东西」. The spec
+ * and a site permission; it pairs through the address of the server and confirms 「要带到云端的东西」. The spec
  * then reads what the server holds.
  */
 import { expect, test } from '@playwright/test';

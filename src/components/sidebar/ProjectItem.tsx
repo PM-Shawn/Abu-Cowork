@@ -14,6 +14,7 @@ import { NavItem } from '@/components/ds/nav-item';
 import ConversationRow from '@/components/cloud/ConversationRow';
 import ConversationMoveMenuItems from '@/components/cloud/ConversationMoveMenuItems';
 import DeleteConversationMenuItem from '@/components/cloud/DeleteConversationMenuItem';
+import RenameConversationMenuItem from '@/components/cloud/RenameConversationMenuItem';
 import { RowMenus } from './RowMenus';
 import { conversationRowElement, useConversationRowFocus } from './conversationRowFocus';
 import { useDeleteConversation } from './useDeleteConversation';
@@ -200,9 +201,7 @@ export default function ProjectItem({ project, conversations, waitingIds, expand
   // One list, shown both by right-click and by the "⋯" button.
   const conversationMenuItems = (convId: string) => (
     <>
-      <MenuItem icon={AppIcons.rename} onSelect={() => { afterMenuClose.current = { run: () => setEditingConvId(convId), holdFocus: true }; }}>
-        {t.sidebar.renameConversation}
-      </MenuItem>
+      <RenameConversationMenuItem conversationId={convId} onSelect={() => { afterMenuClose.current = { run: () => setEditingConvId(convId), holdFocus: true }; }} />
       <MenuItem
         icon={AppIcons.download}
         onSelect={() => {

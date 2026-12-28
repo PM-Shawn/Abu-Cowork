@@ -90,7 +90,7 @@ function Outcome({ outcome }: { outcome: PairOutcome }) {
     case 'failed':
       return <InlineMessage tone="danger">{t.cloud.pairFailed}</InlineMessage>;
     case 'routeUnavailable':
-      return officialRouteUnavailable ? null : <InlineMessage tone="warning">{t.cloud.routeUnavailable}</InlineMessage>;
+      return <InlineMessage tone="warning">{t.cloud.routeUnavailable}</InlineMessage>;
     case 'paired':
       return null;
     case 'expired':
@@ -130,8 +130,9 @@ function Outcome({ outcome }: { outcome: PairOutcome }) {
 }
 
 /**
- * The 「连接服务器」 page (PRD S1): the install command and the server requirements, the route
- * note, 「使用自己的地址」, and the pairing code.
+ * The 「连接服务器」 page (PRD S1): the install command and the server requirements, the address
+ * and the pairing code. Once Abu has a route of its own, the page explains it and
+ * 「使用自己的地址」 decides whether an address is asked for.
  */
 export default function ConnectServerPage({ open, onOpenChange, onFocusUnplaced }: {
   open: boolean; onOpenChange: (open: boolean) => void; onFocusUnplaced?: () => void;
@@ -256,7 +257,7 @@ export default function ConnectServerPage({ open, onOpenChange, onFocusUnplaced 
       onOpenChange={onOpenChange}
       onFocusUnplaced={onFocusUnplaced}
       // The first control is the requirements mark, whose tooltip opens on keyboard focus.
-      initialFocus={content => content.querySelector<HTMLElement>('[role="switch"]:not([disabled])')}
+      initialFocus={content => content.querySelector<HTMLElement>('[role="switch"]:not([disabled]), input:not([disabled])')}
       description={manifest || pendingMigration ? t.cloud.migrationDescription : undefined}
       title={manifest || pendingMigration ? t.cloud.migrationTitle : t.cloud.connectServer}
       size="lg"
@@ -325,14 +326,13 @@ export default function ConnectServerPage({ open, onOpenChange, onFocusUnplaced 
             </div>
           )}
           {!officialRouteUnavailable && <p className="text-ui text-label">{t.cloud.routeNote}</p>}
-          {officialRouteUnavailable && !useOwnAddress && <InlineMessage tone="warning">{t.cloud.routeUnavailable}</InlineMessage>}
         </section>
 
         <form id={codeId + '-form'} onSubmit={(event) => void submit(event)} aria-labelledby={codeId + '-code'} className="space-y-3">
           <h3 id={codeId + '-code'} className="text-title text-label">{t.cloud.codeTitle}</h3>
-          <div className="space-y-1">
+          {!officialRouteUnavailable && (
             <Switch checked={useOwnAddress} onCheckedChange={setUseOwnAddress} label={t.cloud.ownAddress} disabled={busy || paired} />
-          </div>
+          )}
           {useOwnAddress && (
             <div className="space-y-1">
               <label htmlFor={addressId} className="text-ui text-label">{t.cloud.address}</label>

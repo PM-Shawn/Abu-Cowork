@@ -1,7 +1,7 @@
 /**
  * S1 安装服务器并连接 and S16 设备列表和移除设备, in the real Electron shell against a real
  * server (tests/e2e/cloud/cloudHelpers.ts): the bundled `abu` daemon runs on loopback with no
- * connection service, and the desktop pairs with it through 「使用自己的地址」.
+ * connection service, and the desktop pairs with it through its address.
  */
 import { expect, test } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
@@ -96,7 +96,6 @@ test.describe('S1 安装服务器并连接', () => {
     await page.getByRole('button', { name: '连接服务器' }).click();
     // The window takes the name of the step it shows: 「连接服务器」, then 「要带到云端的东西」.
     const dialog = page.getByTestId('cloud-connect-page');
-    await expect(dialog.getByRole('switch', { name: '使用自己的地址' })).toBeChecked();
     await dialog.getByLabel('地址', { exact: true }).fill(`127.0.0.1:${PORT}`);
     await dialog.getByLabel('配对码', { exact: true }).fill(code.toLowerCase());
     await dialog.getByRole('button', { name: '连接' }).click();
@@ -130,13 +129,12 @@ test.describe('S1 安装服务器并连接', () => {
     await openCloudSettings(page);
     await page.getByRole('button', { name: '连接服务器' }).click();
     const dialog = page.getByRole('dialog', { name: '连接服务器' });
-    await expect(dialog.getByRole('switch', { name: '使用自己的地址' })).toBeChecked();
     await dialog.getByLabel('地址', { exact: true }).fill(`127.0.0.1:${PORT}`);
 
     // `abu pair` replaced the first code.
     await dialog.getByLabel('配对码', { exact: true }).fill(used);
     await dialog.getByRole('button', { name: '连接' }).click();
-    await expect(dialog.getByText('配对码已过期')).toBeVisible({ timeout: READY_TIMEOUT });
+    await expect(dialog.getByText('配对码不正确或已过期')).toBeVisible({ timeout: READY_TIMEOUT });
     await expect(dialog.getByText('abu pair', { exact: true })).toBeVisible();
 
     await running.stop();
@@ -151,7 +149,6 @@ test.describe('S1 安装服务器并连接', () => {
     await openCloudSettings(page);
     await page.getByRole('button', { name: '连接服务器' }).click();
     const dialog = page.getByRole('dialog', { name: '连接服务器' });
-    await expect(dialog.getByRole('switch', { name: '使用自己的地址' })).toBeChecked();
     await dialog.getByLabel('地址', { exact: true }).fill(`127.0.0.1:${PORT}`);
     await dialog.getByLabel('配对码', { exact: true }).fill(code);
     await dialog.getByRole('button', { name: '连接' }).click();

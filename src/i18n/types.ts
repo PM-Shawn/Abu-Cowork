@@ -5088,6 +5088,8 @@ export interface TranslationDict {
     deleteConversationUnreachable: string;
     deleteConversationElsewhere: string;
     deleteConversationOffline: string;
+    renameOffline: string;
+    renameWhileMoving: string;
     deletingConversation: string;
     /** The delete waits for the messages of the conversation that are on their way to this computer. */
     deletingConversationWaits: string;

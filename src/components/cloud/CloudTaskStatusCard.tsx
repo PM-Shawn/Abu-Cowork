@@ -1,22 +1,17 @@
-import { useRef, useState, useSyncExternalStore, type Ref } from 'react';
+import { useState, type Ref } from 'react';
 import { deviceToolLabel } from '@/utils/toolLabels';
 import { format, useI18n } from '@/i18n';
 import { Button } from '@/components/ds/button';
-import { AppIcons } from '@/components/ds/icons';
 import { InlineMessage } from '@/components/ds/inline-message';
-import RunErrorDetails from '@/components/chat/RunErrorDetails';
 import type { ArrivedQuestion } from '@/components/chat/UserQuestionDock';
 import CloudTaskWait, { type ComposerAnswer } from './CloudTaskWait';
 import TakeoverButton from './TakeoverButton';
 import { cloudConnection } from '@/core/cloud/connection';
 import { isTakeoverWaitingFor } from '@/core/cloud/takeover';
-import { runFailureText } from '@/core/cloud/runFailure';
 import { cloudRunStatusLabel, pickAndWriteBackMissingFolder } from '@/core/cloud/cloudTaskRuntime';
 import { useCloudConversationState } from '@/hooks/useConversationMove';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
-import type { UpstreamErrorDetails } from '@/types';
-
 function RunState({ conversation, onArrivedWithoutFocus, composerAnswerRef }: {
   composerAnswerRef?: Ref<ComposerAnswer>;
   conversation: CloudConversationState;
@@ -61,51 +56,6 @@ function RunState({ conversation, onArrivedWithoutFocus, composerAnswerRef }: {
     ) : null;
   }
   return null;
-}
-
-/** A run of the cloud that failed, below its message, with 「重试」. */
-export function CloudTaskFailure({ conversationId, details, retryPending, onRetry }: {
-  conversationId: string;
-  /** What the model service answered when the message's run failed. */
-  details?: UpstreamErrorDetails;
-  retryPending?: boolean;
-  onRetry: () => void | Promise<boolean | void>;
-}) {
-  const { t } = useI18n();
-  const conversation = useCloudConversationState(conversationId);
-  const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
-  const [retrying, setRetrying] = useState(false);
-  const retryingRef = useRef(false);
-  const retry = async () => {
-    if (retryingRef.current || retryPending || cloudConnection.getSnapshot() !== snapshot) return;
-    retryingRef.current = true;
-    setRetrying(true);
-    try {
-      await onRetry();
-    } finally {
-      retryingRef.current = false;
-      setRetrying(false);
-    }
-  };
-
-  if (conversation?.status !== 'failed') return null;
-  const reason = conversation.reason && runFailureText(conversation.reason);
-  return (
-    <div className="max-w-2xl">
-      <InlineMessage tone="danger" action={(
-        <Button variant="secondary" size="sm" icon={AppIcons.retry} busy={retrying || retryPending}
-          onClick={() => void retry()}>
-          {t.chat.runRetry}
-        </Button>
-      )}>
-        <div className="flex flex-col gap-1">
-          <span>{t.chat.runFailed}</span>
-          {reason && <p className="break-words text-ui-sm text-label-secondary">{reason}</p>}
-          {details && <RunErrorDetails details={details} />}
-        </div>
-      </InlineMessage>
-    </div>
-  );
 }
 
 export default function CloudTaskStatus({ conversationId, onArrivedWithoutFocus, composerAnswerRef }: {

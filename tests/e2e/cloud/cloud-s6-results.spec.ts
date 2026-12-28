@@ -48,7 +48,12 @@ const SCRIPTS: Record<string, CloudStep[]> = {
     { tool: 'run_command', input: { command: "printf '方案第二版\\n' > 方案.md" } },
     { tool: 'write_file', input: { path: '小结.md', content: '这周的小结\n' } },
     { tool: 'run_command', input: { command: 'rm 旧稿.md' } },
+    { tool: 'present_files', input: { files: [{ path: '/workspace/小结.md' }] } },
     { reply: '方案改好了。' },
+  ],
+  加上标记: [
+    { tool: 'edit_file', input: { path: '校对.txt', old_content: '原稿', new_content: '原稿（已核对）' } },
+    { reply: '核对完成。' },
   ],
   等一下再改: [
     { tool: 'run_command', input: { command: 'sleep 12' } },
@@ -67,6 +72,7 @@ const SCRIPTS: Record<string, CloudStep[]> = {
   ],
   写一份结果: [
     { tool: 'write_file', input: { path: 'result.md', content: '云端的结果\n' } },
+    { tool: 'present_files', input: { files: [{ path: '/workspace/result.md' }] } },
     { reply: '结果写好了。' },
   ],
 };
@@ -76,9 +82,9 @@ let dataRoot: ElectronDataRoot | undefined;
 let server: CloudServer | undefined;
 let mock: OpenAiMock | undefined;
 
-async function prepare(): Promise<Page> {
+async function prepare(model = cloudTaskModel(SCRIPTS)): Promise<Page> {
   dataRoot = createElectronDataRoot();
-  mock = await startOpenAiMock(cloudTaskModel(SCRIPTS));
+  mock = await startOpenAiMock(model);
   server = new CloudServer(dataRoot.rootDir, { port: PORT });
   await server.start();
   const opened = await openAbu(dataRoot);
@@ -145,7 +151,12 @@ test.describe('S6 结果回到电脑', () => {
     expect(read(folder, '方案.md')).toBe('方案第二版\n');
     expect(read(folder, '小结.md')).toBe('这周的小结\n');
     expect(fs.existsSync(path.join(folder, '旧稿.md'))).toBe(false);
+    // The file the reply presented is open beside the chat, and the task summary lists what changed.
+    await expect(page.getByText('这周的小结')).toBeVisible({ timeout: TASK_TIMEOUT });
     await saveEvidence(page, 's6-write-back');
+    await page.getByRole('tab', { name: '任务摘要' }).click();
+    const changed = page.getByRole('region', { name: '改过的文件', exact: true });
+    for (const name of ['方案.md', '小结.md', '旧稿.md']) await expect(changed.getByText(name)).toBeVisible();
 
     await card.getByRole('button', { name: '撤销', exact: true }).click();
     const question = page.getByRole('alertdialog', { name: '撤销这一轮的文件改动？' });
@@ -154,6 +165,34 @@ test.describe('S6 结果回到电脑', () => {
     expect(read(folder, '方案.md')).toBe('方案第一版\n');
     expect(read(folder, '旧稿.md')).toBe('旧的稿子\n');
     expect(fs.existsSync(path.join(folder, '小结.md'))).toBe(false);
+  });
+
+  test('S6 Given the model failed after the task had changed a file, When he retries, Then he is asked about the file, it goes back first, and one message with one change is left', async () => {
+    let failures = 1;
+    const page = await prepare(cloudTaskModel(SCRIPTS).map(answer => (request) => {
+      const plan = answer(request);
+      return plan.kind === 'complete' && plan.responseText === '核对完成。' && failures-- > 0
+        ? { kind: 'http-error', status: 400, body: { error: { message: 'Rejected' } } } : plan;
+    }));
+    const folder = makeFolder(dataRoot!.rootDir, '校对', { '校对.txt': '原稿' });
+    await sendWithFolder(page, folder, '加上标记');
+    const transcript = page.locator('[data-chat-scroll-content]');
+    await expect(transcript.getByText('发送失败')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await eventually(() => read(folder, '校对.txt') === '原稿（已核对）', 'the change reaches the folder', TASK_TIMEOUT);
+
+    const retry = transcript.getByRole('button', { name: '重试', exact: true });
+    await expect(retry).toBeEnabled({ timeout: TASK_TIMEOUT });
+    await retry.click();
+    const question = page.getByTestId('redo-turn-dialog');
+    await expect(question).toContainText('校对.txt', { timeout: TASK_TIMEOUT });
+    await saveEvidence(page, 's6-retry-question');
+    await pressWhenSettled(question.getByRole('button', { name: '重试', exact: true }));
+
+    await expect(transcript.getByText('核对完成。', { exact: true })).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(writeBackCard(page)).toHaveCount(1, { timeout: TASK_TIMEOUT });
+    await expect(transcript.getByText('发送失败')).toHaveCount(0);
+    await expect(transcript.getByText('加上标记', { exact: true })).toHaveCount(1);
+    expect(read(folder, '校对.txt')).toBe('原稿（已核对）');
   });
 
   test('S6 Given he changed files on this computer after the upload, Then his files stay, the cloud versions go beside them as 「（云端）」 and 「（云端 2）」, and a file the task deleted that he changed is kept', async () => {
@@ -242,8 +281,13 @@ test.describe('S6 结果回到电脑', () => {
 
     const results = cloudReplyFiles(page);
     await expect(results.getByTitle('result.md', { exact: true })).toBeVisible({ timeout: TASK_TIMEOUT });
+    // The presented file opens by itself, and again from its card.
+    const kept = page.getByText('这是云端任务做好的文件，保存到电脑后可以修改');
+    await expect(kept).toBeVisible({ timeout: TASK_TIMEOUT });
+    await page.getByRole('button', { name: '关闭 result.md', exact: true }).click();
+    await expect(kept).toBeHidden();
     await results.getByTitle('点击预览', { exact: true }).click();
-    await expect(page.getByText('这是云端任务做好的文件，保存到电脑后可以修改')).toBeVisible();
+    await expect(kept).toBeVisible();
     await expect(page.getByText('云端的结果').last()).toBeVisible();
     await saveEvidence(page, 's6-reply-files');
     const target = makeFolder(dataRoot!.rootDir, '下载', {});

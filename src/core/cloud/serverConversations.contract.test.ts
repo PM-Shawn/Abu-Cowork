@@ -20,13 +20,14 @@ it('reads the optional confirmation only on the marked call', async () => {
   expect(methods['conversations.read'].result.safeParse(invalid).success).toBe(false);
 });
 
-// The desktop reads the v1 conversation list the server writes: the conversations the server
-// started are the cloud ones with no origin, and a changed revision says to read one again.
+// The desktop `device-1` reads the v1 conversation list the server writes: the cloud conversations
+// it sent name it as their origin, the ones the server started have none, and a changed revision
+// says to read one again.
 
 const env = vi.hoisted(() => ({ call: vi.fn(), index: {} as Record<string, unknown> }));
 vi.mock('./connection', () => ({ cloudConnection: {
   on: () => ({ call: env.call }),
-  getSnapshot: () => ({ status: 'connected', server: { deviceId: 'office', serverId: 'server' }, dataEpoch: 'epoch-1' }),
+  getSnapshot: () => ({ status: 'connected', server: { deviceId: 'device-1', serverId: 'server' }, dataEpoch: 'epoch-1' }),
   connectionClock: () => ({ hello: { dataEpoch: 'epoch-1' }, correction: 0 }),
 } }));
 vi.mock('@/core/session/conversationStorage', async importOriginal => ({

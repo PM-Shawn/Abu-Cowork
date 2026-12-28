@@ -6,7 +6,7 @@
  * environments use Docker with the runc runtime (Docker Desktop on macOS) and the image
  * `abu-task:e2e` (tests/e2e/cloud/task-image.Dockerfile), stdio connectors run in
  * `abu-connector:e2e` (tests/e2e/cloud/connector-image.Dockerfile), and the desktop pairs through
- * 「使用自己的地址」. The worker runs on this computer, so it reaches the loopback model of a spec.
+ * the address of the server. The worker runs on this computer, so it reaches the loopback model of a spec.
  *
  * The daemon reads these variables (server/src/daemon/main.ts, server/src/env/select.ts):
  * ABU_DATA_DIR, ABU_ADMIN_SOCKET, ABU_PORT, ABU_ENV_IMAGE_VERSION, ABU_RESOURCE_DIR,
@@ -337,14 +337,13 @@ export async function closeSettings(page: Page): Promise<void> {
 }
 
 /**
- * Pairs through 「设置 → 云端 → 连接服务器」 with 「使用自己的地址」 and returns the dialog,
+ * Pairs through 「设置 → 云端 → 连接服务器」 with the address of the server and returns the dialog,
  * which shows 「要带到云端的东西」 once this computer is connected.
  */
 export async function pairWithOwnAddress(page: Page, server: CloudServer, code = server.currentCode()): Promise<Locator> {
   await openCloudSettings(page);
   await page.getByRole('button', { name: '连接服务器' }).click();
   const dialog = page.getByTestId('cloud-connect-page');
-  await expect(dialog.getByRole('switch', { name: '使用自己的地址' })).toBeChecked();
   await dialog.getByLabel('地址', { exact: true }).fill(`127.0.0.1:${server.port}`);
   await dialog.getByLabel('配对码', { exact: true }).fill(code);
   await dialog.getByRole('button', { name: '连接' }).click();

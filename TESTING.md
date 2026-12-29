@@ -375,7 +375,7 @@ describe('module name', () => {
 The required `check` job in `.github/workflows/ci.yml` requires success from `leak-guard`,
 `lint`, `typecheck`, `test`, `build` and `cloud-model`. The `lint` job runs `npm run check:chromium-projects`
 as a separate step. Both frontend gates in `electron-build.yml` also run the check.
-The `cloud-model` job runs `npm run check:cloud-model` (§4).
+The `cloud-model` job runs `npm run check:cloud-model` (§4), divided among six runners.
 The `test` job installs Chromium, builds the connection module of `link-native/` and runs both
 Vitest projects with `npm run test:coverage`. It checks changed-line coverage, runs
 `npm run test:infra` and `npm run electron:host-ui-test`, checks the inventory with

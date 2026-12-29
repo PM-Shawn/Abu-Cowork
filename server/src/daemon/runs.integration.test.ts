@@ -875,7 +875,8 @@ describe('RunService', () => {
     expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: reason });
     const records = (fixture.store.db.prepare("SELECT record FROM background_jobs WHERE conversation_id = 'a'").all() as Array<{ record: string }>)
       .map(row => JSON.parse(row.record) as Record<string, unknown>);
-    expect(records).toEqual([expect.objectContaining({ toolUseId: expect.stringMatching(/^abu_[a-f0-9]{36}$/), status: 'interrupted', interrupted: true, done: true, output: 'BG_MARKER\n' })]);
+    // Some shells add a line of their own about the command that was ended.
+    expect(records).toEqual([expect.objectContaining({ toolUseId: expect.stringMatching(/^abu_[a-f0-9]{36}$/), status: 'interrupted', interrupted: true, done: true, output: expect.stringMatching(/^BG_MARKER\n(Terminated\n)?$/) })]);
     await expectEnvironmentRemoved(fixture, 'a');
     expect(execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').map(line => line.trim())).not.toContain('sleep 6029');
   }, 60_000);

@@ -50,8 +50,11 @@ test('Chromium project checks block CI and local verify', () => {
 test('the cloud model search blocks check and local verify', () => {
   const command = 'npm run check:cloud-model';
   assert.ok(packageScripts['verify:full'].split(' && ').includes(command));
-  assert.match(requiredCheckStep('Cloud conversation model search', 'cloud-model'), /^\s+run: npm run check:cloud-model$/m);
   const job = YAML.parse(ci).jobs['cloud-model'];
+  const { shard } = job.strategy.matrix;
+  assert.deepEqual(shard, shard.map((_, index) => index + 1), 'every part of the search must run');
+  assert.ok(requiredCheckStep('Cloud conversation model search', 'cloud-model')
+    .includes(`run: npm run check:cloud-model -- --shard=\${{ matrix.shard }}/${shard.length}\n`));
   assert.equal(job.needs, undefined, 'cloud-model must run independently');
   assert.equal(job['continue-on-error'], undefined, 'cloud-model must remain blocking');
   // The default Vitest run leaves the searches to this job.

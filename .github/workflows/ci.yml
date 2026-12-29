@@ -255,10 +255,15 @@ jobs:
 
   # The exhaustive searches of the cloud conversation model (`npm run check:cloud-model`): every state the
   # rules reach within the search depth is checked. They are kept out of `npm test` for their time and block
-  # through the `check` facade like the other gate jobs.
+  # through the `check` facade like the other gate jobs. A file takes about 70 s on a runner, so the 200 files
+  # are divided among six.
   cloud-model:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     permissions:
       contents: read
     steps:
@@ -274,7 +279,7 @@ jobs:
 
       - name: Cloud conversation model search
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: npm run check:cloud-model
+        run: npm run check:cloud-model -- --shard=${{ matrix.shard }}/6
 
   # Facade carrying the required check context `check`. Branch protection on
   # dev requires this exact name, so the parallel jobs above deliberately do
@@ -330,6 +335,8 @@ jobs:
         run: |
           npm ci
           (cd abu-browser-bridge && npm ci)
+      - name: Fetch the Electron program
+        run: node node_modules/electron/install.js
       - name: Set quarantine SLA as-of date
         shell: bash
         run: echo "QUARANTINE_ASOF=$(date -u +%F)" >> "$GITHUB_ENV"

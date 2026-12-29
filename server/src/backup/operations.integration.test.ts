@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -219,7 +219,9 @@ it('streams a backup larger than 16 MiB to the computer and removes it from the 
     expect(await link.read()).toMatchObject({ result: { ok: true } });
     expect(existsSync(archive)).toBe(false);
     expect(store.db.prepare('SELECT COUNT(*) AS n FROM backups').get()?.n).toBe(0);
-    expect(store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes).toBe(0);
+    // Only the empty folder itself is left.
+    expect(store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes)
+      .toBe(statSync(join(store.dataDir, 'backups/staging')).blocks * 512);
     link.send('backup.download', { id: offer.id });
     expect((await link.read()).error.code).toBe(-32004);
   } finally { await link.close(); dispose(); }

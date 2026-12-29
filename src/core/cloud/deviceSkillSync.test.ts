@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { publishPluginActivation, type PluginActivation } from '@/core/plugin/activationPolicy';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { boundRequests } from '@/test/cloudRequests';
+import { joinPath } from '@/utils/pathUtils';
 import type { CloudConnection } from './connection';
 import { installDeviceSkillSync, readDeviceSkillFolders, type DeviceSkillFolder } from './deviceSkillSync';
 
@@ -42,7 +43,7 @@ function writeSkill(directory: string, name: string): string {
   const file = join(home, directory, 'SKILL.md');
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, `---\nname: ${name}\ndescription: ${name}\n---\nBody\n`);
-  return join(home, directory);
+  return joinPath(home, directory);
 }
 
 /** Installed plugins, with the skills in the `skills` folder of each package. */
@@ -53,7 +54,7 @@ function installPlugins(...plugins: { marketplace: string; name: string; enabled
     contributed: { skills: [], agents: [], mcpServers: [] },
   }))));
   publishPluginActivation(Object.fromEntries(plugins.map(({ marketplace, name, enabled }) => [`${name}@${marketplace}`, {
-    enabled, root: join(home, '.abu/plugin-packages', marketplace, name, '1.0.0'), skillDirs: [], legacySkills: true, agentFiles: [], mcpServers: [],
+    enabled, root: joinPath(home,'.abu/plugin-packages', marketplace, name, '1.0.0'), skillDirs: [], legacySkills: true, agentFiles: [], mcpServers: [],
   } satisfies PluginActivation])), [], true);
 }
 const pluginSkill = (marketplace: string, plugin: string, name: string) =>

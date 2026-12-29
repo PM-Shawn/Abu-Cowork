@@ -405,6 +405,7 @@ describe('a conversation in the cloud', () => {
       const picture = attached('image-edit-source.png');
       const next = message('Make it green', { filePaths: [picture, attached()] });
       const edit = cloudImageEdit(next.messageId, 'a'.repeat(64), { folder: dirname(picture) });
+      edit.attachmentRefs[0].fileRef.originalPath = picture;
       await during(sendFollowUp({ ...next, local: { ...next.local, imageEdit: edit as never } }));
       const offered = await becomes('offered');
       useCloudTaskStore.getState().unlink(localId);

@@ -12,6 +12,7 @@ import { clearAllComposerDrafts, getComposerDraftKey, readComposerDraft, updateC
 import { LINE, newOperation, uuid } from '@/test/cloudOperations';
 import { operationDesk } from '@/test/operationDesk';
 import type { Message } from '@/types';
+import { joinPath } from '@/utils/pathUtils';
 import { invokeCloud } from './bridge';
 import { useHandoffStore } from './handoffStore';
 import type { LocalOffer, OpenCopy } from './operations';
@@ -79,8 +80,8 @@ describe('a copy of what other server data had', () => {
   });
 
   it('holds every message in its order, and says why the last one has no result', async () => {
-    const results = `${desk.home}/conversations/${id}/outputs/table.csv`;
-    await shows([...messages().slice(0, 1), { ...messages()[1], content: `Saved as ${results}` }, messages()[2]], { goal: undefined });
+    const results = (conversationId: string) => joinPath(desk.home, 'conversations', conversationId, 'outputs/table.csv');
+    await shows([...messages().slice(0, 1), { ...messages()[1], content: `Saved as ${results(id)}` }, messages()[2]], { goal: undefined });
     await saveBeforeReplacing(id, RESTORED, { messages: ids().slice(0, 1), inputs: [] });
     const [copy, ...others] = await copies();
     expect(others).toEqual([]);
@@ -88,7 +89,7 @@ describe('a copy of what other server data had', () => {
     for (const field of ['shownFrom', 'savedAs', 'localOnly']) expect(copy).not.toHaveProperty(field);
     const saved = await loadMessages(copy.id, { strictRead: true });
     expect(saved.map(message => message.id)).toEqual(ids());
-    expect(saved[1].content).toBe(`Saved as ${desk.home}/conversations/${copy.id}/outputs/table.csv`);
+    expect(saved[1].content).toBe(`Saved as ${results(copy.id)}`);
     expect(saved[2]).toMatchObject({ runState: 'interrupted', runInterruptCause: 'backupRestored' });
     // The conversation itself is not touched, and remembers its copy.
     expect((await entries())[id]).toMatchObject({ title: 'Notes', readOnly: true, savedAs: copy.id });

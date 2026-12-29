@@ -27,7 +27,8 @@ beforeAll(async () => {
   await buildWorker({ outfile: workerPath });
 }, 60_000);
 
-describe('tasks.compact', () => {
+// Every run starts a real worker process, and a test has up to six of them.
+describe('tasks.compact', { timeout: 30_000 }, () => {
   let fixture: RunFixture;
   let session: FileSession;
   const text = (call: ModelCall) => JSON.stringify(call.messages);

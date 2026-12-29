@@ -137,11 +137,13 @@ describe('files a rerun in the cloud gives back in the folder of this computer',
     await copies.keep({ ...turn, root, absolute: at('a.md'), after: holding('second') });
     await fs.writeFile(at('a.md'), 'second');
     const turns = [{ loopId: 'l', undone: false, writeBack: true }];
-    await expect(copies.restoreTurns({ conversationId: 'c', path: at('b.md'), turns })).rejects.toMatchObject({ code: 'invalid' });
-    await expect(copies.restoreTurns({ conversationId: 'c', path: at('a.md'), turns: [{ loopId: 'x', undone: false, writeBack: false, start: absent, end: holding('second') }] }))
+    // A turn names its files with '/' separators on every system.
+    const recorded = (name: string) => at(name).split(path.sep).join('/');
+    await expect(copies.restoreTurns({ conversationId: 'c', path: recorded('b.md'), turns })).rejects.toMatchObject({ code: 'invalid' });
+    await expect(copies.restoreTurns({ conversationId: 'c', path: recorded('a.md'), turns: [{ loopId: 'x', undone: false, writeBack: false, start: absent, end: holding('second') }] }))
       .rejects.toMatchObject({ code: 'invalid' });
-    await expect(copies.inspect({ ...turn, path: at('a.md') })).resolves.toEqual({ ...holding('second'), beforeKept: true });
-    await expect(copies.restoreTurns({ conversationId: 'c', path: at('a.md'), turns })).resolves.toBe('done');
+    await expect(copies.inspect({ ...turn, path: recorded('a.md') })).resolves.toEqual({ ...holding('second'), beforeKept: true });
+    await expect(copies.restoreTurns({ conversationId: 'c', path: recorded('a.md'), turns })).resolves.toBe('done');
     expect(await fs.readFile(at('a.md'), 'utf8')).toBe('first');
   });
 });

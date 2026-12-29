@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Decrypter, Encrypter, generateX25519Identity, identityToRecipient } from 'age-encryption';
 import * as tar from 'tar';
@@ -956,7 +956,9 @@ it('removes a manual backup the computer never saved a day after its archive was
   pruneManualBackups(s.store, transfers);
   expect(existsSync(manual.path)).toBe(false);
   expect(s.store.db.prepare("SELECT id FROM backups WHERE kind='manual'").all()).toEqual([]);
-  expect(s.store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes).toBe(0);
+  // Only the empty folder itself is left.
+  expect(s.store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes)
+    .toBe(statSync(dirname(manual.path)).blocks * 512);
   expect(existsSync(auto.path)).toBe(true);
 });
 

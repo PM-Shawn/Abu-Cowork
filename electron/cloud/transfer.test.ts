@@ -923,8 +923,8 @@ describe('cloud transfer host checks', () => {
       expect(openedStreams).toBe(0);
 
       // Replacing with a new regular file (different inode, identical bytes) must also fail with sourceChanged.
-      await fs.rm(inside);
-      await fs.writeFile(inside, data);
+      // `outside` has existed since before the scan, so its inode is not the one the scanned file gave back.
+      await fs.rename(outside, inside);
       await expect(bulkHost.dispatch('upload.chunk', {
         clientRequestId: prepared.clientRequestId,
         chunkSha256: prepared.scan!.files[0].chunks[0],
@@ -1278,7 +1278,8 @@ describe('cloud transfer host checks', () => {
     describe('when the files cannot be kept', () => {
       afterEach(() => { vi.restoreAllMocks(); });
 
-      it('removes staged attachments and preserves the upload record validation error', async () => {
+      // Windows gives a file no time before 1970.
+      it.skipIf(process.platform === 'win32')('removes staged attachments and preserves the upload record validation error', async () => {
         const source = path.join(dataDir, 'report.txt');
         await fs.writeFile(source, 'sample');
         await fs.utimes(source, new Date(1000), new Date(-10000));

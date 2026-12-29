@@ -47,7 +47,7 @@ describe('the skills this computer sends to its server', () => {
     const list = await skills.list([shared('notes')]);
     expect(list).toEqual([{ source: 'standard', name: 'notes', files: [
       { path: 'SKILL.md', sha256: digest('manifest'), size: 8, executable: false },
-      { path: 'bin/run.sh', sha256: digest('run'), size: 3, executable: true },
+      { path: 'bin/run.sh', sha256: digest('run'), size: 3, executable: process.platform !== 'win32' },
     ] }]);
     expect(deviceSkillList.parse(list)).toEqual(list);
     expect(warn).not.toHaveBeenCalled();

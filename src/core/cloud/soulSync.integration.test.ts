@@ -17,6 +17,7 @@ import { TransferRegistry } from '../../../server/src/link/transfers';
 import { registerDevice } from '../../../server/src/store/devices';
 import { testStore } from '../../../server/src/testing/fixtures';
 import { boundRequests } from '@/test/cloudRequests';
+import { joinPath, normalizeSeparators } from '@/utils/pathUtils';
 import type { CloudConnection } from './connection';
 import { confirmMigration, installDesktopLibrarySync } from './migrationManifest';
 
@@ -164,7 +165,9 @@ it('disables the experts of a plugin on the server while the plugin is switched 
   await agentRegistry.discoverAgents();
   const before = usePluginStore.getState();
   const plugin = (enabled: boolean) => usePluginStore.setState({ activationReady: true, activationByKey: {
-    'office@market': { enabled, root: join(fixture.dir.path, 'office'), skillDirs: [], legacySkills: false, agentFiles: [file], mcpServers: [] },
+    'office@market': {
+      enabled, root: joinPath(fixture.dir.path, 'office'), skillDirs: [], legacySkills: false, agentFiles: [normalizeSeparators(file)], mcpServers: [],
+    },
   } });
   plugin(true);
   const { call } = await pair([]);

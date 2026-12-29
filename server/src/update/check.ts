@@ -1,10 +1,11 @@
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID, verify, type KeyObject } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, readlink, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, chown, copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, rename, rm, writeFile } from 'node:fs/promises';
 import { createReadStream, existsSync } from 'node:fs';
 import { totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
 import { z } from 'zod';
-import { extract } from 'tar';
 import gt from 'semver/functions/gt.js';
 import { methods } from '@abu/protocol';
 import type { EventLog } from '../link/events';
@@ -17,6 +18,8 @@ import { spawnWorker } from '../daemon/workerProcess';
 import { environmentLimits } from '../env/driver';
 import { selectProbeDriver } from '../env/select';
 import { syncFile, waitingForTasks } from './install';
+
+const run = promisify(execFile);
 
 const releaseId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$/u);
 const fileName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/u);
@@ -258,9 +261,23 @@ export async function installVerifiedRelease(input: {
         const archive = await stageArtifact(stage, input.base, manifest, name, input.get);
         const cwd = program ? join(stage, 'program') : join(imageStage, kind + '-rootfs');
         await mkdir(cwd, { mode: 0o755 });
-        await extract({ file: archive, cwd, zstd: true, strict: true, preserveOwner: !program && process.getuid?.() === 0 });
+        // A root file system has absolute links, owners and special mode bits. The system's tar keeps
+        // them all, so an update installs the same files as the install command.
+        await run('/usr/bin/tar', ['--zstd', '-xf', archive, program ? '--no-same-owner' : '--numeric-owner', '-C', cwd]);
+        if (!program) {
+          // The entries belong to the task user, and the directories that hold them to root.
+          if (process.getuid?.() === 0) await chown(cwd, 0, 0);
+          await chmod(cwd, 0o755);
+        }
         await rm(archive);
       }
+      // abu-envctl starts the environments of an image with this copy, which only root can change.
+      const source = join(imageStage, 'task-rootfs/usr/local/bin/envd');
+      if (!(await lstat(source)).isFile()) throw new Error('The task image has no envd program');
+      const envd = join(imageStage, 'envd');
+      await copyFile(source, envd);
+      if ((await readFile(envd)).toString('latin1', 0, 4) !== '\x7fELF') throw new Error('The envd of the task image is no Linux program');
+      await chmod(envd, 0o755);
       const program = join(stage, 'program');
       await writeFile(join(program, 'image.env'), 'ABU_ENV_IMAGE_VERSION=' + manifest.imageVersion + '\n', { mode: 0o644, flush: true });
       await chmod(imageStage, 0o755);

@@ -131,7 +131,9 @@ check_gvisor() {
 check_envctl_protocol() {
   server_dir=$1
   if [ ! -d "$server_dir" ]; then server_dir=$work/program; fi
-  [ -f "$2/abu-envctl" ] && [ ! -L "$2/abu-envctl" ] && [ -x "$2/abu-envctl" ] || fail '安装包缺少可执行的 abu-envctl，安装已停止'
+  if [ ! -f "$2/abu-envctl" ] || [ -L "$2/abu-envctl" ] || [ ! -x "$2/abu-envctl" ]; then
+    fail '安装包缺少可执行的 abu-envctl，安装已停止'
+  fi
   jq -en --slurpfile manifest "$work/latest.json" \
     --slurpfile server "$server_dir/supervisor/envctl-protocol.json" \
     --slurpfile tools "$2/envctl-protocol.json" '
@@ -316,7 +318,9 @@ print_pairing() {
 cleanup_install() {
   for dir in "${staged_images:-}" "${staged_version:-}" "${staged_tools:-}" "${legacy:-}" "${created_image_dir:-}" "${created_version_dir:-}"; do
     # A tool directory becomes permanent as soon as the link `$1` switches to it. A signal may
-    # arrive between publishing the link and clearing the variable.
+    # arrive between publishing the link and clearing the variable. dash, bash and the sh of
+    # macOS all have -ef.
+    # shellcheck disable=SC3013
     if [ -n "$dir" ] && [ ! -L "$dir" ] && [ -d "$dir" ] && [ ! "$dir" -ef "$1" ]; then
       rm -r "$dir"
     fi
@@ -340,8 +344,8 @@ PYTHON
 }
 
 prepare_work() {
-  staged_images= staged_version= staged_tools= legacy=
-  created_image_dir= created_version_dir= created_envd= created_dirs=
+  staged_images='' staged_version='' staged_tools='' legacy=''
+  created_image_dir='' created_version_dir='' created_envd='' created_dirs=''
   work=$(mktemp -d "$1/abu-install.XXXXXXXX")
   created_dirs="$work/created-dirs"
   trap 'cleanup_install /opt/abu/installed-tools' EXIT
@@ -484,6 +488,8 @@ install_linux() {
     switch_link "$old_dir" /opt/abu/previous
     switch_link "$(readlink /opt/abu/installed-tools)" /opt/abu/previous-tools
     switch_link "$version_dir" /opt/abu/install-trial
+    # The inner shell expands its own variable.
+    # shellcheck disable=SC2016
     runuser -u abu -- sh -ec 'marker=$(mktemp /var/lib/abu/update/.pending.XXXXXXXX); mv -Tf "$marker" /var/lib/abu/update/pending'
   fi
   trial=no
@@ -491,7 +497,7 @@ install_linux() {
   switch_link "$staged_tools" /opt/abu/installed-tools
   staged_tools=
   switch_link "$version_dir" /opt/abu/current
-  created_image_dir= created_version_dir= created_envd= created_dirs=
+  created_image_dir='' created_version_dir='' created_envd='' created_dirs=''
   systemctl enable --now abu-update.socket abu-update-prune.timer
   switch_link /opt/abu/current/bin/abu /usr/local/bin/abu
   if ! start_services; then
@@ -588,7 +594,7 @@ prepare_lima_tree() {
 }
 
 install_macos() {
-  [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] || fail '请以 macOS 登录用户运行安装命令'
+  if [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = root ]; then fail '请以 macOS 登录用户运行安装命令'; fi
   user_home=$(dscl . -read "/Users/$SUDO_USER" NFSHomeDirectory | awk '{$1=""; sub(/^ /,""); print}')
   lima_as_user() { sudo -H -u "$SUDO_USER" env "LIMA_HOME=$user_home/.lima" LIMA_SSH_PORT_FORWARDER=false /opt/abu/lima/bin/limactl "$@"; }
   download "lima-darwin-$arch.tar.gz"

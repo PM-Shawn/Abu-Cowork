@@ -1,8 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { create } from 'tar';
 import { testDir, testStore } from '../testing/fixtures';
 import { createEventLog } from '../link/events';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
@@ -224,17 +226,15 @@ it.each(['mobile', 'web'] as const)('refuses update methods from a paired %s dev
   } finally { dispose(); }
 });
 
-it('installs the signed program and both images without changing the installed supervisor or root helpers', async () => {
-  const dir = testDir();
-  try {
-    const install = join(dir.path, 'opt');
-    const images = join(dir.path, 'images');
-    const source = join(dir.path, 'source');
-    for (const path of [source, images, join(install, 'versions'), join(install, 'bin')]) mkdirSync(path, { recursive: true });
-    for (const name of ['abu-supervisor.mjs','abu-envctl','runsc']) writeFileSync(join(install, 'bin', name), 'installed');
-    writeFileSync(join(source, 'content'), 'release data');
-    const archive = join(dir.path, 'release.tar.zst');
-    await create({ file: archive, cwd: source, zstd: true }, ['content']);
+/** An installation, and a signed release whose three archives hold the directory `source`. */
+function releaseOf(root: string) {
+  const install = join(root, 'opt');
+  const images = join(root, 'images');
+  const source = join(root, 'source');
+  for (const path of [join(source, 'usr/local/bin'), images, join(install, 'versions'), join(install, 'bin')]) mkdirSync(path, { recursive: true });
+  const installRelease = () => {
+    const archive = join(root, 'release.tar.zst');
+    execFileSync('/usr/bin/tar', ['--zstd', '-cf', archive, '-C', source, '.']);
     const contents = readFileSync(archive);
     const files = Object.fromEntries(['server', 'task', 'connector'].map(kind => [
       `abu-${kind}-1.3.0-linux-x64${kind === 'server' ? '' : '-rootfs'}.tar.zst`,
@@ -243,15 +243,53 @@ it('installs the signed program and both images without changing the installed s
     const manifest = Buffer.from(JSON.stringify({ version: '1.3.0', imageVersion: 'v1-d3-d0', issuedAt: '2026-12-01T00:00:00.000Z', envctlProtocol: 3, files }));
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
     const signature = sign(null, manifest, privateKey);
-    const installRelease = () => installVerifiedRelease({
+    return installVerifiedRelease({
       install, images, base: new URL('https://release.example/'), publicKey, version: '1.3.0', architecture: 'x64', installedEnvctlProtocol: 3,
       get: async url => new Response(url.pathname.endsWith('.sig') ? signature : url.pathname.endsWith('.json') ? manifest : contents),
     });
+  };
+  return { install, images, source, installRelease };
+}
+
+it.skipIf(process.platform === 'win32').each([
+  ['has no envd program', (envd: string) => { symlinkSync('/etc/hosts', envd); }],
+  ['is no Linux program', (envd: string) => { writeFileSync(envd, '#!/bin/sh'); }],
+])('installs nothing of a release whose task image %s', async (message, write) => {
+  const dir = testDir();
+  try {
+    const { install, images, source, installRelease } = releaseOf(dir.path);
+    write(join(source, 'usr/local/bin/envd'));
+    await expect(installRelease()).rejects.toThrow(message);
+    expect(readdirSync(images)).toEqual([]);
+    expect(readdirSync(join(install, 'versions'))).toEqual([]);
+  } finally { dir.remove(); }
+});
+
+it.skipIf(process.platform === 'win32')('installs the signed program and both images without changing the installed supervisor or root helpers', async () => {
+  const dir = testDir();
+  try {
+    const { install, images, source, installRelease } = releaseOf(dir.path);
+    for (const name of ['abu-supervisor.mjs','abu-envctl','runsc']) writeFileSync(join(install, 'bin', name), 'installed');
+    // What a root file system of the published images holds: absolute links and a sticky directory.
+    mkdirSync(join(source, 'var'));
+    writeFileSync(join(source, 'content'), 'release data');
+    writeFileSync(join(source, 'usr/local/bin/envd'), '\x7fELF');
+    symlinkSync('/run', join(source, 'var/run'));
+    mkdirSync(join(source, 'var/tmp'));
+    chmodSync(join(source, 'var/tmp'), 0o1777);
+    chmodSync(source, 0o700);
     await installRelease();
     await installRelease();
     for (const directory of [join(install, 'versions/1.3.0'), join(images, 'v1-d3-d0/task-rootfs'), join(images, 'v1-d3-d0/connector-rootfs')]) {
       expect(readFileSync(join(directory, 'content'), 'utf8')).toBe('release data');
+      expect(readlinkSync(join(directory, 'var/run'))).toBe('/run');
     }
+    // abu-envctl refuses an image without this program, and a root file system others can change.
+    const image = join(images, 'v1-d3-d0');
+    expect(readdirSync(image).sort()).toEqual(['connector-rootfs', 'envd', 'task-rootfs']);
+    expect(readFileSync(join(image, 'envd'), 'utf8')).toBe('\x7fELF');
+    expect(statSync(join(image, 'envd')).mode & 0o7777).toBe(0o755);
+    expect(statSync(join(image, 'task-rootfs')).mode & 0o7777).toBe(0o755);
     for (const name of ['abu-supervisor.mjs','abu-envctl','runsc']) expect(readFileSync(join(install, 'bin', name), 'utf8')).toBe('installed');
     writeFileSync(join(install, 'versions/1.3.0/content'), 'changed data');
     await expect(installRelease()).rejects.toThrow(/SHA-256/);

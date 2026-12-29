@@ -8,10 +8,11 @@ import { installAndActivate, installedEnvctlProtocol } from './host';
 
 async function signedRelease(root: string, envctlProtocol: number) {
   const source = join(root, 'source');
-  mkdirSync(source, { recursive: true });
+  mkdirSync(join(source, 'usr/local/bin'), { recursive: true });
   writeFileSync(join(source, 'content'), 'release data');
+  writeFileSync(join(source, 'usr/local/bin/envd'), '\x7fELF');
   const archive = join(root, 'release.tar.zst');
-  await create({ file: archive, cwd: source, zstd: true }, ['content']);
+  await create({ file: archive, cwd: source, zstd: true }, ['content', 'usr']);
   const contents = readFileSync(archive);
   const files = Object.fromEntries(['server', 'task', 'connector'].map(kind => [
     `abu-${kind}-1.3.0-linux-x64${kind === 'server' ? '' : '-rootfs'}.tar.zst`,
@@ -54,7 +55,7 @@ it.each([[undefined, 3], [1, 3], [2, 3], [2, 2], [3, 2], [3, 1], [3, 4]] as cons
     } finally { dir.remove(); }
   });
 
-it('installs and switches to a release whose envctl protocol the installed abu-envctl speaks', async () => {
+it.skipIf(process.platform === 'win32')('installs and switches to a release whose envctl protocol the installed abu-envctl speaks', async () => {
   for (const installed of [3, 4]) {
     const dir = testDir();
     try {

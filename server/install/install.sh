@@ -223,6 +223,12 @@ for path in dirs:
         sys.exit(f"{path} 是符号链接，安装已停止")
     if os.path.exists(path) and not os.path.isdir(path):
         sys.exit(f"{path} 不是目录，安装已停止")
+# abu-envctl runs as root from this directory and refuses to start when another account can replace its programs.
+install_parent = os.path.dirname(install_dir)
+if os.path.exists(install_parent):
+    meta = os.stat(install_parent)
+    if meta.st_uid != os.geteuid() or (meta.st_mode & 0o022 and not meta.st_mode & 0o1000):
+        sys.exit(f"其他账户可以更改 {install_parent} 里的文件，安装已停止。请先运行 sudo chown root:root {install_parent} 和 sudo chmod 755 {install_parent}，再重新安装")
 envd_path = os.path.join(images_dir, image_version, "envd")
 if os.path.islink(envd_path):
     sys.exit(f"{envd_path} 是符号链接，安装已停止")

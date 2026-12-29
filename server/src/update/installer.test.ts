@@ -255,6 +255,18 @@ describe('安装命令', () => {
     expect(check('home', uid).status).toBe(0);
   });
 
+  it.each([
+    [0o755, true], [0o1777, true], [0o777, false], [0o775, false],
+  ])('refuses before it changes anything when another account can replace the programs: %o', (mode, accepted) => {
+    const root = fixture();
+    mkdirSync(join(root, 'opt'));
+    chmodSync(join(root, 'opt'), mode);
+    const result = shell('check_install_paths "$1/opt/abu/versions" "$1/lib/abu/images" "$1/opt/abu/host-tools" 1.0.0 v1', root);
+    expect(result.status === 0, result.stderr).toBe(accepted);
+    if (!accepted) expect(result.stderr).toContain(`sudo chmod 755 ${join(root, 'opt')}`);
+    expect(readdirSync(root, { recursive: true })).toEqual(['opt']);
+  });
+
   it('requires runsc together with every program of its gvisor-bin directory', () => {
     const release = (tools: string) => spawnSync(process.execPath, ['--input-type=module', '-e',
       `import {checkGvisor} from './scripts/release-server.mjs'; await checkGvisor(process.argv[1])`, tools], { encoding: 'utf8' });

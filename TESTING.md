@@ -376,7 +376,7 @@ The required `check` job in `.github/workflows/ci.yml` requires success from `le
 `lint`, `typecheck`, `test`, `build` and `cloud-model`. The `lint` job runs `npm run check:chromium-projects`
 as a separate step. Both frontend gates in `electron-build.yml` also run the check.
 The `cloud-model` job runs `npm run check:cloud-model` (§4).
-The `test` job installs Chromium and runs both
+The `test` job installs Chromium, builds the connection module of `link-native/` and runs both
 Vitest projects with `npm run test:coverage`. It checks changed-line coverage, runs
 `npm run test:infra` and `npm run electron:host-ui-test`, checks the inventory with
 `npm run test:inventory:check` and validates the official plugin market.
@@ -393,8 +393,10 @@ Vitest projects with `npm run test:coverage`. It checks changed-line coverage, r
   they are skipped there rather than failing the job.
 
 **Advisory jobs** (`continue-on-error: true`, yellow, not blocking):
-- `test-windows` installs Chromium and runs both projects with `npx vitest run` without coverage.
-  It uploads JUnit as the `test-results-windows` artifact.
+- `test-windows` runs `npx vitest run` without coverage and uploads JUnit as the
+  `test-results-windows` artifact. The server runs on Linux, and on Windows inside WSL, so
+  `notOnWindows` in `vitest.config.ts` leaves out the tests that start one and the server's own
+  except those of its Windows installer. A desktop test that starts a real server is added there.
 
 **`audit` job** (fails on its own findings; not a required status check):
 `npm audit --omit=dev --json` in every directory whose lockfile has production packages (the root,

@@ -159,6 +159,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      # The runner image opens /opt to every account; Ubuntu ships it as root:root 755, which the installer requires.
+      - run: sudo chmod 755 /opt
       - uses: actions/download-artifact@v4
         with:
           name: abu-server-release

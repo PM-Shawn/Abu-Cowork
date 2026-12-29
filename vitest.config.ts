@@ -140,6 +140,36 @@ const chromiumTests = [
   'server/src/worker/worker.integration.test.ts',
 ];
 
+// A server runs on Linux, and on Windows inside WSL. Windows runs none of the tests
+// that start one, and none of the server's own but those of its Windows installer.
+export const notOnWindows = [
+  'server/src/!(update)/**',
+  'server/src/update/!(windowsInstaller).test.ts',
+  'electron/cloud/backup.integration.test.ts',
+  'src/components/chat/cloudRedo.contract.test.ts',
+  'src/core/cloud/cloudCopy.integration.test.ts',
+  'src/core/cloud/cloudFollowUp.contract.test.ts',
+  'src/core/cloud/cloudTask.integration.test.ts',
+  'src/core/cloud/cloudTasks.contract.test.ts',
+  'src/core/cloud/conversationDeletion.contract.test.ts',
+  'src/core/cloud/copyRead.contract.test.ts',
+  'src/core/cloud/createTask.contract.test.ts',
+  'src/core/cloud/handoffRestore.integration.test.ts',
+  'src/core/cloud/migrationRetry.integration.test.ts',
+  'src/core/cloud/moveBack.contract.test.ts',
+  'src/core/cloud/moveToCloud.contract.test.ts',
+  'src/core/cloud/operationRounds.contract.test.ts',
+  'src/core/cloud/reclaim.contract.test.ts',
+  'src/core/cloud/serverConversations.integration.test.ts',
+  'src/core/cloud/serverConversations.schedule.integration.test.ts',
+  'src/core/cloud/serverConversations.startup.integration.test.ts',
+  'src/core/cloud/writeBackFolder.integration.test.ts',
+  'src/core/cloud/writeBackPaths.integration.test.ts',
+  'src/core/cloud/writeBackReceipts.integration.test.ts',
+  'src/core/cloud/writeBackUndo.integration.test.ts',
+];
+const leftOut = process.platform === 'win32' ? notOnWindows : [];
+
 // Keep coverage and reporters on the root. Both projects use the same aliases,
 // build constants, environment, setup and timeouts. Vitest removes constants
 // from each define object as it prepares the globals for that project.
@@ -160,7 +190,7 @@ export default {
         test: {
           ...test,
           name: 'general',
-          exclude: [...test.exclude, ...chromiumTests],
+          exclude: [...test.exclude, ...chromiumTests, ...leftOut],
           sequence: { groupOrder: 1 },
         },
       },
@@ -171,6 +201,7 @@ export default {
           ...test,
           name: 'chromium',
           include: chromiumTests,
+          exclude: [...test.exclude, ...leftOut],
           sequence: { groupOrder: 2 },
           fileParallelism: false,
           maxWorkers: 1,

@@ -84,7 +84,7 @@ jobs:
   # full git history (changed-line coverage diffs against the PR base).
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
       pull-requests: write
@@ -107,6 +107,11 @@ jobs:
           (cd abu-browser-bridge && npm ci)
           (cd abu-chrome-extension && npm ci)
 
+      # The package fetches its program when a test first loads it, inside the time of that test.
+      - name: Fetch the Electron program
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: node node_modules/electron/install.js
+
       - name: Set quarantine SLA as-of date
         run: echo "QUARANTINE_ASOF=$(date -u +%F)" >> "$GITHUB_ENV"
 
@@ -115,9 +120,20 @@ jobs:
         working-directory: server
         run: npx --no-install playwright-core install --with-deps chromium chromium-headless-shell
 
+      # Ubuntu 23.10 and later keep unprivileged programs from the namespaces Chromium builds its sandbox with.
+      - name: Let Chromium use its sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Build the connection module
+        id: link
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+          npm run build:cloud-link
+
       - name: Test with coverage
         id: test
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.browsers.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.browsers.outcome == 'success' && steps.link.outcome == 'success' }}
         run: npm run test:coverage
 
       - name: Changed-lines coverage (80%)
@@ -314,9 +330,6 @@ jobs:
         run: |
           npm ci
           (cd abu-browser-bridge && npm ci)
-      - name: Install Chromium for cloud browser integration tests
-        working-directory: server
-        run: npx --no-install playwright-core install chromium chromium-headless-shell
       - name: Set quarantine SLA as-of date
         shell: bash
         run: echo "QUARANTINE_ASOF=$(date -u +%F)" >> "$GITHUB_ENV"

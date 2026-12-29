@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import config, { baseConfig } from '../vitest.config';
+import config, { baseConfig, notOnWindows } from '../vitest.config';
 import { createChromiumDetector, defaultTestFiles } from './chromiumProjects';
 
 const root = resolve(import.meta.dirname, '..');
@@ -102,9 +102,18 @@ describe('Vitest projects', () => {
 
   it('assigns each default test file to exactly one project', () => {
     const files = defaultTestFiles(include, exclude);
+    const leftOut = process.platform === 'win32' ? notOnWindows : [];
     expect([...chromium.test.include].sort()).toEqual(files.filter(file => chromium.test.include.includes(file)));
-    expect(chromium.test.exclude).toEqual(exclude);
+    expect(chromium.test.exclude).toEqual([...exclude, ...leftOut]);
     expect(general.test.include).toEqual(include);
-    expect(general.test.exclude).toEqual([...exclude, ...chromium.test.include]);
+    expect(general.test.exclude).toEqual([...exclude, ...chromium.test.include, ...leftOut]);
+  });
+
+  it('leaves the tests that need a running server out on Windows', () => {
+    const kept = new Set(defaultTestFiles(include, [...exclude, ...notOnWindows]));
+    const ofServer = (file: string) => file.startsWith('server/');
+    expect([...kept].filter(ofServer)).toEqual(['server/src/update/windowsInstaller.test.ts']);
+    expect(defaultTestFiles(include, exclude).filter(file => !kept.has(file) && !ofServer(file)))
+      .toEqual(notOnWindows.filter(name => !ofServer(name)).sort());
   });
 });

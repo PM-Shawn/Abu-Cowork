@@ -409,10 +409,10 @@ for (const interrupt of [null, 'verified', 'skillPublished']) {
     assert.equal(read(root, record.files.find(item => item.sourcePath === note).path), memory('saved'));
     assert.equal(read(root, skill + '/SKILL.md'), 'my skill');
     assert.equal(has(root, script), false);
-    const imported = Object.keys(hashes(root)).filter(file => file.endsWith('/scripts/run'));
+    const imported = Object.keys(hashes(root)).filter(file => file.endsWith(path.normalize('/scripts/run')));
     assert.equal(imported.length, 1);
     assert.equal(read(root, imported[0]), 'run');
-    assert.equal(read(root, imported[0].replace('scripts/run', 'SKILL.md')), 'skill');
+    assert.equal(read(root, path.join(imported[0], '../../SKILL.md')), 'skill');
     assert.equal(read(root, draft + '/SKILL.md'), 'draft');
     const state = hashes(root);
     h = host();

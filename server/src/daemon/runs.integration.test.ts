@@ -1343,10 +1343,13 @@ describe('RunService', () => {
     }, 60_000);
 
     it('stops one expert that waits for the person, and leaves the wait of the other one', async () => {
-      const task = await openTask('TASK_A', [BATCH, 'Done.'], () => [{ calls: [RM] }, 'Checked.']);
+      const held = heldAnswer();
+      const task = await openTask('TASK_A', [BATCH, 'Done.'], name => [name === 'reader' ? () => held.promise : { calls: [RM] }, 'Checked.'], undefined, 1);
       const { fixture } = task;
+      const [kept] = waitsOf(task);
+      held.release({ calls: [RM] });
+      await until(fixture, stateIs(fixture, 'a', 'waiting', 'finished', 'failed'));
       const [reader, checker] = waitingExperts(task);
-      const kept = waitsOf(task)[1];
       expect(await stopExpert(task, reader)).toMatchObject({ stopped: true });
       expect(waitingExperts(task)).toEqual([checker]);
       await until(fixture, () => runOf(fixture, 'a').state !== 'waiting');

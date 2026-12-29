@@ -46,7 +46,8 @@ async function fixture(t, options = {}) {
   const grant = await protocol.grant(sender, 'conversation-1', { originalPath: file });
   t.after(async () => {
     protocol.revokeConversation('conversation-1');
-    await fs.rm(root, { recursive: true, force: true });
+    // On Windows a stopped helper keeps the file open until its process is gone.
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   return { protocol, grant, sender, file };
 }

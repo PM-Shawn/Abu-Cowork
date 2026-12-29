@@ -346,6 +346,8 @@ class SidecarSupervisor {
       // recognized as self-initiated by _handleExit().
       this.status = 'restarting';
       await this._killChild();
+      // The child is no longer the current one, so its 'close' rejects nothing.
+      this._rejectAllPending(new Error('Sidecar process closed (heartbeat hung)'));
       this._scheduleRestartOrGiveUp('heartbeat-hung');
     }
   }

@@ -96,6 +96,8 @@ export interface ScreenSource {
   opened: boolean;
   /** The page closed; its session takes no more requests, even before it reports that it closed. */
   closed(): boolean;
+  /** `error` says that this opened window closed before it answered. */
+  closedBefore(error: unknown): boolean;
   /**
    * An input of the person is reaching the page; `pressed` tells a press of a mouse button or a key, or text. The
    * returned function is called once the input was applied.
@@ -114,6 +116,12 @@ interface Shown {
 }
 
 const SCREENCAST = { format: 'jpeg', quality: 60, maxWidth: 800 } as const;
+
+/** Waits for a page's answer. A window that closes first, as one closed by the person's own click, has none to give. */
+async function answered(source: ScreenSource, answer: Promise<unknown>): Promise<void> {
+  const [result] = await Promise.allSettled([answer]);
+  if (result.status === 'rejected' && !source.closedBefore(result.reason)) throw result.reason;
+}
 
 /** The desktop acknowledges wire frame IDs. Chromium acknowledges CDP session IDs. */
 export class Screencast {
@@ -134,7 +142,8 @@ export class Screencast {
   /** `pageChanged` tells a read that failed because the page changed under it; that frame is skipped. */
   constructor(session: CastSession, context: () => Promise<ScreenContext>, documentVersion: () => number,
     pageChanged: (error: unknown) => boolean, navigating: () => boolean, received: ScreenSource['received']) {
-    this.source = { session, context, documentVersion, navigating, opened: false, closed: () => false, received };
+    this.source = { session, context, documentVersion, navigating, opened: false, closed: () => false,
+      closedBefore: () => false, received };
     this.pageChanged = pageChanged;
   }
 
@@ -180,6 +189,10 @@ export class Screencast {
     const displayed = this.displayed;
     if (!displayed) throw this.moved && this.serving ? new FocusChanged() : new RpcError(RpcErrorCode.invalidRequest, 'The browser is not being displayed');
     if (input.frameId !== displayed.id) throw new FocusChanged();
+    await answered(displayed.source, this.deliver(displayed, input));
+  }
+
+  private async deliver(displayed: Shown, input: Exclude<BrowserInput, { kind: 'frameAck' }>) {
     if (input.kind !== 'mouse' && !this.sameDisplayedDocument(displayed)) throw new FocusChanged();
     // Characters go to the element the confirmed frame showed focused, and only while it holds the focus.
     const typed = input.kind === 'mouse' ? undefined : fieldInput(input);
@@ -281,17 +294,17 @@ export class Screencast {
     this.wake = () => wake.resolve();
     signal.addEventListener('abort', stop, { once: true });
     try {
-      await shown.session.send('Page.startScreencast', SCREENCAST);
+      await answered(shown, shown.session.send('Page.startScreencast', SCREENCAST));
       while (!closed) {
         if (this.source !== shown) {
           unlisten();
           const left = shown;
           const dropped = frames.splice(0);
           await Promise.all(dropped.map(queued => queued.context));
-          if (open(left)) await left.session.send('Page.stopScreencast');
+          if (open(left)) await answered(left, left.session.send('Page.stopScreencast'));
           shown = this.source;
           unlisten = listen(shown);
-          await shown.session.send('Page.startScreencast', SCREENCAST);
+          await answered(shown, shown.session.send('Page.startScreencast', SCREENCAST));
           continue;
         }
         const queued = frames.shift();
@@ -307,8 +320,8 @@ export class Screencast {
           if (!closed && refresh && !frames.length && this.source === shown && open(shown)) {
             // A new screencast starts with the picture the page shows now.
             refresh = false;
-            await shown.session.send('Page.stopScreencast');
-            await shown.session.send('Page.startScreencast', SCREENCAST);
+            await answered(shown, shown.session.send('Page.stopScreencast'));
+            await answered(shown, shown.session.send('Page.startScreencast', SCREENCAST));
           }
           continue;
         }
@@ -316,6 +329,11 @@ export class Screencast {
         const [observed] = await Promise.race([queued.context, halted.promise.then(() => [undefined] as const)]);
         if (closed || !observed) break;
         if (source !== this.source) continue;
+        if (observed.status === 'rejected' && source.opened && (source.closed() || source.closedBefore(observed.reason))) {
+          clearTimeout(stall);
+          stall = undefined;
+          continue;
+        }
         if (observed.status === 'rejected' && (!this.pageChanged(observed.reason) || ++changedReads >= MAX_CHANGED_READS)) {
           throw observed.reason;
         }
@@ -324,7 +342,7 @@ export class Screencast {
           clearTimeout(stall);
           stall = frames.length && !source.navigating() ? setTimeout(expire, SCREEN_STALL_MS) : undefined;
           refresh = true;
-          if (open(source)) await source.session.send('Page.screencastFrameAck', { sessionId: frame.sessionId });
+          if (open(source)) await answered(source, source.session.send('Page.screencastFrameAck', { sessionId: frame.sessionId }));
           continue;
         }
         changedReads = 0;
@@ -350,7 +368,7 @@ export class Screencast {
         await write(Buffer.concat([Buffer.from(JSON.stringify(header) + '\n'), bytes]));
         await ack.promise;
         if (!closed && source === this.source && open(source)) {
-          await source.session.send('Page.screencastFrameAck', { sessionId: frame.sessionId });
+          await answered(source, source.session.send('Page.screencastFrameAck', { sessionId: frame.sessionId }));
         }
       }
       if (overflow) throw new Error('Chromium exceeded the screencast frame limit');
@@ -362,7 +380,7 @@ export class Screencast {
       unlisten();
       signal.removeEventListener('abort', stop);
       await Promise.all(frames.map(queued => queued.context));
-      if (open(shown)) await shown.session.send('Page.stopScreencast');
+      if (open(shown)) await answered(shown, shown.session.send('Page.stopScreencast'));
     }
   }
 }

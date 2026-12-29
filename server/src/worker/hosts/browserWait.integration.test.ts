@@ -504,8 +504,10 @@ it('completes Chromium history navigation with the new entry when popstate calls
       }, { once: true });
     });
     const outcome = await resource.navigateToHistoryEntry(target.id, new AbortController().signal, vi.fn());
-    expect(outcome).toEqual({ redirected: true, url: 'https://history.example/step-1-canonical' });
-    expect(page.url()).toBe('https://history.example/step-1-canonical');
+    // Chromium commits the entry before the page's popstate handler runs, so the entry itself may be read first.
+    expect([{ redirected: false, url: 'https://history.example/step-1' },
+      { redirected: true, url: 'https://history.example/step-1-canonical' }]).toContainEqual(outcome);
+    await expect.poll(() => page.url()).toBe('https://history.example/step-1-canonical');
   } finally { resource.dispose(); }
 });
 

@@ -260,7 +260,7 @@ it('moves the screen to a window opened from it and back when that window closes
   const left = await next();
   // The desktop still confirms the frame it was shown while the screen moves; that frame takes no input.
   cast.show({ session: window, context: read('https://identity.example/'), documentVersion: () => 1, navigating: () => false,
-    opened: true, closed: () => windowClosed, received: unrecorded });
+    opened: true, closed: () => windowClosed, closedBefore: () => false, received: unrecorded });
   await expect(cast.input({ kind: 'mouse', frameId: left, type: 'mousePressed', x: 1, y: 1 })).rejects.toThrow('focusChanged');
   await cast.input({ kind: 'frameAck', frameId: left });
   await expect(cast.input({ kind: 'mouse', frameId: left, type: 'mousePressed', x: 1, y: 1 })).rejects.toThrow('focusChanged');
@@ -276,12 +276,85 @@ it('moves the screen to a window opened from it and back when that window closes
   window.emit('close');
   const calls = window.send.mock.calls.length;
   cast.show({ session: page, context: read('https://shop.example/'), documentVersion: () => 1, navigating: () => false,
-    opened: false, closed: () => false, received: unrecorded });
-  await next();
-  expect(urls.at(-1)).toBe('https://shop.example/');
+    opened: false, closed: () => false, closedBefore: () => false, received: unrecorded });
+  while (urls.at(-1) !== 'https://shop.example/') await next();
   expect(window.send.mock.calls.length).toBe(calls);
   abort.abort();
   await serving;
+});
+
+/** A page and a window opened from it whose session answers `closing` as a window does that closes first. */
+function windowScreen(closing: string, read?: () => Promise<ScreenContext>) {
+  const page = castingSession();
+  const window = castingSession();
+  const answer = window.send.getMockImplementation()!;
+  window.send.mockImplementation(async (method: string, ...rest: unknown[]) => {
+    if (method === closing) throw new WindowClosed();
+    return (answer as (...args: unknown[]) => Promise<void>)(method, ...rest);
+  });
+  const context = (url: string) => async () => ({ url, focusOrigin: null, field: null });
+  const cast = new Screencast(page, context('https://shop.example/'), () => 1, () => false, () => false, unrecorded);
+  const frames: { frameId: number; url: string }[] = [];
+  let arrived = Promise.withResolvers<void>();
+  const abort = new AbortController();
+  const serving = cast.serve(async bytes => {
+    frames.push(JSON.parse(Buffer.from(bytes).subarray(0, Buffer.from(bytes).indexOf(10)).toString()));
+    arrived.resolve();
+  }, abort.signal);
+  return {
+    cast, serving, abort,
+    async next() {
+      await arrived.promise;
+      arrived = Promise.withResolvers<void>();
+      return frames.at(-1)!;
+    },
+    open: () => cast.show({ session: window, context: read ?? context('https://identity.example/'), documentVersion: () => 1,
+      navigating: () => false, opened: true, closed: () => false, closedBefore: error => error instanceof WindowClosed, received: unrecorded }),
+    /** Returns to the page and waits until the screen shows it. */
+    async back() {
+      cast.show({ session: page, context: context('https://shop.example/'), documentVersion: () => 1, navigating: () => false,
+        opened: false, closed: () => false, closedBefore: () => false, received: unrecorded });
+      while ((await this.next()).url !== 'https://shop.example/') { /* a frame of the window that was on its way */ }
+    },
+  };
+}
+class WindowClosed extends Error {}
+
+it.each([
+  ['Input.dispatchMouseEvent', { kind: 'mouse', type: 'mouseReleased', x: 1, y: 1 }],
+  ['Input.dispatchKeyEvent', { kind: 'key', type: 'keyDown', key: 'Enter' }],
+] as const)('takes an input as applied when the window it closed answers no more: %s', async (method, input) => {
+  const screen = windowScreen(method);
+  await screen.cast.input({ kind: 'frameAck', frameId: (await screen.next()).frameId });
+  screen.open();
+  const { frameId } = await screen.next();
+  await screen.cast.input({ kind: 'frameAck', frameId });
+  await expect(screen.cast.input({ ...input, frameId })).resolves.toBeUndefined();
+  await screen.back();
+  screen.abort.abort();
+  await screen.serving;
+});
+
+it.each(['Page.startScreencast', 'Page.screencastFrameAck', 'Page.stopScreencast'])(
+  'goes on with the page when an opened window closes before it answers %s', async method => {
+    const screen = windowScreen(method);
+    await screen.cast.input({ kind: 'frameAck', frameId: (await screen.next()).frameId });
+    screen.open();
+    if (method !== 'Page.startScreencast') await screen.cast.input({ kind: 'frameAck', frameId: (await screen.next()).frameId });
+    await new Promise(resolve => setImmediate(resolve));
+    await screen.back();
+    screen.abort.abort();
+    await screen.serving;
+  });
+
+it('goes on with the page when an opened window closes while it is read', async () => {
+  const screen = windowScreen('none', async () => { throw new WindowClosed(); });
+  await screen.cast.input({ kind: 'frameAck', frameId: (await screen.next()).frameId });
+  screen.open();
+  await new Promise(resolve => setImmediate(resolve));
+  await screen.back();
+  screen.abort.abort();
+  await screen.serving;
 });
 
 it('refuses text when the confirmed frame showed no focused field', async () => {

@@ -78,6 +78,31 @@ it('releases the page wait when the worker aborts', async () => {
   done.resolve({ ok: true });
 });
 
+it.each([
+  ['a window that closes as soon as it opened', 'cdpSession.send: Target page, context or browser has been closed', undefined],
+  ['another failure to follow a window', 'Internal error', 'Internal error'],
+] as const)('keeps the takeover open for %s', async (_case, message, thrown) => {
+  const decided = Promise.withResolvers<{ ok: true }>();
+  const request = vi.fn((method: string) => method === 'wait.enter' ? decided.promise : Promise.resolve({ decision: 'allow' }));
+  const browser = createBrowserTakeover({ request: request as unknown as DaemonChannel['request'] }, new AbortController().signal);
+  const { page: original, browser: owner } = pageFixture();
+  const session = { detach: vi.fn(async () => { throw new Error('cdpSession.detach: Target page, context or browser has been closed'); }) };
+  Object.assign(original, { bringToFront: async () => {}, context: () => ({ browser: () => owner, newCDPSession: async () => session }) });
+  const waiting = browser.wait(original, 'login', 'tool', detail, context);
+  await browser.open({ toolUseId: 'tool', transferId: 'display' });
+  const { page: window } = pageFixture();
+  Object.assign(window, { mainFrame: () => ({ url: () => 'https://identity.example/' }), close: async () => {},
+    context: () => ({ newCDPSession: async () => { throw new Error(message); } }) });
+  const opened = browser.opened(window, original, context);
+  if (thrown) await expect(opened).rejects.toThrow(thrown);
+  else await expect(opened).resolves.toBeUndefined();
+  // The session of a page that closed meanwhile has ended with it.
+  await expect(browser.close({ toolUseId: 'tool', transferId: 'display' })).resolves.toEqual({ ok: true });
+  expect(session.detach).toHaveBeenCalledOnce();
+  decided.resolve({ ok: true });
+  await expect(waiting).resolves.toBe(true);
+});
+
 it.each(['close', 'disconnected'] as const)('ends the handoff after the %s event', async event => {
   const done = Promise.withResolvers<{ ok: true }>();
   const request = vi.fn(() => done.promise);

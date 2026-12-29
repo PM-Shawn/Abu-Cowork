@@ -8,6 +8,7 @@ import type { BrowserHandoffKind, WaitDetail } from '../waits';
 import { captureBrowserStorage } from './browserLoginState';
 import { PageChangedDuringObservation } from './nodeBrowserWorld';
 import { DOWNLOAD_CLAIM_MS } from './nodeBrowserDownloads';
+import { targetClosed } from './nodeBrowserPage';
 
 type BrowserInput = Parameters<Screencast['input']>[0];
 
@@ -124,6 +125,12 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
     return handoff.transfer;
   }
 
+  /** Ends a session. A window that closes meanwhile takes its session with it. */
+  async function detach(session: CDPSession): Promise<void> {
+    const [detached] = await Promise.allSettled([session.detach()]);
+    if (detached.status === 'rejected' && !targetClosed(detached.reason)) throw detached.reason;
+  }
+
   function closeTransfer(handoff: Handoff, active: Transfer): Promise<void> {
     active.closing ??= (async () => {
       active.signal.abort();
@@ -132,7 +139,7 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
       } finally {
         try {
           if (!signal.aborted) {
-            for (const [window, session] of active.sessions) if (!window.page.isClosed()) await session.detach();
+            for (const [window, session] of active.sessions) if (!window.page.isClosed()) await detach(session);
           }
         } finally { if (handoff.transfer === active) handoff.transfer = undefined; }
       }
@@ -141,9 +148,10 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
   }
 
   function source(handoff: Handoff, active: Transfer, window: Window): ScreenSource {
+    const opened = window !== handoff.windows[0];
     return { session: active.sessions.get(window)!, context: window.screen.read, documentVersion: () => window.documentVersion,
-      navigating: window.screen.navigating, opened: window !== handoff.windows[0], closed: () => window.page.isClosed(),
-      received: received(window.page) };
+      navigating: window.screen.navigating, opened, closed: () => window.page.isClosed(),
+      closedBefore: error => opened && targetClosed(error), received: received(window.page) };
   }
 
   /** Shows `window` on the screen of the takeover, when the screen is open. */
@@ -272,9 +280,15 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
       handoff.windows.push(window);
       const active = handoff.transfer;
       if (active && !active.closing && !active.sessions.has(window)) {
-        const session = await page.context().newCDPSession(page);
+        const [followed] = await Promise.allSettled([page.context().newCDPSession(page)]);
+        if (followed.status === 'rejected') {
+          // A window that closes as soon as it opened is never shown.
+          if (page.isClosed() || targetClosed(followed.reason)) return;
+          throw followed.reason;
+        }
+        const session = followed.value;
         if (handoff.transfer === active && !active.sessions.has(window)) active.sessions.set(window, session);
-        else if (!page.isClosed()) await session.detach();
+        else if (!page.isClosed()) await detach(session);
       }
       if (handoff.windows.includes(window)) show(handoff, window);
     },

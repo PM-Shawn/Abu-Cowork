@@ -4,6 +4,7 @@ import { format, getI18n } from '@/i18n';
 import type { LLMAdapter } from '../llm/adapter';
 import { mergeSections, sectionsToString, type PromptSection } from '../llm/promptSections';
 import { TOOL_NAMES } from '../tools/toolNames';
+import { isTauriEnv } from '@/utils/tauriEnv';
 import { loadMemoryIndex } from './scan';
 import { memoryIndexSection as formatIndex } from '../agent/prompts/memoryIndex';
 
@@ -65,7 +66,9 @@ export function memoryRequestAdapter(
   prompt: PromptSection[] | (() => Promise<string>),
   run?: { responseId: () => string; issued: Map<string, MemoryRequest> },
 ): LLMAdapter {
-  const epoch = () => invoke<string>('memory_epoch', { forModel: true });
+  // A web page without the desktop shell has no memories. The sidecar and the cloud worker have no window.
+  const webPage = typeof window !== 'undefined' && !isTauriEnv();
+  const epoch = async () => webPage ? '' : invoke<string>('memory_epoch', { forModel: true });
   return {
     async chat(messages, options, emit) {
       let before = await epoch();

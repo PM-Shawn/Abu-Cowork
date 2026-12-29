@@ -99,6 +99,8 @@ async function start(failCopy = false, skipUpdate = false, failedWorkspace?: str
 }
 
 beforeEach(async () => {
+  // The page of the desktop shell.
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(1_700_000_000_000);
   initLanguage('zh-CN');
@@ -127,6 +129,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
   initLanguage('en-US');

@@ -410,7 +410,8 @@ async function writeBackup(store: Store, kind: BackupKind, options: BackupOption
       version: 2, backupId: id, createdAt, serverId, originalSize: info.originalSize, entryCount: info.entryCount,
     }), { mode: 0o600 });
     writeFileSync(join(scratch, 'identity.age'), Buffer.from(identityFile, 'base64'), { mode: 0o600 });
-    await pipeline(Readable.from(createTar({ cwd: scratch, portable: true, noMtime: true, strict: true }, [...outerMembers])),
+    const archive = createTar({ cwd: scratch, portable: true, noMtime: true, strict: true }, [...outerMembers]);
+    await pipeline(Readable.fromWeb(archive as NodeReadableStream<Uint8Array>),
       createWriteStream(pending, { flags: 'wx', mode: 0o600, flush: true }));
     const size = statSync(pending).size, digest = await hashFile(pending);
     renameSync(pending, path);

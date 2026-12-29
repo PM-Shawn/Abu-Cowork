@@ -14,19 +14,10 @@ async function inspectArchive(file) {
   const metadata = [];
   const names = ['format.json', 'identity.age', 'payload.age'];
   let index = 0;
-  let eof = false;
-  const parser = new Parser({ strict: true, onReadEntry(entry) {
-    if (entry.path !== names[index++] || entry.type !== 'File') throw new Error('Invalid backup archive');
-    if (index <= 2) {
-      if (entry.size > 16384) throw new Error('Invalid backup archive');
-      const chunks = [];
-      entry.on('data', chunk => chunks.push(chunk));
-      entry.on('end', () => metadata.push(Buffer.concat(chunks)));
-    }
-    entry.resume();
-  } });
-  parser.on('ignoredEntry', () => { throw new Error('Invalid backup archive'); });
-  parser.on('eof', () => { eof = true; });
+  let ended = false;
+  let trailing = 0;
+  let content = [];
+  const parser = new Parser({ strict: true });
   const first = Buffer.alloc(512);
   if ((await file.read(first, 0, first.length, 0)).bytesRead !== 512 || !new Header(first).cksumValid) throw new Error('Invalid backup archive');
   const hash = createHash('sha256');
@@ -36,12 +27,31 @@ async function inspectArchive(file) {
     const { bytesRead } = await file.read(buffer, 0, buffer.length, size);
     if (!bytesRead) break;
     const chunk = Buffer.from(buffer.subarray(0, bytesRead));
-    parser.write(chunk);
     hash.update(chunk);
+    const start = size;
     size += bytesRead;
+    if (!ended) parser.push(chunk);
+    for (let event = ended ? undefined : parser.next(); event; event = parser.next()) {
+      if (event.type === 'entry') {
+        const { entry } = event;
+        if (entry.ignore || entry.path !== names[index++] || entry.type !== 'File') throw new Error('Invalid backup archive');
+        if (index <= 2 && entry.size > 16384) throw new Error('Invalid backup archive');
+        content = [];
+      } else if (event.type === 'body') {
+        if (index <= 2) content.push(event.data);
+      } else if (event.type === 'entryEnd') {
+        if (index <= 2) metadata.push(Buffer.concat(content));
+      } else ended = true;
+    }
+    if (ended) {
+      // Two empty blocks end an archive. The parser stops at the first, which its offset includes,
+      // and reads nothing after it.
+      const rest = chunk.subarray(Math.max(0, parser.offset - start));
+      if (rest.some(byte => byte !== 0)) throw new Error('Invalid backup archive');
+      trailing += rest.length;
+    }
   }
-  parser.end();
-  if (!eof || index !== 3 || metadata.length !== 2) throw new Error('Invalid backup archive');
+  if (trailing < 512 || index !== 3) throw new Error('Invalid backup archive');
   return { size, sha256: hash.digest('hex'), format: JSON.parse(metadata[0]), encryptedIdentity: new Uint8Array(metadata[1]) };
 }
 

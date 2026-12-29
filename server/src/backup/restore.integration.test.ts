@@ -1,8 +1,10 @@
 import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Readable } from 'node:stream';
+import { buffer } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
-import { createGzip } from 'node:zlib';
+import { createGzip, gzipSync } from 'node:zlib';
 import { expect, it } from 'vitest';
 import { createServerIdentity } from '../store/identity';
 import { runCommand } from '../daemon/deviceCommands';
@@ -30,6 +32,24 @@ function savedEnvironments(store: ReturnType<typeof testStore>['store']) {
     }), state);
   }
 }
+
+it('accepts a payload that ends in empty blocks, and none that is cut there or has data after the first', async () => {
+  const { store, dispose } = testStore();
+  try {
+    createServerIdentity(store);
+    const scratch = mkdtempSync(join(store.dataDir, 'snapshot-'));
+    const info = { originalSize: 0, manifestSha256: '' };
+    const tar = await buffer(createPayload(store, scratch, true, '1', info));
+    const oneBlock = tar.subarray(0, -512);
+    const unpack = (bytes: Buffer) => unpackPayload(
+      Readable.from([gzipSync(bytes)]), mkdtempSync(join(store.dataDir, 'verify-')), info.originalSize);
+    await expect(unpack(Buffer.concat([tar, Buffer.alloc(2 ** 20)]))).resolves.toBeDefined();
+    await expect(unpack(tar.subarray(0, -1024))).rejects.toThrow('Truncated tar archive');
+    await expect(unpack(oneBlock)).rejects.toThrow('Truncated tar archive');
+    await expect(unpack(Buffer.concat([oneBlock, Buffer.alloc(512, 'A')]))).rejects.toThrow('Data after the end');
+    await expect(unpack(Buffer.concat([tar, Buffer.alloc(2 ** 20), Buffer.from('A')]))).rejects.toThrow('Data after the end');
+  } finally { dispose(); }
+});
 
 it('verifies the portable database and the final complete ledger line in the streamed payload', async () => {
   const { store, dispose } = testStore();

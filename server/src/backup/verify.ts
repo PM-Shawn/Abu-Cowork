@@ -6,11 +6,11 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { addAbortSignal, Readable } from 'node:stream';
+import { addAbortSignal, PassThrough, Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { createGunzip } from 'node:zlib';
-import { Header, Parser, type ReadEntry } from 'tar';
+import { Parser, type EntryData } from 'tar';
 import { taskFolderMode } from '../env/taskAccess';
 import { addressLabelOf, unpackKey } from '../link/keys';
 import { createSecretBox } from '../store/secrets';
@@ -34,42 +34,53 @@ export class BackupVerificationError extends Error {
   }
 }
 
-// The parser delivers bytes only to the current member. Its drain signal propagates the
-// decryptor's backpressure all the way to the encrypted archive on disk.
-async function visitArchive(source: Readable, visit: (entry: ReadEntry) => void, gzip = false, signal?: AbortSignal, observe?: (bytes: Buffer) => void): Promise<void> {
-  let eof = false;
-  const parser = new Parser({ strict: true, onReadEntry: visit });
-  parser.on('ignoredEntry', () => { throw new BackupVerificationError('Unsupported tar member'); });
-  parser.on('eof', () => { eof = true; });
+/** Takes the content of one archive member. */
+interface MemberReader {
+  data?: (bytes: Buffer) => void | Promise<void>;
+  end?: () => void;
+}
+
+// A chunk is read from the source once the member has taken the one before it, which propagates
+// the decryptor's backpressure all the way to the encrypted archive on disk.
+async function visitArchive(source: Readable, visit: (entry: EntryData) => MemberReader, gzip = false, signal?: AbortSignal, observe?: (bytes: Buffer) => void): Promise<void> {
+  const parser = new Parser({ strict: true });
+  let member: MemberReader = {}, received = 0, ended = false, trailing = 0;
   const consume = async (chunks: AsyncIterable<Buffer>) => {
-    let first: Buffer | undefined = Buffer.alloc(0);
     // Let pipeline propagate the parser's error before disposing of the inflater.
     const iterator = chunks instanceof Readable ? chunks.iterator({ destroyOnReturn: false }) : chunks;
-    for await (let bytes of iterator) {
+    for await (const bytes of iterator) {
       observe?.(bytes);
-      if (first) {
-        bytes = first.length ? Buffer.concat([first, bytes]) : bytes;
-        if (bytes.length < 512) { first = bytes; continue; }
-        if (!new Header(bytes).cksumValid) throw new BackupVerificationError('Invalid tar header');
-        first = undefined;
+      const start = received;
+      received += bytes.length;
+      if (!ended) parser.push(bytes);
+      for (let event = ended ? undefined : parser.next(); event; event = parser.next()) {
+        if (event.type === 'entry') {
+          if (event.entry.ignore) throw new BackupVerificationError('Unsupported tar member');
+          member = visit(event.entry);
+        } else if (event.type === 'body') {
+          const { buffer, byteOffset, byteLength } = event.data;
+          await member.data?.(Buffer.from(buffer, byteOffset, byteLength));
+        } else if (event.type === 'entryEnd') member.end?.();
+        else ended = true;
       }
-      if (!parser.write(bytes)) await once(parser, 'drain', { signal });
+      if (ended) {
+        // Two empty blocks end an archive. The parser stops at the first, which its offset includes,
+        // and reads nothing after it.
+        const rest: Buffer = bytes.subarray(Math.max(0, parser.offset - start));
+        if (rest.some(byte => byte !== 0)) throw new BackupVerificationError('Data after the end of the tar archive');
+        trailing += rest.length;
+      }
     }
-    const done = once(parser, 'end', { signal });
-    parser.end();
-    await done;
   };
   if (gzip) await pipeline(source, createGunzip(), consume, { signal });
   else await consume(source);
-  if (!eof) throw new BackupVerificationError('Truncated tar archive');
+  if (trailing < 512) throw new BackupVerificationError('Truncated tar archive');
 }
 
-function metadata(entry: ReadEntry, limit: number, consume: (bytes: Buffer) => void): void {
+function metadata(entry: EntryData, limit: number, consume: (bytes: Buffer) => void): MemberReader {
   if (entry.type !== 'File' || entry.size > limit) throw new BackupVerificationError('Invalid archive metadata: ' + entry.path);
   const chunks: Buffer[] = [];
-  entry.on('data', chunk => chunks.push(chunk));
-  entry.on('end', () => consume(Buffer.concat(chunks)));
-  entry.resume();
+  return { data(bytes) { chunks.push(bytes); }, end() { consume(Buffer.concat(chunks)); } };
 }
 
 function checkDatabase(staging: string, schemaVersion: number, portable: boolean): void {
@@ -111,8 +122,7 @@ export async function unpackPayload(input: Readable, staging: string, maxSize: n
       total += entryOverhead + entry.size;
       if (!Number.isSafeInteger(total) || total > maxSize) throw new BackupVerificationError('Backup exceeds its declared size');
       if (entry.path === 'manifest.json') {
-        metadata(entry, 128 * 1024 * 1024, bytes => { manifest = backupManifest.parse(JSON.parse(bytes.toString())); });
-        return;
+        return metadata(entry, 128 * 1024 * 1024, bytes => { manifest = backupManifest.parse(JSON.parse(bytes.toString())); });
       }
       const path = entry.path.replace(/\/$/, '');
       if (!allowedMember(path) || found.has(path)) throw new BackupVerificationError('Invalid or duplicate backup member: ' + path);
@@ -138,14 +148,16 @@ export async function unpackPayload(input: Readable, staging: string, maxSize: n
         const executable = path !== 'secrets/master.key' && ((entry.mode ?? 0) & 0o100) !== 0;
         fd = openSync(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, executable ? 0o700 : 0o600);
         if (taskFolder) fchmodSync(fd, taskFolderMode('File', executable));
-        entry.on('data', (chunk: Buffer) => {
-          let offset = 0;
-          while (offset < chunk.length) offset += writeSync(fd!, chunk, offset);
-          digest.update(chunk);
-        });
-        entry.on('end', () => { fsyncSync(fd!); closeSync(fd!); fd = undefined; m.sha256 = digest.digest('hex'); });
+        return {
+          data(chunk) {
+            let offset = 0;
+            while (offset < chunk.length) offset += writeSync(fd!, chunk, offset);
+            digest.update(chunk);
+          },
+          end() { fsyncSync(fd!); closeSync(fd!); fd = undefined; m.sha256 = digest.digest('hex'); },
+        };
       }
-      entry.resume();
+      return {};
     }, true);
     if (!manifest || manifest.members.length !== found.size) throw new BackupVerificationError('Incomplete backup manifest');
     if (portable && total !== maxSize) throw new BackupVerificationError('Backup original size mismatch');
@@ -174,35 +186,38 @@ export async function verifyBackup(file: string | FileHandle, identity: string, 
     decrypt.addIdentity(identity);
     const controller = new AbortController();
     const digest = createHash('sha256');
-    const offered = Promise.withResolvers<ReadEntry | undefined>();
-    const outerEntry = (entry: ReadEntry) => {
+    const offered = Promise.withResolvers<PassThrough | undefined>();
+    const outerEntry = (entry: EntryData): MemberReader => {
       if (entry.path !== outerMembers[count++] || entry.type !== 'File') throw new BackupVerificationError('Invalid backup member order');
-      switch (entry.path) {
-        case 'format.json':
-          metadata(entry, 16_384, bytes => {
-            format = backupFormat.parse(JSON.parse(bytes.toString()));
-            checkFormat?.(format);
-          });
-          break;
-        case 'identity.age':
-          if (entry.size > 16_384) throw new BackupVerificationError('Invalid encrypted backup identity');
-          entry.resume();
-          break;
-        case 'payload.age': offered.resolve(entry); break;
+      if (entry.path === 'format.json') {
+        return metadata(entry, 16_384, bytes => {
+          format = backupFormat.parse(JSON.parse(bytes.toString()));
+          checkFormat?.(format);
+        });
       }
+      if (entry.path === 'identity.age') {
+        if (entry.size > 16_384) throw new BackupVerificationError('Invalid encrypted backup identity');
+        return {};
+      }
+      const payload = new PassThrough();
+      offered.resolve(payload);
+      return {
+        async data(bytes) { if (!payload.write(bytes)) await once(payload, 'drain', { signal: controller.signal }); },
+        end() { payload.end(); },
+      };
     };
     const parse = async () => {
       try { await visitArchive(input, outerEntry, false, controller.signal, bytes => digest.update(bytes)); }
       finally { offered.resolve(undefined); }
     };
     const unpack = async () => {
-      const entry = await offered.promise;
-      if (!entry || !format) throw new BackupVerificationError('Missing encrypted backup payload');
-      const encrypted = addAbortSignal(controller.signal, Readable.from(entry, { objectMode: false }));
+      const payload = await offered.promise;
+      if (!payload || !format) throw new BackupVerificationError('Missing encrypted backup payload');
+      const encrypted = addAbortSignal(controller.signal, payload);
       try {
         const plain = await decrypt.decrypt(Readable.toWeb(encrypted) as ReadableStream<Uint8Array>);
         return await unpackPayload(Readable.fromWeb(plain as NodeReadableStream<Uint8Array>), staging, format.originalSize, true, format.entryCount);
-      } finally { encrypted.destroy(); entry.resume(); }
+      } finally { encrypted.destroy(); }
     };
     const work = [parse(), unpack()] as const;
     try {

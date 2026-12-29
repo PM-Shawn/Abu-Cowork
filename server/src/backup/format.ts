@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createReadStream, realpathSync, statfsSync, type Stats } from 'node:fs';
 import { join, posix, relative, sep } from 'node:path';
-import { Header, ReadEntry, WriteEntryTar } from 'tar';
+import { WriteEntry, type EntryData } from 'tar';
 import { RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
@@ -127,24 +127,20 @@ export async function* tarMember(
   meta: { path: string; type: Member['type']; size: number; mode: number; linkpath?: string },
   source: Iterable<Buffer> | AsyncIterable<Buffer> = [],
 ): AsyncGenerator<Buffer> {
-  const input = new ReadEntry(new Header(meta));
-  const output = new WriteEntryTar(input, { strict: true, noMtime: true });
-  try {
-    const initial = output.read();
-    if (initial) yield initial;
-    for await (const bytes of source) {
-      input.write(bytes);
-      const written = output.read();
-      if (written) yield written;
-    }
-    if (input.remain !== 0) throw new Error('Backup member changed size: ' + meta.path);
-    input.end();
-    const final = output.read();
-    if (final) yield final;
-  } finally { input.destroy(); output.destroy(); }
+  yield Buffer.concat(new WriteEntry(meta).encode());
+  let remaining = meta.size;
+  for await (const bytes of source) {
+    remaining -= bytes.length;
+    if (remaining < 0) break;
+    yield bytes;
+  }
+  if (remaining !== 0) throw new Error('Backup member changed size: ' + meta.path);
+  // A member fills whole blocks of 512 bytes.
+  const padding = (512 - meta.size % 512) % 512;
+  if (padding) yield Buffer.alloc(padding);
 }
 
-export function entryType(entry: ReadEntry): Member['type'] {
+export function entryType(entry: EntryData): Member['type'] {
   if (entry.type === 'File' || entry.type === 'SymbolicLink' || entry.type === 'Directory') return entry.type;
   throw new Error('Unsupported backup member type: ' + entry.type);
 }

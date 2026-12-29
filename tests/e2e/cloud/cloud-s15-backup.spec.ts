@@ -15,7 +15,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
-import { Parser as TarParser, type ReadEntry } from 'tar';
+import { entries as tarEntries, type ReadEntry } from 'tar';
 import type { ElectronApplication, Locator, Page } from 'playwright';
 import {
   closeAbuElectron,
@@ -368,26 +368,7 @@ function promoteBackupsToAuto(
 }
 
 async function parseTarBuffer(bytes: Buffer, onEntry: (entry: ReadEntry, content: Buffer) => void): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const parser = new TarParser({
-      strict: true,
-      onReadEntry(entry) {
-        const chunks: Buffer[] = [];
-        entry.on('data', (chunk: Buffer) => chunks.push(chunk));
-        entry.on('end', () => {
-          try {
-            onEntry(entry, Buffer.concat(chunks));
-          } catch (error) {
-            parser.emit('error', error);
-          }
-        });
-        entry.resume();
-      },
-    });
-    parser.on('error', reject);
-    parser.on('end', resolve);
-    parser.end(bytes);
-  });
+  for await (const entry of tarEntries(bytes, { strict: true })) onEntry(entry, Buffer.from(await entry.bytes()));
 }
 
 /** Verifies `.abubackup` outer layout, unlocks and decrypts `payload.age`, unpacks it, and validates `manifest.json`. */

@@ -19,7 +19,7 @@ import { createServerIdentity } from '../../server/src/store/identity';
 import { getSetting } from '../../server/src/store/settings';
 import { openStore } from '../../server/src/store/store';
 import { testDir, manualClock, T0 } from '../../server/src/testing/fixtures';
-import { createBackupHost } from './backup.cjs';
+import { createBackupHost, inspectArchive } from './backup.cjs';
 import { cloudReply, createCloudHost, createLinkHost } from './linkHost.cjs';
 import { installBackupKeyWorker } from '@/test/backupKeyWorker';
 
@@ -245,6 +245,30 @@ it('reports an unreadable outer archive to the desktop without exposing parser d
     await createTar({ cwd: dir.path, file: path, portable: true }, ['format.json', 'identity.age', 'payload.age']);
     expect(await open()).toMatchObject({ ok: false, error: { message: 'Invalid backup archive' } });
   } finally { await host.close(); dir.remove(); }
+});
+
+it('accepts an archive that ends in empty blocks, and none that is cut there or has data after the first', async () => {
+  const dir = testDir();
+  const path = join(dir.path, 'selected.abubackup');
+  const inspect = async (bytes: Buffer) => {
+    await writeFile(path, bytes);
+    const file = await open(path);
+    try { return await inspectArchive(file); } finally { await file.close(); }
+  };
+  try {
+    await writeFile(join(dir.path, 'format.json'), '{"version":2}');
+    await writeFile(join(dir.path, 'identity.age'), 'encrypted identity');
+    await writeFile(join(dir.path, 'payload.age'), 'encrypted payload');
+    await createTar({ cwd: dir.path, file: path, portable: true }, ['format.json', 'identity.age', 'payload.age']);
+    // Three members, each with a header and one block of content.
+    const members = (await readFile(path)).subarray(0, 6 * 512);
+    const empty = (blocks: number) => Buffer.alloc(blocks * 512);
+    await expect(inspect(Buffer.concat([members, empty(2)]))).resolves.toMatchObject({ format: { version: 2 } });
+    await expect(inspect(Buffer.concat([members, empty(2048)]))).resolves.toMatchObject({ format: { version: 2 } });
+    for (const end of [empty(0), empty(1), Buffer.concat([empty(1), Buffer.alloc(512, 'A')]), Buffer.concat([empty(2048), Buffer.from('A')])]) {
+      await expect(inspect(Buffer.concat([members, end]))).rejects.toThrow('Invalid backup archive');
+    }
+  } finally { dir.remove(); }
 });
 
 it('remembers the restore request by archive digest and pairing across host restarts until success or unpairing', async () => {

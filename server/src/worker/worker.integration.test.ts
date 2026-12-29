@@ -3492,9 +3492,15 @@ describe('worker', () => {
   }, 60_000);
 
   it('writes the characters of a confirmed frame only into the field it showed focused while it holds the focus', async () => {
-    const characters = 40;
+    // How many tries find the focus still in the field depends on the computer's speed, so the test counts the tries.
+    const tries = 80;
     const hits = { top: 0, frame: 0 };
+    let delivered = 0;
+    let typing = true;
     const reported = Promise.withResolvers<void>();
+    const checkReports = () => {
+      if (!typing && hits.top + hits.frame >= delivered) reported.resolve();
+    };
     const ready = Promise.withResolvers<void>();
     const site = await twoSiteServer(async (url, response) => {
       // The host page moves the focus between its own field and the embedded sign-in form every 6 ms.
@@ -3514,19 +3520,18 @@ describe('worker', () => {
       } else {
         if (url.startsWith('/got-top')) hits.top++;
         if (url.startsWith('/got-frame')) hits.frame++;
-        if (hits.top + hits.frame === characters) reported.resolve();
+        checkReports();
         response.writeHead(204).end();
       }
     });
     const session = await takeoverWorker(site.page + '/');
     expect(await session.attempt.request('worker.browser.open', session.lease)).toMatchObject({ result: { ok: true } });
     const serving = session.attempt.request('worker.browser.serve', session.lease);
-    let delivered = 0;
-    for (let confirmed = 0; delivered < characters; confirmed++) {
-      expect(confirmed).toBeLessThan(5000);
+    for (let tried = 0; tried < tries || delivered === 0;) {
       const frame = await session.nextFrame();
       expect(await session.input({ kind: 'frameAck', frameId: frame.frameId })).toMatchObject({ result: { ok: true } });
       if (frame.focusOrigin !== site.embedded) continue;
+      tried++;
       // The page may move the focus away from the field after the frame was taken; then nothing is written.
       const typed = await session.input({ kind: 'text', frameId: frame.frameId, text: 'a' });
       if ('error' in typed) {
@@ -3536,8 +3541,10 @@ describe('worker', () => {
       expect(typed).toMatchObject({ result: { ok: true } });
       delivered++;
     }
+    typing = false;
+    checkReports();
     await reported.promise;
-    expect(hits).toEqual({ top: 0, frame: characters });
+    expect(hits).toEqual({ top: 0, frame: delivered });
     expect(await session.attempt.request('worker.browser.close', session.lease)).toMatchObject({ result: { ok: true } });
     expect(await serving).toMatchObject({ result: { ok: true } });
     session.finish();

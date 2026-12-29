@@ -67,6 +67,15 @@ describe('the skills a computer brings', () => {
     expect(await skills.sync(deviceId, list, transfers)).toEqual([]);
   }
 
+  /** Starts to write a list, and resolves in the step that made its folder, before any file is read. */
+  async function beginWriting(deviceId: string, list: DeviceSkill[]): Promise<{ written: Promise<string[]> }> {
+    const begun = Promise.withResolvers<void>();
+    vi.mocked(transfers.requireSpace).mockImplementationOnce(() => begun.resolve());
+    const written = skills.sync(deviceId, list, transfers);
+    await begun.promise;
+    return { written };
+  }
+
   /** What a run of the computer copies: file texts by path. */
   const readRun = (deviceId: string | undefined) => skills.reading(deviceId, async parts => {
     if (!parts) return undefined;
@@ -143,24 +152,24 @@ describe('the skills a computer brings', () => {
     await send(office, [skill('notes', { 'SKILL.md': 'one' })], 'one');
     const texts = Array.from({ length: 40 }, (_, index) => `text ${index}`);
     for (const text of texts) upload(office, text);
-    const writing = skills.sync(office, texts.map((text, index) => skill(`skill-${index}`, { 'SKILL.md': text })), transfers);
-    await vi.waitFor(() => expect(versions(office)).toHaveLength(2));
+    const { written } = await beginWriting(office, texts.map((text, index) => skill(`skill-${index}`, { 'SKILL.md': text })));
+    expect(versions(office)).toHaveLength(2);
     removeDevices(fixture.store, [home]);
     skills.devicesRemoved();
     await readRun(office);
     expect(versions(office)).toHaveLength(2);
-    expect(await writing).toEqual([]);
+    expect(await written).toEqual([]);
     expect(Object.keys((await readRun(office))!)).toHaveLength(texts.length);
     expect(versions(office)).toHaveLength(1);
   });
 
   it('keeps nothing of a computer that is removed while its list is written', async () => {
     upload(office, 'one');
-    const writing = skills.sync(office, [skill('notes', { 'SKILL.md': 'one' })], transfers);
-    await vi.waitFor(() => expect(versions(office)).toHaveLength(1));
+    const { written } = await beginWriting(office, [skill('notes', { 'SKILL.md': 'one' })]);
+    expect(versions(office)).toHaveLength(1);
     removeDevices(fixture.store, [office]);
     skills.devicesRemoved();
-    await writing;
+    await written;
     expect(existsSync(join(root(), office))).toBe(false);
   });
 

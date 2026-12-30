@@ -37,11 +37,13 @@ function renderPage() {
 describe('ConnectServerPage with a route of Abu', () => {
   beforeEach(() => {
     setLanguage('zh-CN');
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
   });
 
   afterEach(() => {
     cleanup();
     setLanguage('system');
+    vi.unstubAllGlobals();
   });
 
   it('explains the route and pairs with the code alone', async () => {

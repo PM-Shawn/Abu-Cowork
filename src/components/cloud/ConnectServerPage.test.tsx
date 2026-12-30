@@ -60,11 +60,23 @@ async function submitCode(code: string) {
 describe('ConnectServerPage', () => {
   beforeEach(() => {
     setLanguage('zh-CN');
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
   });
 
   afterEach(() => {
     cleanup();
     setLanguage('system');
+    vi.unstubAllGlobals();
+  });
+
+  it('shows the install commands of the released version', async () => {
+    const fetched = vi.fn().mockResolvedValue(Response.json({ version: '1.2.3' }));
+    vi.stubGlobal('fetch', fetched);
+    renderPage(connectionAnswering({ kind: 'paired' }).connection);
+    expect(await screen.findByText('curl -fsSL https://abu-agent.oss-cn-beijing.aliyuncs.com/server/install.sh | sudo sh')).toBeVisible();
+    expect(screen.getByText('irm https://abu-agent.oss-cn-beijing.aliyuncs.com/server/install.ps1 | iex')).toBeVisible();
+    expect(screen.queryByText(/^暂时无法获取安装命令/)).toBeNull();
+    expect(fetched).toHaveBeenCalledOnce();
   });
 
   it('numbers the steps, shows the requirements in a tooltip and offers another mirror check', async () => {

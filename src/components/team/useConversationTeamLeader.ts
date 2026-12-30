@@ -1,4 +1,7 @@
 import { useMemo } from 'react';
+import type { TeamDefinition } from '@abu/protocol';
+import { servedTeamContext } from '@/core/cloud/conversationTeams';
+import { useServedTeam } from '@/hooks/useServedTeam';
 import { useChatStore } from '@/stores/chatStore';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { usePluginStore } from '@/stores/pluginStore';
@@ -34,6 +37,12 @@ export function teamLeaderFromTeam(team: Team | null | undefined): ConversationT
   };
 }
 
+/** The leader of a cloud conversation's team that this computer does not have. */
+function servedTeamLeader(team: TeamDefinition): ConversationTeamLeader {
+  const { teamId, teamName, leader } = servedTeamContext(team);
+  return { teamId, teamName, leaderName: leader.name, leader, teamAvatar: team.avatar?.trim() || null };
+}
+
 /**
  * Reactive: follows the conversation's team pin and the team store. Returns
  * null for ordinary conversations, so callers fall back to Abu's own avatar.
@@ -49,8 +58,9 @@ export function useConversationTeamLeader(conversationId: string | null | undefi
   // …and a file-backed leader only resolves once plugin records are ready,
   // which at launch lands after discovery (see useConversationTeam).
   const pluginRecordsReady = usePluginStore((s) => s.activationReady);
+  const served = useServedTeam(conversationId);
   return useMemo(() => {
-    const found = teamLeaderFromTeam(team);
+    const found = teamLeaderFromTeam(team) ?? (served ? servedTeamLeader(served) : null);
     return found ? { ...found, leaderName: found.leader.displayNames?.[locale] ?? found.leader.name } : null;
-  }, [team, locale, agents, pluginRecordsReady]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [team, served, locale, agents, pluginRecordsReady]); // eslint-disable-line react-hooks/exhaustive-deps
 }

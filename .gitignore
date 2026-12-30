@@ -112,6 +112,10 @@ dist-electron-spike/
 # Electron native-helper (F10) build output + spike probe
 electron/native-helper/target/
 electron/spike/native-helper-probe/target/
+
+# Cloud server task environment services (cargo build output)
+server/envctl/target/
+server/envd/target/
 electron/browser-runtime/dist/
 electron/chrome-bridge-runtime/dist/
 

@@ -60,6 +60,12 @@ function dictionary(isZh: boolean): TranslationDict {
   return isZh ? zhCN : enUS;
 }
 
+export function deviceToolLabel(name: unknown, locale: string): string | undefined {
+  const { cloud } = dictionary(locale.startsWith('zh'));
+  if (name === 'read_device_file') return cloud.readDeviceFile;
+  if (name === TOOL_NAMES.COMPUTER) return cloud.controlComputer;
+}
+
 /** Names of steps that need no detail from their input: [Chinese, English]. */
 const PLAIN_STEP_LABELS: Record<string, [string, string]> = {
   [TOOL_NAMES.APPLY_PATCH]: ['修改文件', 'Edit files'],
@@ -133,6 +139,8 @@ export function getToolLabel(
   const isZh = locale.startsWith('zh');
   const path = (toolInput.path || toolInput.file_path || toolInput.filePath) as string | undefined;
   const fileName = path ? getFileName(path) : undefined;
+  const deviceLabel = deviceToolLabel(toolName, locale);
+  if (deviceLabel) return { label: deviceLabel, detail: path };
 
   // Handle MCP tools
   const mcpParts = parseMCPToolName(toolName);

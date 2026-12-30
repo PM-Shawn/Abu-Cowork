@@ -699,6 +699,8 @@ test('release publishes only after all Electron targets and switches root pointe
   assert.deepEqual(Object.keys(release.jobs), [
     'preflight',
     'electron-transition',
+    'server-packages',
+    'publish-server',
     'publish',
     'repair-website-metadata',
   ]);
@@ -739,7 +741,7 @@ test('release publishes only after all Electron targets and switches root pointe
     release.jobs['electron-transition'].with.target_platform,
     /workflow_dispatch.*inputs\.target_platform.*'all'/,
   );
-  assert.deepEqual(release.jobs.publish.needs, ['preflight', 'electron-transition']);
+  assert.deepEqual(release.jobs.publish.needs, ['preflight', 'electron-transition', 'publish-server']);
   assert.match(
     release.jobs.publish.if,
     /github\.event_name == 'push'.*!contains\(github\.ref_name, '-'\)/,
@@ -824,6 +826,38 @@ test('release publishes only after all Electron targets and switches root pointe
   assert.ok(
     repair.steps.some((step) => step.name === 'Publish and verify website metadata repair'),
   );
+});
+
+test('the server is published before the app, from packages the release key signed', () => {
+  const release = workflow('release.yml');
+  const packages = release.jobs['server-packages'];
+  const publish = release.jobs['publish-server'];
+  const build = workflow('cloud-environment.yml');
+
+  assert.equal(packages.uses, './.github/workflows/cloud-environment.yml');
+  assert.deepEqual(Object.keys(packages.secrets), ['ABU_RELEASE_SIGNING_KEY']);
+  assert.deepEqual(publish.needs, ['electron-transition', 'server-packages']);
+  // Release candidates build and sign the packages and publish nothing.
+  assert.match(publish.if, /PM-Shawn\/Abu-Cowork.*event_name == 'push'.*!contains\(github\.ref_name, '-'\)/);
+  assert.deepEqual(publish.permissions, { contents: 'read', packages: 'write' });
+
+  const names = publish.steps.map((step) => step.name).filter(Boolean);
+  assert.ok(names.indexOf('Publish the container images') < names.indexOf('Publish the server release'));
+  const upload = publish.steps.find((step) => step.name === 'Publish the server release').run;
+  // The programs only take releases from the address they were built with.
+  assert.ok(upload.includes(`--base ${packages.with['download-base']}`));
+  assert.equal(publish.steps.at(-1).if, '${{ always() }}');
+
+  assert.deepEqual(build.permissions, { contents: 'read' });
+  assert.equal(build.on.workflow_call.secrets.ABU_RELEASE_SIGNING_KEY.required, true);
+  const readers = Object.entries(build.jobs)
+    .filter(([, job]) => JSON.stringify(job).includes('secrets.ABU_RELEASE_SIGNING_KEY'))
+    .map(([name]) => name);
+  assert.deepEqual(readers, ['package']);
+  // A pull request signs with a key of its own and installs what it built.
+  const key = build.jobs.package.steps.find((step) => step.name === 'Take the signing key').run;
+  assert.match(key, /else\s+openssl genpkey -algorithm ed25519/);
+  assert.equal(build.jobs.install.if, '${{ !inputs.download-base }}');
 });
 
 test('website metadata repair makes zero writes when the initial snapshot fails', (t) => {

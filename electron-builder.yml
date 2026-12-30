@@ -56,8 +56,25 @@ afterPack: scripts/electron-sign-nested.cjs
 files:
   - "!**/*"
   - "electron/**/*"
+  - "link-native/index.cjs"
+  - "link-native/*.node"
+  - "src/core/cloud/attachments.ts"
+  - "src/core/cloud/operations.ts"
+  - "src/core/cloud/pairing.ts"
+  - "src/core/cloud/uploadExclusions.ts"
+  - "src/core/cloud/uploadRecords.ts"
+  - "src/core/cloud/pendingOps.ts"
+  - "src/core/cloud/workspacePaths.ts"
+  - "src/core/session/conversationPaths.ts"
+  - "src/core/tools/sensitivePaths.ts"
+  - "protocol/src/**/*.ts"
+  - "!protocol/src/**/*.test.ts"
+  - "protocol/src/libraryFiles.mjs"
+  - "shared/formats/*.mjs"
   # The main host and bundled renderer use the same URL-only risk classifier.
   - "abu-browser-shared/highRiskSites.mjs"
+  - "abu-browser-shared/browserKeyboard.cjs"
+  - "abu-browser-shared/browserPopupPolicy.cjs"
   - "!electron/**/*.test.cjs"        # development-only security/unit tests
   - "!electron/native-helper/**"   # Rust source + target/ (huge) — binary ships via extraResources
   - "!electron/sandbox-launcher/**" # Rust source + target/ (huge) — binary ships via extraResources
@@ -86,6 +103,8 @@ files:
   - "node_modules/js-yaml/**/*"
   - "node_modules/yaml/**/*"
   - "node_modules/zod/**/*"
+  - "node_modules/tar/**/*"
+  - "node_modules/unicode-case-folding/**/*"
   - "node_modules/argparse/**/*"
   - "node_modules/lazy-val/**/*"
   - "node_modules/lodash.escaperegexp/**/*"
@@ -108,6 +127,7 @@ files:
 # node-pty ships a native .node + spawn-helper binary; asar can't exec/inspect
 # a binary in place, so unpack it to app.asar.unpacked/.
 asarUnpack:
+  - "link-native/*.node"
   - "**/node_modules/node-pty/**"
   - "**/node_modules/sharp/**"
   - "**/node_modules/@img/**"

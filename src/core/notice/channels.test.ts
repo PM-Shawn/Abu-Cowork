@@ -94,7 +94,7 @@ describe('system_notification click-through', () => {
     await vi.waitFor(() => expect(switchConversation).toHaveBeenCalledWith('conv-a'));
     expect(setViewMode).toHaveBeenCalledWith('chat');
     expect(clearBadge).toHaveBeenCalledWith('conv-a');
-    expect(clearCompletedStatus).toHaveBeenCalledWith('conv-a');
+    expect(clearCompletedStatus).not.toHaveBeenCalled();
   });
 
   it('click does NOT switch when the conversation was deleted since the notice fired', async () => {

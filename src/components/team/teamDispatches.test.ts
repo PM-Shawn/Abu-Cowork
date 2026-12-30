@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { makeBatchKey, type BatchIdentity, type BatchTerminalSummary, type Message, type ToolCall } from '@/types';
 import type { ExecutionStep, TaskExecution } from '@/types/execution';
 import { useBatchProgressStore, type BatchEntry } from '@/stores/batchProgressStore';
-import { collectMemberDispatches, findRunningDispatch, parseMemberAddress, summarizeByMember, type MemberDispatch } from './teamDispatches';
+import { collectMemberDispatches, findRunningDispatch, parseMemberAddress, stopTargetOf, summarizeByMember, type MemberDispatch } from './teamDispatches';
 
 function step(over: Partial<ExecutionStep>): ExecutionStep {
   return { id: 's', executionId: 'e', type: 'tool', label: 'x', status: 'completed', toolName: 'read_file', toolInput: {}, source: 'agent', detailBlocks: [], ...over };
@@ -214,6 +214,38 @@ describe('collectMemberDispatches', () => {
     const persisted = collectMemberDispatches({ conversationId: 'c1', executions: [], messages });
     expect(persisted[0].status).toBe('interrupted');
     expect(persisted[0].lastActivityAt).toBeUndefined();
+  });
+
+  it('reads the hand-offs of a cloud run from its calls, whose saved steps read as completed', () => {
+    const child = (id: string, index?: number) => ({ id, type: 'tool' as const, label: 'x', status: 'completed' as const, toolName: 'read_file',
+      ...(index !== undefined && { batchTask: { index, label: 'l' } }) });
+    const batch = { conversationId: 'c1', assistantMessageId: 'a1', batchToolCallId: 't-batch' };
+    const messages: Message[] = [
+      { id: 'a1', role: 'assistant', content: '', loopId: 'run-1', timestamp: 5, toolCalls: [
+        { id: 't-one', name: 'delegate_to_agent', input: { agent_name: 'a', task: 'North' } },
+        { id: 't-done', name: 'delegate_to_agent', input: { agent_name: 'a', task: 'East' }, result: 'ok', subagentStopReason: 'completed' },
+        { id: 't-batch', name: 'run_agent_batch', input: { concurrency: 1, tasks: [
+          { agent_name: 'a', task: 'One' }, { agent_name: 'b', task: 'Two' }, { agent_name: 'a', task: 'Three' },
+        ] }, batchTerminalSummary: { version: 1, batch, taskCount: 3, tasks: [{ taskIndex: 0, status: 'succeeded', terminalReason: 'completed' }],
+          counts: { succeeded: 1, failed: 0, stopped: 0, incomplete: 0 } } },
+      ], executionSteps: [
+        { id: 's1', toolCallId: 't-one', type: 'delegate', label: 'x', status: 'completed', toolName: 'delegate_to_agent', agentName: 'a', childSteps: [child('c1'), child('c2')] },
+        { id: 's2', toolCallId: 't-batch', type: 'delegate', label: 'x', status: 'completed', toolName: 'run_agent_batch', childSteps: [child('c3', 1)] },
+      ] },
+    ];
+    const read = (active: boolean) => collectMemberDispatches({ conversationId: 'c1', executions: [], messages, cloudTurnActive: (loopId) => active && loopId === 'run-1' });
+
+    const working = read(true).map((d) => [d.key, d.agent, d.status, d.stepCount, stopTargetOf(d)]);
+    expect(working).toEqual(expect.arrayContaining([
+      ['t-one:0', 'a', 'running', 2, { runId: 'run-1', expert: 't-one' }],
+      ['t-done:0', 'a', 'completed', 0, undefined],
+      ['t-batch:0', 'a', 'completed', 0, undefined],
+      ['t-batch:1', 'b', 'running', 1, { runId: 'run-1', expert: 't-batch:1' }],
+      ['t-batch:2', 'a', 'running', 0, { runId: 'run-1', expert: 't-batch:2' }],
+    ]));
+    expect(working).toHaveLength(5);
+    // Once the run has ended nothing of it can be stopped.
+    expect(read(false).map(stopTargetOf).filter(Boolean)).toEqual([]);
   });
 
   it('summarizes per roster member with running > latest > idle', () => {

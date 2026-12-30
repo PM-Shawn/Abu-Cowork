@@ -39,6 +39,20 @@ export function resolveTeamRouteContext(teamId: string | undefined): TeamRouteCo
   };
 }
 
+/** Resolves once the experts of this computer have been read; one read under way is waited for. */
+export async function expertsDiscovered(): Promise<void> {
+  const discovery = useDiscoveryStore.getState();
+  if (discovery.isLoading) {
+    await new Promise<void>((done) => {
+      const unsubscribe = useDiscoveryStore.subscribe((state) => {
+        if (!state.isLoading) { unsubscribe(); done(); }
+      });
+    });
+  } else if (agentRegistry.getAvailableAgents().length === 0) {
+    await discovery.refresh();
+  }
+}
+
 /**
  * Async variant for the run entry: the registry is filled by the fire-and-forget
  * discovery, so a team-pinned conversation dispatched right after launch (or by
@@ -51,16 +65,7 @@ export async function resolveTeamRouteContextAsync(teamId: string | undefined): 
   if (first) return first;
   const team = getVisibleTeamById(teamId);
   if (!team) throw new Error(`Team "${teamId}" is unavailable; cannot start this team run`);
-  const discovery = useDiscoveryStore.getState();
-  if (discovery.isLoading) {
-    await new Promise<void>((done) => {
-      const unsubscribe = useDiscoveryStore.subscribe((state) => {
-        if (!state.isLoading) { unsubscribe(); done(); }
-      });
-    });
-  } else if (agentRegistry.getAvailableAgents().length === 0) {
-    await discovery.refresh();
-  }
+  await expertsDiscovered();
   const second = resolveTeamRouteContext(teamId);
   if (!second) {
     throw new Error(`Team "${team.name}" has no resolvable leader; cannot start this team run`);

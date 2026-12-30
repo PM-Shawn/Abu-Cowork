@@ -1,6 +1,6 @@
 import {
   Activity, AppWindow, Archive, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, AtSign, Ban, BarChart3, BookOpen, Bot, Brain, Building2, Calculator, Camera, ChartBar, Check, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, ChevronsUpDown, ChevronUp, Chrome, CircleCheck, CircleHelp,
-  Circle, CircleMinus, CircleStop, CircleX, Clock, CloudOff, Code, Compass, Copy, CornerDownRight, Cpu, Database, Download, Ellipsis, ExternalLink, Eye, EyeOff, File, FileArchive, FileCode, FileImage, FileJson, FilePen, FilePlus,
+  Circle, CircleMinus, CircleStop, CircleX, Clock, Cloud, CloudOff, Code, Compass, Copy, CornerDownRight, Cpu, Database, Download, Ellipsis, ExternalLink, Eye, EyeOff, File, FileArchive, FileCode, FileImage, FileJson, FilePen, FilePlus,
   FileSearch, FileText, FileType2, FileWarning, FileX, FlaskConical, Folder, FolderInput, FolderLock, FolderOpen, FolderPlus, GitBranch, Globe, Hand, Hash, Heart, History, ImageIcon, ImageOff, ImagePlus, Inbox, Info, LayoutGrid, Lightbulb, Link2, ListChecks, ListTree,
   LoaderCircle, Lock, LogIn, LogOut, Maximize2, Megaphone, MessageCircle, MessageSquare, MessageSquarePlus, Mic, Minimize2, Minus, Monitor, MonitorCog, MousePointer2, Palette, PanelLeft, PanelRight,
   Package, Paperclip, Pause, PawPrint, Pencil, PenLine, Pin, PinOff, Play, Plug, Plus, Presentation, Puzzle, Radio, Redo2, RefreshCw, RotateCcw, RotateCw, Save, Scale, Scan, ScanEye, ScanLine, Search, Send, Server, Settings, Settings2, Share, Sheet, Shield, ShieldAlert, ShieldCheck,
@@ -167,6 +167,8 @@ export const AppIcons = {
   capabilities: Zap,
   security: Shield,
   imChannels: Radio,
+  // 「设置 → 云端」 and the 「云端」 run location
+  cloud: Cloud,
   labs: FlaskConical,
   models: Settings2,
   memory: Brain,

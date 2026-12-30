@@ -1,0 +1,63 @@
+import { useMemo } from 'react';
+import { shownPlanSteps } from '@/core/tools/planSteps';
+import { TOOL_NAMES } from '@/core/tools/toolNames';
+import { format, useI18n } from '@/i18n';
+import enUS from '@/i18n/locales/en-US';
+import zhCN from '@/i18n/locales/zh-CN';
+import { useChatStore } from '@/stores/chatStore';
+import type { CloudConversationState } from '@/stores/cloudTaskStore';
+import type { Message, ToolCall } from '@/types';
+import type { PlannedStep } from '@/types/execution';
+import { getToolLabel, isMCPTool } from '@/utils/toolLabels';
+
+// The server omits isExecuting. Only an unanswered call in the current turn can still be running.
+function currentTool(messages: Message[], locale: string) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === 'user') break;
+    if (message.role !== 'assistant') continue;
+    const call = message.toolCalls?.slice().reverse().find(tool => !tool.hidden && tool.isExecuting !== false
+      && tool.result === undefined && !tool.isError && tool.name !== TOOL_NAMES.REPORT_PLAN);
+    if (!call || isMCPTool(call.name)) return;
+    const { label } = getToolLabel(call.name, {}, locale);
+    if (!label.includes(call.name)) return label;
+    return;
+  }
+}
+
+function reportedPlan(call: ToolCall): PlannedStep[] {
+  if (call.name !== TOOL_NAMES.REPORT_PLAN || !call.result || call.isError || !Array.isArray(call.input.steps)) return [];
+  // A rejection or timeout is also a normal tool result. Only the three accepted replies
+  // in memoryTools publish a plan. The server and the viewer may use different languages.
+  const result = call.result;
+  const count = call.input.steps.length;
+  const accepted = [zhCN, enUS].some(({ toolResult: { memory } }) =>
+    result.startsWith(memory.planApproved) || result.startsWith(memory.planApprovedTeam)
+    || result.startsWith(format(memory.planRecordedSteps, { count })));
+  return accepted ? shownPlanSteps(call.input.steps) : [];
+}
+
+function latestPlan(messages: Message[]) {
+  let snapshot: Message | undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const { plannedSteps, toolCalls } = messages[i];
+    if (plannedSteps?.length) snapshot ??= messages[i];
+    if (!toolCalls || messages[i].role !== 'assistant') continue;
+    for (let j = toolCalls.length - 1; j >= 0; j--) {
+      const steps = reportedPlan(toolCalls[j]);
+      if (steps.length) return { reported: steps, loopId: messages[i].loopId };
+    }
+  }
+  return { snapshot: snapshot?.plannedSteps, loopId: snapshot?.loopId };
+}
+
+export function useCloudProgress(localId: string | null, item: CloudConversationState | undefined) {
+  const { locale } = useI18n();
+  const id = localId ?? item?.id;
+  const messages = useChatStore(state => id ? state.conversations[id]?.messages : undefined);
+  const running = item?.status === 'running';
+  return useMemo(() => ({
+    tool: running && messages ? currentTool(messages, locale) : undefined,
+    ...latestPlan(messages ?? []),
+  }), [messages, running, locale]);
+}

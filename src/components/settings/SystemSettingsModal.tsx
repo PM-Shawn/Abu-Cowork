@@ -17,6 +17,8 @@ import EnterpriseSection from './sections/EnterpriseSection';
 import LabsSection from './sections/LabsSection';
 import PetSection from './sections/PetSection';
 import VoiceInputSection from './sections/VoiceInputSection';
+import CloudSettings from '@/components/cloud/CloudSettings';
+import { isCloudAvailable } from '@/core/cloud/bridge';
 import { IS_ENTERPRISE_BUILD, IS_PERSONAL_ACCOUNT_ENABLED } from '@/config/featureGates';
 import { useLabsFlag } from '@/core/labs/resolve';
 import { LABS_PET } from '@/core/labs/registry';
@@ -71,9 +73,10 @@ export default function SystemSettingsView() {
         ? [{ id: 'pet' as SystemSettingsTab, label: t.settings.petEnable, icon: AppIcons.pet }]
         : []),
     ],
-    // ④ 接入 — IM channels stands on its own
+    // ④ 接入 — IM channels, and the cloud server in the desktop app
     [
       { id: 'im-channels', label: t.imChannel.title, icon: AppIcons.imChannels },
+      ...(isCloudAvailable() ? [{ id: 'cloud' as const, label: t.cloud.title, icon: AppIcons.cloud }] : []),
     ],
     // ⑤ 支持 — enterprise mode is an enterprise-build-only trailing entry,
     // hidden in OSS builds (bind flow / business modules aren't public product).
@@ -106,6 +109,8 @@ export default function SystemSettingsView() {
         return <SandboxSection />;
       case 'im-channels':
         return <IMChannelSection />;
+      case 'cloud':
+        return <CloudSettings />;
       case 'personal-memory':
         return <PersonalMemorySection />;
       case 'soul':

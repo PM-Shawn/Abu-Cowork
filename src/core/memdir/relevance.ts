@@ -25,8 +25,10 @@
  */
 
 import type { MemoryHeader } from './types';
-import { scanMemoryFilesCached, readMemoryFile } from './scan';
+import { memoryField, memoryText } from './promptText';
+import { scanScopedMemories, readMemoryFile } from './scan';
 import { memoryFreshnessText } from './age';
+import { memoryHash } from './privateMemory';
 
 export const MAX_PER_MEMORY_BYTES = 4096;
 export const MAX_TURN_BYTES = 20 * 1024;
@@ -43,6 +45,8 @@ export interface RelevantMemory {
   updated: number;
   truncated: boolean;
 }
+
+type SelectedMemory = RelevantMemory & { bodyHash: string };
 
 interface ScoredHeader {
   header: MemoryHeader;
@@ -209,15 +213,8 @@ function truncateBody(body: string): { content: string; truncated: boolean } {
 export async function findRelevantMemories(
   query: string,
   workspacePath: string | null,
-): Promise<RelevantMemory[]> {
-  // 1. Scan global + workspace (cached, 5min TTL)
-  const [globalHeaders, wsHeaders] = await Promise.all([
-    scanMemoryFilesCached(null),
-    workspacePath ? scanMemoryFilesCached(workspacePath) : Promise.resolve([]),
-  ]);
-
-  // 2. Filter out private — they never enter Phase 2 injection
-  const candidates = [...globalHeaders, ...wsHeaders].filter(h => !h.private);
+): Promise<SelectedMemory[]> {
+  const candidates = (await scanScopedMemories(workspacePath)).filter(h => h.private === false);
   if (candidates.length === 0) return [];
 
   // 3. Score against query
@@ -252,12 +249,12 @@ export async function findRelevantMemories(
   }
 
   // 6. Read bodies, truncate, enforce session byte budget
-  const result: RelevantMemory[] = [];
+  const result: SelectedMemory[] = [];
   let totalBytes = 0;
   for (const { header } of selected) {
     if (totalBytes >= MAX_TURN_BYTES) break;
     const file = await readMemoryFile(header.filePath);
-    if (!file) continue;
+    if (file?.header.private !== false) continue;
     const { content, truncated } = truncateBody(file.content);
     if (totalBytes + content.length > MAX_TURN_BYTES) {
       // Skip this memory — over budget. Don't try to fit a smaller one
@@ -265,18 +262,35 @@ export async function findRelevantMemories(
       break;
     }
     result.push({
-      filename: header.filename,
-      filePath: header.filePath,
-      type: header.type,
-      name: header.name,
+      filename: file.header.filename,
+      filePath: file.header.filePath,
+      type: file.header.type,
+      name: file.header.name,
+      bodyHash: memoryHash(file.content),
       content,
-      updated: header.updated,
+      updated: file.header.updated,
       truncated,
     });
     totalBytes += content.length;
   }
 
   return result;
+}
+
+/** Check the whole body, including any text beyond the prompt budget. */
+export async function recheckRelevantMemories<T extends { filePath: string; bodyHash: string }>(
+  selected: readonly T[],
+): Promise<T[]> {
+  const reads = await Promise.allSettled(selected.map(memory => readMemoryFile(memory.filePath)));
+  return selected.filter((memory, i) => {
+    const read = reads[i];
+    if (read.status === 'rejected') {
+      console.warn('[Memory] Cannot confirm a selected memory before sending');
+      return false;
+    }
+    const file = read.value;
+    return file?.header.private === false && memoryHash(file.content) === memory.bodyHash;
+  });
 }
 
 /**
@@ -295,8 +309,8 @@ export function formatRelevantMemoriesSection(memories: readonly RelevantMemory[
     const stale = memoryFreshnessText(m.updated);
     const preamble = stale ? `[${stale}]\n\n` : '';
     return (
-      `<memory filename="${m.filename}" type="${m.type}" updated="${new Date(m.updated).toISOString().split('T')[0]}">\n` +
-      `${preamble}${m.content}\n` +
+      `<memory filename="${memoryField(m.filename).replaceAll('"', '&quot;')}" type="${m.type}" updated="${new Date(m.updated).toISOString().split('T')[0]}">\n` +
+      `${preamble}${memoryText(m.content)}\n` +
       `</memory>`
     );
   });

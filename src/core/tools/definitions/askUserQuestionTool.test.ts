@@ -1,7 +1,7 @@
 /**
  * Tests for askUserQuestionTool execute()
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { askUserQuestionTool } from './askUserQuestionTool';
 import * as bridge from '../../agent/permissionBridge';
 import type { UserQuestionResult } from '../../../types';
@@ -205,6 +205,15 @@ describe('askUserQuestionTool', () => {
       } finally {
         setLanguage(previous);
       }
+    });
+
+    it.each([MOCK_RESULT, { answers: [], chatReply: 'Later' }, null])('records what the person answered: %j', async (answer) => {
+      const reportMetadata = vi.fn();
+      const executePromise = askUserQuestionTool.execute(VALID_INPUT, { ...VALID_CONTEXT, reportMetadata });
+      await new Promise<void>((r) => setTimeout(r, 0));
+      bridge.resolveUserQuestion('tc-test', answer);
+      await executePromise;
+      expect(reportMetadata.mock.calls).toEqual(answer ? [[{ userQuestionAnswers: answer }]] : []);
     });
 
     it('returns a fallback message when result is null', async () => {

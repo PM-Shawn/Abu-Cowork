@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { computeRewindImpact, redoScope } from './rewindImpact';
+import { computeRewindImpact, leavesWith, redoScope, removedChanges } from './rewindImpact';
 import type { Message } from '@/types';
 
 function msg(id: string, role: Message['role'], loopId?: string): Message {
@@ -70,6 +70,33 @@ describe('computeRewindImpact', () => {
     const messages = [msg('u1', 'user', 'loop-1')];
     const impact = computeRewindImpact(messages, undefined, 'does-not-exist');
     expect(impact).toEqual({ hasLaterTurns: false, laterTurnsCount: 0 });
+  });
+});
+
+describe('removedChanges', () => {
+  const removed = ['r2', 'r3', 'r4'];
+
+  it('puts each write-back after the last of its runs', () => {
+    const writeBacks = [{ loopId: 'w1', runIds: ['r1'] }, { loopId: 'w2', runIds: ['r2', 'r3'] }, { loopId: 'w4', runIds: ['r4'] }, { loopId: 'w4b', runIds: ['r4'] }];
+    expect(removedChanges(removed, writeBacks)).toEqual({ loopIds: ['r2', 'r3', 'w2', 'r4', 'w4', 'w4b'], mixed: [] });
+  });
+  it('names a write-back that also wrote results of a turn that stays', () => {
+    expect(removedChanges(removed, [{ loopId: 'w', runIds: ['r1', 'r2'] }])).toEqual({ loopIds: ['r2', 'w', 'r3', 'r4'], mixed: ['w'] });
+  });
+  it('knows a write-back of an earlier version by its one run', () => {
+    expect(removedChanges(removed, [{ loopId: 'w', runId: 'r3' }])).toEqual({ loopIds: ['r2', 'r3', 'w', 'r4'], mixed: [] });
+  });
+  it('leaves out a write-back that changed no file and one that names no run', () => {
+    expect(removedChanges(removed, [{ loopId: null, runIds: ['r2'] }, { loopId: 'w' }])).toEqual({ loopIds: removed, mixed: [] });
+  });
+});
+
+describe('leavesWith', () => {
+  it('is true once every run of the write-back leaves', () => {
+    expect(leavesWith(['r2', 'r3'], { loopId: 'w', runIds: ['r2', 'r3'] })).toBe(true);
+    expect(leavesWith(['r3'], { loopId: 'w', runIds: ['r2', 'r3'] })).toBe(false);
+    expect(leavesWith(['r3'], { loopId: null, runId: 'r3' })).toBe(true);
+    expect(leavesWith(['r3'], { loopId: 'w' })).toBe(false);
   });
 });
 

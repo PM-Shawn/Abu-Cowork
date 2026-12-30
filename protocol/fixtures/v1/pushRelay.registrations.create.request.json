@@ -1,0 +1,1 @@
+{"platform":"apns","pushToken":"apns-example-token","serverPublicKey":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","appAttest":{"keyId":"AQID","attestation":"BAUG"}}

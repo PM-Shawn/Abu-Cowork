@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"event","params":{"seq":14,"type":"conversation.usage","conversationId":"conversation-1","payload":{"conversationId":"conversation-1","usage":{"percent":6,"tokensUsed":12000,"tokensMax":200000,"messageCountAtPublish":4,"breakdown":{"version":1,"systemPrompt":5000,"tools":4000,"mcp":0,"skills":1000,"conversation":2000}}}}}

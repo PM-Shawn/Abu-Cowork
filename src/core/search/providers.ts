@@ -7,11 +7,15 @@
  * - Tavily Search API
  * - SearXNG (self-hosted, no API key needed)
  *
- * All HTTP requests use getTauriFetch() to bypass CORS.
+ * Desktop requests use getTauriFetch(). The daemon supplies its own transport.
  */
 
 import type { SearchResult, WebSearchResponse } from '../../types';
 import { getTauriFetch } from '../llm/tauriFetch';
+
+export type SearchFetch = (url: string, init: {
+  method: string; headers: Record<string, string>; body?: string;
+}) => Promise<Pick<Response, 'ok' | 'status' | 'text' | 'json'>>;
 
 export interface SearchOptions {
   count: number;
@@ -34,10 +38,10 @@ function extractDomain(url: string): string {
 
 // --- Bing Web Search API ---
 
-export function createBingProvider(apiKey: string): SearchProvider {
+export function createBingProvider(apiKey: string, request?: SearchFetch): SearchProvider {
   return {
     async search(query: string, options: SearchOptions): Promise<WebSearchResponse> {
-      const fetchFn = await getTauriFetch();
+      const fetchFn = request ?? await getTauriFetch();
       const params = new URLSearchParams({
         q: query,
         count: String(options.count),
@@ -86,10 +90,10 @@ export function createBingProvider(apiKey: string): SearchProvider {
 
 // --- Brave Search API ---
 
-export function createBraveProvider(apiKey: string): SearchProvider {
+export function createBraveProvider(apiKey: string, request?: SearchFetch): SearchProvider {
   return {
     async search(query: string, options: SearchOptions): Promise<WebSearchResponse> {
-      const fetchFn = await getTauriFetch();
+      const fetchFn = request ?? await getTauriFetch();
       const params = new URLSearchParams({
         q: query,
         count: String(options.count),
@@ -138,10 +142,10 @@ export function createBraveProvider(apiKey: string): SearchProvider {
 
 // --- Tavily Search API ---
 
-export function createTavilyProvider(apiKey: string): SearchProvider {
+export function createTavilyProvider(apiKey: string, request?: SearchFetch): SearchProvider {
   return {
     async search(query: string, options: SearchOptions): Promise<WebSearchResponse> {
-      const fetchFn = await getTauriFetch();
+      const fetchFn = request ?? await getTauriFetch();
 
       const response = await fetchFn('https://api.tavily.com/search', {
         method: 'POST',
@@ -185,10 +189,10 @@ export function createTavilyProvider(apiKey: string): SearchProvider {
 
 // --- SearXNG (self-hosted) ---
 
-export function createSearXNGProvider(baseUrl: string): SearchProvider {
+export function createSearXNGProvider(baseUrl: string, request?: SearchFetch): SearchProvider {
   return {
     async search(query: string, options: SearchOptions): Promise<WebSearchResponse> {
-      const fetchFn = await getTauriFetch();
+      const fetchFn = request ?? await getTauriFetch();
       const cleanBaseUrl = baseUrl.replace(/\/+$/, '');
       const params = new URLSearchParams({
         q: query,
@@ -240,15 +244,16 @@ export function createSearchProvider(
   providerType: WebSearchProviderType,
   apiKey: string,
   baseUrl?: string,
+  request?: SearchFetch,
 ): SearchProvider {
   switch (providerType) {
     case 'bing':
-      return createBingProvider(apiKey);
+      return createBingProvider(apiKey, request);
     case 'brave':
-      return createBraveProvider(apiKey);
+      return createBraveProvider(apiKey, request);
     case 'tavily':
-      return createTavilyProvider(apiKey);
+      return createTavilyProvider(apiKey, request);
     case 'searxng':
-      return createSearXNGProvider(baseUrl || '');
+      return createSearXNGProvider(baseUrl || '', request);
   }
 }

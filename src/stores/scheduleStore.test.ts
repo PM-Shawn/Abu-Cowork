@@ -451,6 +451,7 @@ describe('scheduleStore', () => {
       };
       applyCatchupOnRehydrate(tasks, now);
       expect(tasks.t1.nextRunAt).toBe(now);
+      expect(tasks.t1.catchupPending).toBe(true);
     });
 
     it('picks the natural next slot when no run has been missed', () => {

@@ -38,6 +38,11 @@ export async function releaseToolApproval(decision: ToolApprovalDecision): Promi
   }
 }
 
+/** The refusal of an operation authorization, keeping whether the person cancelled it. */
+export function operationDenial(denied: Exclude<OperationAuthorizationDecision, { decision: 'allow' }>): ToolApprovalDecision {
+  return { decision: 'deny', reason: denied.reason, ...(denied.denialKind === 'user-cancelled' ? { cancelledByUser: true as const } : {}) };
+}
+
 /** A synchronous allow has passed every check immediately before consumption. */
 export function finalizeToolApproval(decision: ToolApprovalDecision): ToolApprovalDecision | Promise<ToolApprovalDecision> {
   const operation = operations.get(decision);
@@ -47,12 +52,12 @@ export function finalizeToolApproval(decision: ToolApprovalDecision): ToolApprov
     return operation.authorization!.authorize(operation.input).then(result => {
       if (result.decision === 'allow') return decision;
       operation.recordDenial(result);
-      return { decision: 'deny', reason: result.reason };
+      return operationDenial(result);
     });
   }
   if (checked.decision === 'deny') {
     operation.recordDenial(checked);
-    return { decision: 'deny', reason: checked.reason };
+    return operationDenial(checked);
   }
   const permissions = operation.checkPermissions?.();
   if (permissions instanceof Promise) return permissions.then(result => result ?? decision);

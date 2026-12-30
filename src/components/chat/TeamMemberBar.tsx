@@ -4,9 +4,10 @@ import type { TranslationDict } from '@/i18n/types';
 import { usePreviewStore } from '@/stores/previewStore';
 import { usePluginStore } from '@/stores/pluginStore';
 import { memberDefByName, useTeamDispatches } from '@/components/team/useTeamDispatches';
-import { requestDispatchCancel } from '@/core/agent/dispatchCancel';
+import StopDispatchButton from '@/components/team/StopDispatchButton';
+import { stopTargetOf } from '@/components/team/teamDispatches';
 import AgentAvatar from '@/components/common/AgentAvatar';
-import { Button, IconButton } from '@/components/ds/button';
+import { IconButton } from '@/components/ds/button';
 import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
 import { Pressable } from '@/components/ds/pressable';
@@ -141,19 +142,15 @@ export default function TeamMemberBar({ conversationId }: { conversationId: stri
         </Pressable>
       ))}
       <UnresolvedMembersPill t={t} unresolved={unresolved} onOpen={() => openTeam(conversationId)} />
-      {members.map((m) => ({ m, running: m.dispatches.find((d) => d.live && d.status === 'running') })).filter((x) => x.running).map(({ m, running }) => (
-        <Button
-          key={`stop-${m.agent}`}
-          variant="secondary"
-          size="sm"
-          icon={AppIcons.stop}
-          onClick={() => running && requestDispatchCancel(running.key)}
-          aria-label={format(t.workspace.teamStopDispatch, { member: m.agent })}
-          title={format(t.workspace.teamStopDispatch, { member: m.agent })}
-        >
-          <span className="truncate">{format(t.workspace.teamStopDispatchShortNamed, { member: m.agent })}</span>
-        </Button>
-      ))}
+      {members.map((m) => {
+        const running = m.dispatches.find((d) => stopTargetOf(d));
+        const stop = running && stopTargetOf(running);
+        return stop && (
+          <StopDispatchButton key={`stop-${m.agent}-${running.key}`} conversationId={conversationId} target={stop} member={m.agent}>
+            <span className="truncate">{format(t.workspace.teamStopDispatchShortNamed, { member: m.agent })}</span>
+          </StopDispatchButton>
+        );
+      })}
       {toggle}
       {barSpinner}
     </div>

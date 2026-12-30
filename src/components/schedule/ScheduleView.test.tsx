@@ -5,6 +5,7 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Button } from '@/components/ds/button';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { cloudConnection } from '@/core/cloud/connection';
 import { getI18n, initLanguage } from '@/i18n';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import type { ScheduledTask } from '@/types/schedule';
@@ -30,6 +31,7 @@ const task = (id: string, name: string, createdAt: number, extra: Partial<Schedu
 
 const seed = (...tasks: ScheduledTask[]) => useScheduleStore.setState({
   tasks: Object.fromEntries(tasks.map((item) => [item.id, item])),
+  cloudTasks: {},
   selectedTaskId: null,
   showEditor: false,
   editingTaskId: null,
@@ -47,7 +49,7 @@ describe('ScheduleView', () => {
     seed();
   });
 
-  afterEach(() => cleanup());
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
   it('says so when there is no task yet', () => {
     renderView();
@@ -71,6 +73,22 @@ describe('ScheduleView', () => {
     expect(card('a').parentElement).toHaveAttribute('data-automation-entry', 'a');
     expect(toggleOf('任务 A')).toBeChecked();
     expect(toggleOf('任务 B')).not.toBeChecked();
+  });
+
+  it('shows a cloud task in the list and pauses it through the connected server', async () => {
+    const user = userEvent.setup();
+    const call = vi.fn().mockResolvedValue({ ok: true });
+    vi.spyOn(cloudConnection, 'automationSession').mockReturnValue({ serverId: 'server', capabilities: ['schedules'], call });
+    useScheduleStore.getState().receiveCloudTask(task('cloud-task', '云端周报', 100, { location: 'cloud' }));
+    renderView();
+    expect(screen.queryByText(getI18n().schedule.onlyRunWhileAwake)).toBeNull();
+    await user.click(toggleOf('云端周报'));
+    expect(call).toHaveBeenCalledWith('schedules.pause', expect.objectContaining({ scheduleId: 'cloud-task', paused: true }));
+    expect(toggleOf('云端周报')).not.toBeChecked();
+    expect(useScheduleStore.getState().tasks['cloud-task']).toBeUndefined();
+    await user.click(card('cloud-task'));
+    expect(screen.getByRole('heading', { name: '云端周报' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: getI18n().schedule.runNow })).toBeNull();
   });
 
   it('opens the task from the keyboard when its card has the focus', async () => {

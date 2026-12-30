@@ -4,14 +4,15 @@ import { Dialog } from '@/components/ds/dialog';
 import { format, useI18n } from '@/i18n';
 import type { TranslationDict } from '@/i18n/types';
 import type {
-  TurnUndoAction,
+  PlannedFile,
   TurnUndoDirection,
   TurnUndoPlan,
   TurnUndoSkipReason,
 } from '@/core/session/turnUndo';
 
 // eslint-disable-next-line react-refresh/only-export-components
-export function actionLabel(t: TranslationDict, direction: TurnUndoDirection, action: TurnUndoAction): string {
+export function actionLabel(t: TranslationDict, direction: TurnUndoDirection, action: PlannedFile['action']): string {
+  if (action === 'delete') return t.chat.undoActionDelete;
   if (direction === 'undo') {
     if (action === 'trash') return t.chat.undoActionTrash;
     if (action === 'put-back') return t.chat.undoActionPutBack;
@@ -28,6 +29,8 @@ export function reasonLabel(t: TranslationDict, direction: TurnUndoDirection, re
   if (reason === 'too-large') return t.chat.undoReasonTooLarge;
   if (reason === 'folder-gone') return t.chat.undoReasonFolderGone;
   if (reason === 'not-authorized') return t.chat.undoReasonNotAuthorized;
+  if (reason === 'not-on-server') return t.chat.undoReasonNotOnServer;
+  if (reason === 'written-together') return t.chat.undoReasonWrittenTogether;
   return direction === 'undo' ? t.chat.undoReasonChangedSince : t.chat.reapplyReasonChangedSince;
 }
 

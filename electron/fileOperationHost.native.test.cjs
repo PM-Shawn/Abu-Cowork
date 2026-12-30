@@ -57,6 +57,19 @@ test('a real processor receives a retained input copy and its directory is clean
   assert.deepEqual(await fs.readdir(path.join(root, 'processors')), []);
 });
 
+test('a device read rejects growth after stat before reading or starting a processor', async t => {
+  const { root, file, sender, dispatch, sessions, target } = await fixture(t);
+  const input = { ...target('read'), remoteDeviceRead: true };
+  const { session } = await dispatch(sender, 'open', { targets: [input] });
+  sessions.push({ session, sender });
+  const { reference } = await dispatch(sender, 'observe', { session, ...input });
+  assert.equal((await dispatch(sender, 'stat', { session, reference })).size, 8);
+  await fs.truncate(file, 50 * 1024 ** 2 + 1);
+  await assert.rejects(dispatch(sender, 'read', { session, reference }));
+  await assert.rejects(dispatch(sender, 'processor', { session, reference, program: 'python', args: ['-V', null] }));
+  assert.equal((await fs.readdir(root)).includes('processors'), false);
+});
+
 test('a cancelled processor cannot consume another call or reopen its source', async t => {
   const { sender, dispatch, target, open } = await fixture(t);
   const session = await open('read');

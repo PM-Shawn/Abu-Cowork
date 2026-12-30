@@ -69,6 +69,7 @@ import { scopeSubagentLoopProgress } from '@/core/agent/subagentProgressIdentity
 import { getCurrentAgentRunContext } from '../agentRunContext';
 import { getSettingsMirrorReader } from '../settingsMirror';
 import { sendRequest } from '../rpcClient';
+import { currentRuntimeHost } from '../runtimeHostContext';
 import type { ShimThrowKind } from './shimThrowKind';
 
 /**
@@ -79,15 +80,18 @@ export const SHIM_THROW_KIND: ShimThrowKind = 'input-check';
 
 export async function runSubagent(options: SubagentLoopOptions): Promise<SubagentResult> {
   const ctx = getCurrentAgentRunContext();
+  const host = currentRuntimeHost();
+  host?.signal.throwIfAborted();
   // The shell retains the original route ownership and checks its live gate.
   const admission = await sendRequest('agent.assertDirectDelegateEnabled', { runId: ctx.runId });
   if (!admission || typeof admission !== 'object' || (admission as { allowed?: unknown }).allowed !== true) {
     throw new Error('Direct delegate admission denied');
   }
+  host?.signal.throwIfAborted();
 
   const fullOptions: SubagentLoopOptions = {
     ...options,
-    settingsReader: options.settingsReader ?? getSettingsMirrorReader(),
+    settingsReader: options.settingsReader ?? host?.settingsReader ?? getSettingsMirrorReader(),
     toolInvoker: ctx.toolInvoker,
     capsPort: ctx.capsPort,
     workspaceReader: ctx.workspaceReader,

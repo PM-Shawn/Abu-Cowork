@@ -2,7 +2,7 @@ import { invokeElectronMedia } from '@/utils/electronHost';
 import type { ImageEditAttachment, ImageEditRequest, ImageEditTool, MediaFileRef } from '@/types/media';
 import { useChatStore } from '@/stores/chatStore';
 import { findImageEditEntry, useImageEditStore } from '@/stores/imageEditStore';
-import { readComposerDraft, writeComposerDraft } from '@/stores/composerDraftStore';
+import { leaveEditedMessage, readComposerDraft, writeComposerDraft } from '@/stores/composerDraftStore';
 
 export function restoreImageEditing(request: ImageEditRequest, composerKey: string, scope: string) {
   const source = request.attachmentRefs.find(attachment => attachment.kind === 'source');
@@ -19,7 +19,7 @@ export function restoreImageEditing(request: ImageEditRequest, composerKey: stri
     prompt: request.prompt, comments: request.comments, markup: request.markup, region: request.region, activeTool: 'prompt' as const,
   } };
   store.activate(entry);
-  writeComposerDraft(composerKey, { ...readComposerDraft(composerKey), text: entry.draft.prompt });
+  writeComposerDraft(composerKey, { ...leaveEditedMessage(readComposerDraft(composerKey)), text: entry.draft.prompt });
   return source.fileRef.originalPath;
 }
 
@@ -41,7 +41,7 @@ export async function activateImageEditing({ composerKey, conversationId, scope,
     return false;
   }
   const store = useImageEditStore.getState();
-  const composer = readComposerDraft(composerKey);
+  const composer = leaveEditedMessage(readComposerDraft(composerKey));
   const previousKey = store.active[composerKey];
   if (previousKey && previousKey !== key) store.setPrompt(previousKey, composer.text);
   const artifact = useChatStore.getState().conversations[conversationId]?.messages.flatMap(message => message.mediaArtifacts ?? []).find(item => item.fileRef.originalPath === filePath);

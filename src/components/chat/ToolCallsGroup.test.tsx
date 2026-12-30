@@ -154,6 +154,14 @@ describe('ToolCallsGroup status icons', () => {
     input: {},
     ...extra,
   });
+  it('names a device file read in the header and the expanded row', () => {
+    render(<ToolCallsGroup toolCalls={[call('r', 'read_device_file', { isExecuting: true })]} />);
+    const header = screen.getByRole('button');
+    expect(header.textContent).toContain('Read a file on this computer');
+    fireEvent.click(header);
+    expect(document.body.textContent).not.toContain('read_device_file');
+  });
+
   it('spins once in the header while two tools run', () => {
     render(
       <ToolCallsGroup

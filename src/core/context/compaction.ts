@@ -95,6 +95,14 @@ async function restoreFiles(
 }
 
 /**
+ * How much of the newest steps a compaction keeps: a share of the room, or a
+ * token count. A run whose progress was saved while it compacted under the
+ * token count resumes with that count, so it summarizes the same steps its saved
+ * summary covers.
+ */
+export type CompactionRetain = { retainShare: number } | { retainTokens: number };
+
+/**
  * Compact one history: summarize everything before the newest steps worth
  * `retainShare` of the room and return the marker that records it. The room is
  * what the conversation may use: the input budget minus `fixedTokens` (the
@@ -109,10 +117,10 @@ export async function compactHistory(params: {
   history: Message[];
   inputBudget: number;
   fixedTokens: number;
-  retainShare: number;
   source: 'auto' | 'manual';
   loopId?: string;
   summary: SummaryRequest;
+  summaryProgress?: { text?: string; save(text: string): Promise<void> };
   /**
    * Fits the complete summary request, including its instruction, into the window.
    * Needed after the provider refused a request as too long: the view up to
@@ -121,16 +129,17 @@ export async function compactHistory(params: {
   fitSummaryInput?: (messages: Message[]) => Message[];
   readFile: RestoredFileReader;
   now: () => number;
-}): Promise<Message | null> {
+} & CompactionRetain): Promise<Message | null> {
   const room = Math.max(0, params.inputBudget - params.fixedTokens);
   const plan = planStepCompaction(params.history, {
-    retainTokens: Math.floor(room * params.retainShare),
+    retainTokens: 'retainTokens' in params ? params.retainTokens : Math.floor(room * params.retainShare),
     userMessageBudget: keptBudget(room, USER_MESSAGE_BUDGET_TOKENS),
     estimateTokens: estimateMessageTokens,
   });
   if (!plan) return null;
   const summarize = textOnly(plan.summarize);
-  const summaryText = await writeCompactionSummary(summarize, params.summary, params.fitSummaryInput);
+  const summaryText = params.summaryProgress?.text ?? await writeCompactionSummary(summarize, params.summary, params.fitSummaryInput);
+  if (params.summaryProgress && params.summaryProgress.text === undefined) await params.summaryProgress.save(summaryText);
   params.summary.signal?.throwIfAborted();
   const restoredFiles = await restoreFiles(plan.readFilePaths, params.readFile, room, params.summary.signal);
   params.summary.signal?.throwIfAborted();

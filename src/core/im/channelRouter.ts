@@ -10,6 +10,7 @@
 
 import { useIMChannelStore } from '../../stores/imChannelStore';
 import { useChatStore } from '../../stores/chatStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import { runAgentLoopDispatched, type AgentLoopDispatchResult } from '../agent/agentLoopRunner';
 import { buildIMRunPermissionCeiling } from '../permissions/runPermissionCeiling';
 import { createAuthorizationScope, disposeAuthorizationScope, scopedAuthorizeWorkspace } from '../tools/pathSafety';
@@ -446,6 +447,7 @@ class IMChannelRouter {
       }
 
       // 1. Session resolution
+      for (const folder of channel.workspacePaths) await registerProject(folder);
       const resolveResult = sessionMapper.resolve(message, channel, capability);
       const { session, isRecovered, hasRecoverableSession, recoverableContext } = resolveResult;
 

@@ -6,6 +6,7 @@
  */
 
 import type { IMReplyContext } from './im';
+import type { AutomationLocation } from './schedule';
 
 // Re-export shared IM types for backwards compatibility
 export type { IMPlatform, IMReplyContext } from './im';
@@ -23,6 +24,7 @@ export interface FileSource {
   type: 'file';
   /** Path to watch (file or directory) */
   path: string;
+  cloudFolderId?: string;
   /** File events to listen for */
   events: ('create' | 'modify' | 'delete')[];
   /** Glob pattern filter, e.g. "*.log" (optional) */
@@ -114,6 +116,7 @@ export interface TriggerAction {
   prompt: string;
   /** Workspace path for the agent (optional) */
   workspacePath?: string;
+  cloudFolderId?: string;
   /** Capability level (default: read_tools) */
   capability?: TriggerCapability;
   /** Custom permissions (only used when capability='custom') */
@@ -183,6 +186,8 @@ export interface Trigger {
   name: string;
   description?: string;
   status: TriggerStatus;
+  location?: AutomationLocation;
+  timezone?: string;
   source: TriggerSource;
   filter: TriggerFilter;
   action: TriggerAction;

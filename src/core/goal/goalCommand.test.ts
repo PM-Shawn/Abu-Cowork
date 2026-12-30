@@ -10,6 +10,7 @@ import { applyGoalCommand, checkGoalCreatable, clearGoalForReplacement, createGo
 import { disarmGoal, isGoalArmed, resetGoalActivationsForTest } from './goalActivation';
 import { completeConversationGoal, getGoal, startConversationGoalRound } from './goalService';
 import { goalRef } from './goalTypes';
+import { installDesktopGoalPorts } from './desktopPorts';
 
 const cancelStreaming = vi.fn();
 
@@ -22,6 +23,8 @@ function seed(over: Partial<Conversation> = {}): void {
 }
 
 describe('goalCommand', () => {
+  beforeEach(() => installDesktopGoalPorts());
+
   describe('parseGoalCommand', () => {
     it('ignores anything that is not /goal', () => {
       expect(parseGoalCommand('hello')).toBeNull();
@@ -150,6 +153,13 @@ describe('goalCommand', () => {
     it('shows the status of the current goal', () => {
       createGoalFromCommand('c1', '整理合同');
       expect(applyGoalCommand('c1', { kind: 'status' }).message).toContain('整理合同');
+    });
+
+    it('never pauses a read-only round through local cancellation', () => {
+      createGoalFromCommand('c1', 'o');
+      seed({ goal: getGoal('c1'), status: 'running', readOnly: true });
+      expect(applyGoalCommand('c1', { kind: 'pause' }).ok).toBe(false);
+      expect(cancelStreaming).not.toHaveBeenCalled();
     });
 
     it('pausing stops the round in flight', () => {

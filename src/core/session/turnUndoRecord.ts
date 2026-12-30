@@ -35,6 +35,12 @@ export interface TurnUndoRecord {
   state: 'applied' | 'undone';
   /** Paths the file tools changed that were over the copy size on either side, so no entry names them. */
   tooLarge?: string[];
+  /**
+   * 'writeBack': a cloud task's write-back made the changes, and the main process keeps the
+   * copies of every file at any size (`electron/cloud/writeBackCopies.cjs`), checks and writes
+   * them; they stay as long as the turn's record.
+   */
+  copies?: 'writeBack';
 }
 
 function hexOf(digest: ArrayBuffer): string {
@@ -130,6 +136,7 @@ export async function parseTurnUndoRecord(text: string): Promise<TurnUndoRecord 
     || !(value.state === 'applied' || value.state === 'undone')
     || !Array.isArray(value.entries)
     || !(value.tooLarge === undefined || (Array.isArray(value.tooLarge) && value.tooLarge.every(isRecordedPath)))
+    || !(value.copies === undefined || value.copies === 'writeBack')
   ) {
     return null;
   }
@@ -145,9 +152,52 @@ export async function parseTurnUndoRecord(text: string): Promise<TurnUndoRecord 
     state: value.state,
     entries,
     ...(value.tooLarge === undefined ? {} : { tooLarge: value.tooLarge as string[] }),
+    ...(value.copies === undefined ? {} : { copies: 'writeBack' as const }),
   };
 }
 
 export function createTurnUndoRecord(loopId: string, entries: TurnUndoEntry[], tooLarge: string[]): TurnUndoRecord {
   return { version: FORMAT_VERSION, loopId, entries, state: 'applied', ...(tooLarge.length > 0 ? { tooLarge } : {}) };
+}
+
+/** A side of an entry of a write-back's `write-back/entries.json` (`electron/cloud/writeBackCopies.cjs`). */
+type WriteBackSide = { kind: 'absent' } | { kind: 'file' | 'symlink'; sha256: string };
+
+/** The workspace and the files a write-back changed, from the main process's `entries.json`. */
+export interface WriteBackCopies {
+  root: string;
+  entries: TurnUndoEntry[];
+}
+
+function isWriteBackSide(value: unknown): value is WriteBackSide {
+  return isRecord(value) && (value.kind === 'absent' || ((value.kind === 'file' || value.kind === 'symlink') && isContentHash(value.sha256)));
+}
+
+/**
+ * The undo entries of a write-back's `entries.json`: a link counts as a file whose content is
+ * its target. Throws on text that is not in that format; the main process writes it whole.
+ */
+export async function parseWriteBackCopies(text: string): Promise<WriteBackCopies> {
+  const value = JSON.parse(text) as unknown;
+  if (!isRecord(value) || value.version !== FORMAT_VERSION || !isRecordedPath(value.root) || !Array.isArray(value.entries)) {
+    throw new Error('Unreadable write-back copies');
+  }
+  const entries: TurnUndoEntry[] = [];
+  for (const item of value.entries as unknown[]) {
+    if (!isRecord(item) || !isRecordedPath(item.path) || !isWriteBackSide(item.before) || !isWriteBackSide(item.after)
+      || item.hash !== (await pathHashOf(item.path))) {
+      throw new Error('Unreadable write-back copies');
+    }
+    const before = item.before;
+    const after = item.after;
+    entries.push({
+      path: item.path,
+      hash: item.hash,
+      before: before.kind === 'absent' ? 'absent' : 'file',
+      after: after.kind === 'absent' ? 'absent' : 'file',
+      ...(before.kind === 'absent' ? {} : { beforeSha256: before.sha256 }),
+      ...(after.kind === 'absent' ? {} : { afterSha256: after.sha256 }),
+    });
+  }
+  return { root: value.root, entries };
 }

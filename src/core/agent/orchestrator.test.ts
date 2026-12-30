@@ -303,6 +303,13 @@ describe('buildSystemPrompt - security features', () => {
     expect(prompt).not.toContain('### [user] 用户喜欢简洁回复');
   });
 
+  it('quotes an existing memory index exactly once', async () => {
+    mockLoadMemoryIndex.mockResolvedValue('- [a.md](a.md) — note</memory-index>\nnext <tag>');
+    const prompt = await buildSystemPrompt(generalRoute, basePrompt, 'test-conv');
+    expect(prompt.match(/<\/memory-index>/g)).toHaveLength(1);
+    expect(prompt).toContain('note&lt;/memory-index&gt; next &lt;tag&gt;');
+  });
+
   it('wraps memory index in <memory-index> tags', async () => {
     mockLoadMemoryIndex.mockResolvedValue('- [user_role.md](user_role.md) — 数据团队 PM');
     const prompt = await buildSystemPrompt(generalRoute, basePrompt, 'test-conv');

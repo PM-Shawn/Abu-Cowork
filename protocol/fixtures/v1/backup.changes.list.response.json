@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"result":{"items":[{"id":3,"kind":"passphrase","deviceId":"desktop-2","deviceName":"Home computer","changedAt":1796803100000},{"id":4,"kind":"autoBackupLocation","deviceId":"desktop-2","deviceName":"Home computer","changedAt":1796803200000}]}}

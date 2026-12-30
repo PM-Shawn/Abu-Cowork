@@ -6,6 +6,8 @@ export interface ConfirmOptions {
   message?: ReactNode;
   // The specific action, e.g. "Delete" — never "OK".
   confirmLabel: string;
+  // The cancelling button when it is an action of its own, e.g. "Keep waiting"; "Cancel" by default.
+  cancelLabel?: string;
   tone?: 'default' | 'danger';
 }
 

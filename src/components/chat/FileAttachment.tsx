@@ -1,4 +1,4 @@
-import { memo, useState, useEffect, useCallback } from 'react';
+import { memo, useState, useEffect, useCallback, type ReactNode } from 'react';
 import { usePreviewStore } from '@/stores/previewStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useToastStore } from '@/stores/toastStore';
@@ -8,9 +8,11 @@ import { cn } from '@/lib/utils';
 import { loadLocalImage, getBaseName, isLocalFilePath } from '@/utils/pathUtils';
 import { isRunByDefault } from '@/utils/runByDefault';
 import { resolveFileSource, type ResolvedSource } from '@/core/session/outputSnapshots';
+import { isUNCPath } from '@/core/tools/pathSafety';
 import { Button, IconButton } from '@/components/ds/button';
 import { Pressable } from '@/components/ds/pressable';
 import { Icon } from '@/components/ds/icon';
+import { Spinner } from '@/components/ds/spinner';
 import { AppIcons, type AppIconName } from '@/components/ds/icons';
 import { activateImageEditing } from '@/core/media/imageEditing';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
@@ -112,6 +114,51 @@ interface FileAttachmentProps {
 const FILE_CARD = 'flex w-full items-center gap-3 rounded-panel border border-separator bg-surface px-4 py-3';
 const FILE_ICON_BOX = 'flex h-10 w-10 shrink-0 items-center justify-center rounded-control bg-fill';
 
+/** A file as an icon, its name and one line about it, which open it, with its actions (`children`) beside them. */
+export function FileCard({ filePath, description, opening = false, onOpen, children }: {
+  filePath: string;
+  /** One sentence shown under the file name in place of the type label. */
+  description?: string;
+  /** The file is being fetched to be opened. */
+  opening?: boolean;
+  onOpen: () => void;
+  children: ReactNode;
+}) {
+  const { t } = useI18n();
+  const { icon, label, category } = getFileTypeInfo(filePath);
+  const fileName = getBaseName(filePath);
+  return (
+    <div className={cn(FILE_CARD, 'transition-colors duration-fast hover:border-control-border')}>
+      <Pressable
+        onClick={onOpen}
+        className="flex min-w-0 flex-1 items-center gap-3 rounded-control text-left"
+        title={t.chat.clickToPreview}
+      >
+        <span className={FILE_ICON_BOX}>
+          {opening
+            ? <Spinner label={t.common.loading} labelHidden size="lg" />
+            : <Icon icon={icon} size="lg" className="text-label-secondary" />}
+        </span>
+        <span className="flex min-w-0 flex-col">
+          <span className="truncate text-ui font-medium text-label" title={fileName}>
+            {fileName.replace(/\.[^/.]+$/, '') || fileName}
+          </span>
+          {description ? (
+            <span className="truncate text-caption text-label-tertiary" title={description}>
+              {description}
+            </span>
+          ) : (
+            <span className="text-caption text-label-tertiary">
+              {category} · {label}
+            </span>
+          )}
+        </span>
+      </Pressable>
+      {children}
+    </div>
+  );
+}
+
 export default function FileAttachment({ filePath, description, declared = false }: FileAttachmentProps) {
   const openPreview = usePreviewStore((s) => s.openPreview);
   // Read conversationId directly from store rather than threading via props through
@@ -128,7 +175,6 @@ export default function FileAttachment({ filePath, description, declared = false
   const outputsRev = useChatStore((s) => (conversationId ? s.outputsRev[conversationId] ?? 0 : 0));
   const workspacePath = useChatStore((s) => (conversationId ? (s.conversations[conversationId]?.workspacePath ?? null) : null));
   const { t } = useI18n();
-  const { icon: fileIcon, label, category } = getFileTypeInfo(filePath);
   const fileName = getBaseName(filePath);
   const showThumbnail = isImageFile(filePath);
   const { label: openWithLabel, icon: openWithIcon } = getOpenWithInfo(filePath, { preview: t.chat.openWithPreview, browser: t.chat.openWithBrowser });
@@ -315,34 +361,7 @@ export default function FileAttachment({ filePath, description, declared = false
 
   // Default: icon + text card
   return (
-    <div className={cn(FILE_CARD, 'transition-colors duration-fast hover:border-control-border')}>
-      {/* File card area - clickable to preview */}
-      <Pressable
-        onClick={handleClick}
-        className="flex min-w-0 flex-1 items-center gap-3 rounded-control text-left"
-        title={t.chat.clickToPreview}
-      >
-        <span className={FILE_ICON_BOX}>
-          <Icon icon={fileIcon} size="lg" className="text-label-secondary" />
-        </span>
-
-        {/* File Info */}
-        <span className="flex min-w-0 flex-col">
-          <span className="truncate text-ui font-medium text-label" title={fileName}>
-            {fileName.replace(/\.[^/.]+$/, '') || fileName}
-          </span>
-          {description ? (
-            <span className="truncate text-caption text-label-tertiary" title={description}>
-              {description}
-            </span>
-          ) : (
-            <span className="text-caption text-label-tertiary">
-              {category} · {label}
-            </span>
-          )}
-        </span>
-      </Pressable>
-
+    <FileCard filePath={filePath} description={description} onOpen={handleClick}>
       {revealOnly ? (
         <Button variant="secondary" size="sm" icon={AppIcons.folderOpen} onClick={handleRevealInFileManager} className="whitespace-nowrap">
           {t.chat.openInFinder}
@@ -364,12 +383,18 @@ export default function FileAttachment({ filePath, description, declared = false
           )}
         </>
       )}
-    </div>
+    </FileCard>
   );
 }
 
-// Small square thumbnail for images referenced in markdown text
+// Small square thumbnail for images referenced in markdown text. The page itself is a
+// file: document, so any other address would be resolved against the file system.
 export function ImageThumbnail({ src }: { src: string }) {
+  const shown = isLocalFilePath(src) ? !isUNCPath(src) : /^(https?|data|blob):/i.test(src);
+  return shown ? <ThumbnailImage src={src} /> : null;
+}
+
+function ThumbnailImage({ src }: { src: string }) {
   const openPreview = usePreviewStore((s) => s.openPreview);
   const { t } = useI18n();
   const isLocalPath = isLocalFilePath(src);
@@ -431,17 +456,26 @@ function fitThumbnail(size: { w: number; h: number }): { width: number; height: 
   return { width: Math.round(size.w * scale), height: Math.round(size.h * scale) };
 }
 
+/** What the card of an image that reads a kept copy of a cloud file does to view and save it. */
+export interface KeptImageActions {
+  onOpen: () => void;
+  onSave: () => void;
+}
+
 // Finished image cards keep their render while later replies stream.
-export const ImagePreviewCard = memo(function ImagePreviewCard({ filePath, conversationId: ownerConversationId }: { filePath: string; conversationId?: string }) {
+export const ImagePreviewCard = memo(function ImagePreviewCard({ filePath, conversationId: ownerConversationId, kept }: { filePath: string; conversationId?: string; kept?: KeptImageActions }) {
   const openPreview = usePreviewStore((s) => s.openPreview);
   const { t } = useI18n();
   const conversationId = useChatStore(state => ownerConversationId ?? state.activeConversationId);
+  // The source of an edit is kept with a conversation of this computer; one shown from the server alone has no place for it.
+  const editable = useChatStore(state => !kept || (!!conversationId && conversationId in state.conversationIndex));
   const reportError = (error: unknown) => useToastStore.getState().addToast({ type: 'error', title: t.media.editUnavailable, message: error instanceof Error ? error.message : String(error) });
+  const open = () => { if (kept) kept.onOpen(); else openPreview(filePath); };
   const editImage = async () => {
     if (!conversationId) return;
     const scope = getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode);
     await activateImageEditing({ conversationId, composerKey: getComposerDraftKey(conversationId, scope), scope, filePath });
-    openPreview(filePath);
+    open();
   };
   const saveImage = async () => {
     const destinationPath = await saveDialog({ defaultPath: getBaseName(filePath) });
@@ -491,7 +525,7 @@ export const ImagePreviewCard = memo(function ImagePreviewCard({ filePath, conve
           chrome. Metadata + actions live in a hover overlay so the default
           look is just a clean rounded thumbnail. */}
       <Pressable
-        onClick={() => openPreview(filePath)}
+        onClick={open}
         className="block"
         title={t.chat.clickToPreview}
       >
@@ -521,8 +555,12 @@ export const ImagePreviewCard = memo(function ImagePreviewCard({ filePath, conve
           <span className="min-w-0 truncate rounded-control bg-surface/90 px-2 py-1 text-caption text-label">
             {fileName}
           </span>
-          <Pressable aria-label={t.media.editImage} title={t.media.editImage} onClick={() => void editImage().then(undefined, reportError)} className="pointer-events-auto ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded-control bg-surface/90 text-label hover:bg-raised"><Icon icon={AppIcons.rename} size="sm" /></Pressable>
-          <Pressable aria-label={t.panel.saveAs} title={t.panel.saveAs} onClick={() => void saveImage().then(undefined, error => useToastStore.getState().addToast({ type: 'error', title: t.panel.saveAsFailed, message: String(error) }))} className="pointer-events-auto flex h-7 w-7 shrink-0 items-center justify-center rounded-control bg-surface/90 text-label hover:bg-raised"><Icon icon={AppIcons.download} size="sm" /></Pressable>
+          <div className="pointer-events-auto ml-auto flex shrink-0 items-center gap-1">
+            {editable && <Pressable aria-label={t.media.editImage} title={t.media.editImage} onClick={() => void editImage().then(undefined, reportError)} className="flex h-7 w-7 items-center justify-center rounded-control bg-surface/90 text-label hover:bg-raised"><Icon icon={AppIcons.rename} size="sm" /></Pressable>}
+            {kept
+              ? <Pressable aria-label={t.cloud.saveToComputer} title={t.cloud.saveToComputer} onClick={kept.onSave} className="flex h-7 w-7 items-center justify-center rounded-control bg-surface/90 text-label hover:bg-raised"><Icon icon={AppIcons.download} size="sm" /></Pressable>
+              : <Pressable aria-label={t.panel.saveAs} title={t.panel.saveAs} onClick={() => void saveImage().then(undefined, error => useToastStore.getState().addToast({ type: 'error', title: t.panel.saveAsFailed, message: String(error) }))} className="flex h-7 w-7 items-center justify-center rounded-control bg-surface/90 text-label hover:bg-raised"><Icon icon={AppIcons.download} size="sm" /></Pressable>}
+          </div>
         </div>
       )}
     </div>

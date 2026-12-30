@@ -8,7 +8,7 @@
  * classifier, and its verdict feeds `decideBrowserOperation` as
  * `siteVerdict: 'high-risk'`:
  *
- * - unattended → deny outright (nobody can answer for a wire transfer);
+ * - unattended → deny or pause for the user to complete payment;
  * - attended → force a confirmation, and never offer "always allow this site"
  *   (`allowPersistentGrant: false`) — a standing grant for a bank is exactly
  *   the artifact this control exists to prevent.
@@ -48,8 +48,8 @@
  */
 
 /**
- * Registrable domains whose entire surface is money movement: payment
- * processors, banks, brokerages, crypto exchanges. Matched as the host itself
+ * Domains and dedicated hosts for money movement: payment processors, banks,
+ * brokerages, crypto exchanges. Matched as the host itself
  * or a subdomain of it (`secure.stripe.com` yes, `evilstripe.com` no — see
  * `hostMatchesSuffix`).
  */
@@ -60,8 +60,11 @@ const MONEY_MOVEMENT_DOMAINS = [
   'squareup.com',
   'wise.com',
   'venmo.com',
+  'wx.tenpay.com',
+  'pay.weixin.qq.com',
   'alipay.com',
   'unionpay.com',
+  '95516.com',
   // Banks (a representative few — the path patterns carry the long tail)
   'chase.com',
   'bankofamerica.com',

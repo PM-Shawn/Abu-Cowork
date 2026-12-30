@@ -16,6 +16,10 @@ function parseToolExecutionMetadata(
   if (value === undefined) return undefined;
   if (!isRecord(value)) throw new RpcError(-32603, 'Invalid tool.invoke metadata envelope');
   const metadata: ToolExecutionMetadata = {};
+  if (value.readConversationText !== undefined) {
+    if (value.readConversationText !== true) throw new RpcError(-32603, 'Invalid tool.invoke conversation read marker');
+    metadata.readConversationText = true;
+  }
   if (value.outputSnapshotsHandled !== undefined) {
     if (typeof value.outputSnapshotsHandled !== 'boolean') throw new RpcError(-32603, 'Invalid output capture metadata');
     metadata.outputSnapshotsHandled = value.outputSnapshotsHandled;
@@ -64,6 +68,10 @@ function parseToolExecutionMetadata(
     const httpFetchOutcome = parseHttpFetchOutcome(value.httpFetchOutcome);
     if (!httpFetchOutcome) throw new RpcError(-32603, 'Invalid tool.invoke http fetch outcome envelope');
     metadata.httpFetchOutcome = httpFetchOutcome;
+  }
+  if (value.resultIsError !== undefined) {
+    if (typeof value.resultIsError !== 'boolean') throw new RpcError(-32603, 'Invalid tool.invoke result status envelope');
+    metadata.resultIsError = value.resultIsError;
   }
   return Object.keys(metadata).length > 0 ? metadata : undefined;
 }

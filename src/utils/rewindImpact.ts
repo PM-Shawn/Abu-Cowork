@@ -57,6 +57,48 @@ export function computeRewindImpact(
   return { hasLaterTurns: true, laterTurnsCount: laterLoopIds.size + anonymousCount };
 }
 
+/** A write-back of cloud results, as the conversation shows it: a turn of changes of its own. */
+interface ShownWriteBack {
+  loopId: string | null;
+  runId?: string;
+  runIds?: string[];
+}
+
+export interface RemovedChanges {
+  /** The turns whose changes a redo takes back, write-backs among them, in the order in which they changed the files. */
+  loopIds: string[];
+  /** The write-backs among them that wrote results of turns that stay as well. */
+  mixed: string[];
+}
+
+/** The runs whose results the write-back wrote; none when it names no run. */
+function runsOf({ runId, runIds }: ShownWriteBack): string[] {
+  if (runIds?.length) return runIds;
+  return runId === undefined ? [] : [runId];
+}
+
+/** Whether the write-back leaves the conversation with the turns `removed`: all its runs are among them. */
+export function leavesWith(removed: readonly string[], turn: ShownWriteBack): boolean {
+  const runs = runsOf(turn);
+  return runs.length > 0 && runs.every((id) => removed.includes(id));
+}
+
+/**
+ * The turns `removed` with the write-backs that brought the results of cloud runs among them to
+ * this computer: each follows the last of its runs.
+ */
+export function removedChanges(removed: readonly string[], writeBacks: readonly ShownWriteBack[]): RemovedChanges {
+  const after = new Map<string, string[]>();
+  const mixed: string[] = [];
+  for (const turn of writeBacks) {
+    const last = Math.max(-1, ...runsOf(turn).map((id) => removed.indexOf(id)));
+    if (turn.loopId === null || last === -1) continue;
+    after.set(removed[last], [...(after.get(removed[last]) ?? []), turn.loopId]);
+    if (!leavesWith(removed, turn)) mixed.push(turn.loopId);
+  }
+  return { loopIds: removed.flatMap((id) => [id, ...(after.get(id) ?? [])]), mixed };
+}
+
 export interface RedoScope {
   /**
    * Turns from the cut onward that start at or after the cut, in conversation order. The first

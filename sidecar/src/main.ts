@@ -139,6 +139,7 @@ import {
   handleAgentStart,
   handleAgentGetState,
   handleAgentAbort,
+  handleAgentStepBoundary,
   handleAgentEnqueueInput,
   handleStateConvPatch,
   handleStateExecPatch,
@@ -157,8 +158,8 @@ import {
   makeError,
   makeResult,
   makeNotification,
-  errorFromCaught,
   flushAndExit,
+  replyToRequest,
   type JsonRpcRequest,
 } from './protocol';
 
@@ -200,10 +201,7 @@ function runAsyncRequest(id: string | number | null, fn: () => Promise<unknown>)
   inFlightRequests += 1;
   void (async () => {
     try {
-      const result = await fn();
-      writeLine(makeResult(id, result));
-    } catch (err) {
-      writeLine(errorFromCaught(id, err));
+      await replyToRequest(id, fn);
     } finally {
       inFlightRequests -= 1;
     }
@@ -347,6 +345,10 @@ function handleMessage(raw: string): void {
     return;
   }
 
+  if (method === 'agent.stopAtStepBoundary' || method === 'agent.cancelStopAtStepBoundary') {
+    if (!isNotification) runAsyncRequest(id, () => handleAgentStepBoundary(params, method === 'agent.stopAtStepBoundary'));
+    return;
+  }
   if (method === 'agent.abort') {
     // Requests receive an ordering ACK so the shell can deterministically
     // finalize and fence late frames. Keep accepting the old notification

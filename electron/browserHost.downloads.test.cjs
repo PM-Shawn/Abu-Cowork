@@ -664,6 +664,7 @@ test('reports an interrupted download as interrupted, and does not call it saved
     assert.equal(result.complete, false);
     assert.equal(result.download.state, 'interrupted');
     assert.match(result.message, /did not finish/);
+    assert.equal(result.success, false);
   } finally { restore(); }
 });
 

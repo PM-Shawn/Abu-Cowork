@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"accept-1","method":"input.acceptSteering","params":{"ids":["message"]}}

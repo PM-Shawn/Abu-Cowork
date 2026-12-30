@@ -42,7 +42,6 @@
  */
 
 import { readTextFile, exists, mkdir, readDir } from '@tauri-apps/plugin-fs';
-import { homeDir } from '@tauri-apps/api/path';
 
 import type { ToolDefinition, SkillMetadata, SkillSource, Skill, ToolExecutionContext, InteractiveNoticeCard } from '../../../types';
 import { TOOL_NAMES } from '../toolNames';
@@ -63,10 +62,10 @@ import { skillPolicyDenial, SkillPolicyDeniedError } from '../../skill/skillPoli
 import { fuzzyFindAndReplace } from '../../skill/fuzzyPatch';
 import { writeDraft, writeSkillDirect, rejectDraft } from '../../skill/drafts';
 import { appendHistoryEntry, writeTombstone, newTurnId } from '../../skill/history';
-import { joinPath, normalizeSeparators } from '../../../utils/pathUtils';
+import { getBaseName, joinPath } from '../../../utils/pathUtils';
 import { isItemNameTaken } from '../../../utils/validation';
-import { sanitizePath } from '../../memdir/paths';
-import { useWorkspaceStore } from '../../../stores/workspaceStore';
+import { assertSkillsOfWorkspace, removeSkillEntry, rescanSkills, skillFolder } from '../../skill/skillFolder';
+import { announceDraft, currentWorkspacePath, refreshDrafts, refreshLibrary } from '../helpers/libraryHost';
 import { getSettingsReader } from '../../agent/ports/settingsReader';
 
 // ── Constants ───────────────────────────────────────────────────────────
@@ -86,10 +85,12 @@ type SkillScope = 'workspace-auto' | 'user';
 
 // ── Path helpers ────────────────────────────────────────────────────────
 
-async function getWorkspaceAutoSkillsDir(workspacePath: string): Promise<string> {
-  const home = await homeDir();
-  const key = sanitizePath(normalizeSeparators(workspacePath));
-  return joinPath(home, '.abu/projects', key, 'skills');
+/**
+ * May the agent change `skill` where it is? A skill of the folder new ones go to,
+ * and a draft; any other is copied there first.
+ */
+async function isWritable(skill: Skill, workspacePath: string): Promise<boolean> {
+  return skill.source === 'draft' || skill.source === (await skillFolder(workspacePath)).source;
 }
 
 /**
@@ -102,7 +103,7 @@ async function getWorkspaceAutoSkillsDir(workspacePath: string): Promise<string>
  * cleared between tool calls even though the conversation is still bound.
  */
 function requireWorkspace(context?: ToolExecutionContext): string {
-  const wp = context?.workspacePath ?? useWorkspaceStore.getState().currentPath;
+  const wp = context?.workspacePath ?? currentWorkspacePath();
   if (!wp) {
     throw new Error(
       'skill_manage needs an active workspace. Call `request_workspace` first ' +
@@ -165,8 +166,8 @@ async function ensureWorkspaceAutoCopy(
   existingSkill: Skill,
   workspacePath: string,
 ): Promise<string> {
-  const wsDir = await getWorkspaceAutoSkillsDir(workspacePath);
-  const targetDir = joinPath(wsDir, existingSkill.name);
+  const { dir } = await skillFolder(workspacePath);
+  const targetDir = joinPath(dir, existingSkill.name);
 
   // Case 1: skill is already in workspace-auto (or we previously CoM'd it).
   if (existingSkill.skillDir === targetDir) return targetDir;
@@ -438,8 +439,7 @@ async function installAction(input: Record<string, unknown>): Promise<ActionResu
   }
 
   // Refresh discovery so the skill appears immediately in "My Skills"
-  const { useDiscoveryStore } = await import('../../../stores/discoveryStore');
-  await useDiscoveryStore.getState().refresh().catch(() => { /* best-effort */ });
+  await refreshLibrary().catch(() => { /* best-effort */ });
 
   const skippedNote = skipped.length > 0
     ? format(t.skippedNote, { count: skipped.length, files: skipped.join(getI18n().toolResult.listSeparator) })
@@ -502,7 +502,7 @@ async function checkCreateName(name: string, workspacePath: string): Promise<'in
   const reserved = claims.filter((claim) => RESERVED_SKILL_SOURCES.has(claim.source)).map((claim) => claim.name);
   if (isItemNameTaken(name, null, [...reserved, DRAFTS_DIRNAME])) return 'in-use';
 
-  const skillsDir = await getWorkspaceAutoSkillsDir(workspacePath);
+  const { dir: skillsDir } = await skillFolder(workspacePath);
   const autoFolders = await folderNames(skillsDir);
   const draftFolders = await folderNames(joinPath(skillsDir, DRAFTS_DIRNAME));
   if (isItemNameTaken(name, name, [...claims.map((claim) => claim.name), ...autoFolders, ...draftFolders])) {
@@ -645,17 +645,15 @@ async function createAction(input: Record<string, unknown>, context?: ToolExecut
       };
     }
 
-    await skillLoader.discoverSkills(workspacePath).catch(() => {
+    await rescanSkills(workspacePath).catch(() => {
       /* best-effort refresh */
     });
 
-    const { useSkillDraftsStore } = await import('../../../stores/skillDraftsStore');
-    await useSkillDraftsStore.getState().refresh().catch(() => {
+    await refreshDrafts().catch(() => {
       /* best-effort refresh */
     });
 
-    const { notifyDraftProposal } = await import('../../../utils/notifications');
-    await notifyDraftProposal(name, proactivity).catch(() => {
+    await announceDraft(name, proactivity).catch(() => {
       /* notification is best-effort */
     });
 
@@ -692,7 +690,7 @@ async function createAction(input: Record<string, unknown>, context?: ToolExecut
   // (workspace-auto already owns the name). rejectDraft moves it to trash
   // for a 7-day recovery window.
   if (existing && existing.source === 'draft') {
-    await rejectDraft(name, workspacePath).catch(() => {
+    await rejectDraft(name, workspacePath, undefined, true).catch(() => {
       /* best-effort sweep — if trash rename fails we still proceed with direct write */
     });
   }
@@ -710,15 +708,12 @@ async function createAction(input: Record<string, unknown>, context?: ToolExecut
   if (directResult === null) return { success: false, error: format(t.errNameInUse, { name }) };
 
   // Refresh both skill discovery (for main skills list UI) and drafts
-  // store (in case we swept a same-name draft above). discoveryStore's
-  // refresh internally calls skillLoader.discoverSkills, so we don't
-  // duplicate that call.
-  const { useDiscoveryStore } = await import('../../../stores/discoveryStore');
-  await useDiscoveryStore.getState().refresh().catch(() => {
+  // store (in case we swept a same-name draft above). refreshLibrary reads
+  // the skills into skillLoader as well, so we don't duplicate that call.
+  await refreshLibrary().catch(() => {
     /* best-effort */
   });
-  const { useSkillDraftsStore } = await import('../../../stores/skillDraftsStore');
-  await useSkillDraftsStore.getState().refresh().catch(() => {
+  await refreshDrafts().catch(() => {
     /* best-effort */
   });
 
@@ -775,7 +770,7 @@ async function patchAction(input: Record<string, unknown>, context?: ToolExecuti
   // Determine the writable target: either the existing location (if already
   // in workspace-auto) or a Copy-on-Modify fork.
   let targetDir: string;
-  if (existing.source === 'workspace-auto' || existing.source === 'draft') {
+  if (await isWritable(existing, workspacePath)) {
     targetDir = existing.skillDir;
   } else {
     // CoM fork from read-only source (user / project / project-standard / builtin / standard)
@@ -843,7 +838,7 @@ async function patchAction(input: Record<string, unknown>, context?: ToolExecuti
   const blocked = await scanOrRollback(fuzzy.newContent, 'skill-patch', targetPath, backupPath);
   if (blocked) return blocked;
 
-  await skillLoader.discoverSkills(workspacePath).catch(() => {});
+  await rescanSkills(workspacePath).catch(() => {});
 
   // Record history — best-effort, must not abort the successful write.
   // The backupPath on disk is what restoreFromBackup will consume
@@ -952,7 +947,7 @@ async function writeFileAction(input: Record<string, unknown>, context?: ToolExe
   }
 
   const targetDir =
-    existing.source === 'workspace-auto' || existing.source === 'draft'
+    (await isWritable(existing, workspacePath))
       ? existing.skillDir
       : await ensureWorkspaceAutoCopy(existing, workspacePath);
   const targetPath = joinPath(targetDir, filePath);
@@ -968,7 +963,7 @@ async function writeFileAction(input: Record<string, unknown>, context?: ToolExe
   const blocked = await scanOrRollback(fileContent, 'skill-patch', targetPath, backupPath);
   if (blocked) return blocked;
 
-  await skillLoader.discoverSkills(workspacePath).catch(() => {});
+  await rescanSkills(workspacePath).catch(() => {});
 
   await appendHistoryEntry(targetDir, {
     turnId: newTurnId(),
@@ -1038,7 +1033,7 @@ async function editAction(input: Record<string, unknown>, context?: ToolExecutio
 
   // Pick target directory: existing location if writable, else CoM fork.
   const targetDir =
-    existing.source === 'workspace-auto' || existing.source === 'draft'
+    (await isWritable(existing, workspacePath))
       ? existing.skillDir
       : await ensureWorkspaceAutoCopy(existing, workspacePath);
 
@@ -1081,7 +1076,7 @@ async function editAction(input: Record<string, unknown>, context?: ToolExecutio
   const blocked = await scanOrRollback(content, 'skill-patch', targetPath, backupPath);
   if (blocked) return blocked;
 
-  await skillLoader.discoverSkills(workspacePath).catch(() => {});
+  await rescanSkills(workspacePath).catch(() => {});
 
   await appendHistoryEntry(targetDir, {
     turnId: newTurnId(),
@@ -1126,7 +1121,7 @@ async function deleteAction(input: Record<string, unknown>, context?: ToolExecut
     return { success: false, error: `skill "${name}" not found` };
   }
 
-  if (existing.source !== 'workspace-auto' && existing.source !== 'draft') {
+  if (!(await isWritable(existing, workspacePath))) {
     return {
       success: false,
       error: `delete only supports workspace-auto and draft sources; "${name}" is source=${existing.source}. Users manage those scopes directly (via filesystem or git).`,
@@ -1138,15 +1133,14 @@ async function deleteAction(input: Record<string, unknown>, context?: ToolExecut
   try {
     if (existing.source === 'draft') {
       // Reuse the drafts trash flow — 7-day recovery window.
-      const { trashDir } = await rejectDraft(name, workspacePath);
+      const { trashDir } = await rejectDraft(getBaseName(existing.skillDir), workspacePath);
       finalPath = trashDir;
       rescuable = true;
     } else {
       // Permanent delete for workspace-auto. We intentionally skip any
       // trash/backup because workspace-auto is agent-created scratch —
       // a restore path would just let mistakes accumulate as clutter.
-      const { remove } = await import('@tauri-apps/plugin-fs');
-      await remove(existing.skillDir, { recursive: true });
+      await removeSkillEntry(workspacePath, getBaseName(existing.skillDir));
       finalPath = existing.skillDir;
       rescuable = false;
     }
@@ -1154,7 +1148,7 @@ async function deleteAction(input: Record<string, unknown>, context?: ToolExecut
     return { success: false, error: `delete failed: ${e instanceof Error ? e.message : String(e)}` };
   }
 
-  await skillLoader.discoverSkills(workspacePath).catch(() => {});
+  await rescanSkills(workspacePath).catch(() => {});
 
   const noticeCard: InteractiveNoticeCard = {
     type: 'skill-deleted',
@@ -1162,7 +1156,7 @@ async function deleteAction(input: Record<string, unknown>, context?: ToolExecut
     skillDeleted: {
       skillName: name,
       skillDir: finalPath,
-      source: existing.source,
+      source: rescuable ? 'draft' : (await skillFolder(workspacePath)).source,
       rescuable,
       workspacePath,
     },
@@ -1214,7 +1208,7 @@ async function removeFileAction(input: Record<string, unknown>, context?: ToolEx
   // missing from the read-only original, CoM copies it too (or not,
   // if it never existed) and the existence check below catches it.
   const targetDir =
-    existing.source === 'workspace-auto' || existing.source === 'draft'
+    (await isWritable(existing, workspacePath))
       ? existing.skillDir
       : await ensureWorkspaceAutoCopy(existing, workspacePath);
   const targetPath = joinPath(targetDir, filePath);
@@ -1230,13 +1224,13 @@ async function removeFileAction(input: Record<string, unknown>, context?: ToolEx
   const tombstonePath = await writeTombstone(targetDir, filePath, ts).catch(() => null);
 
   try {
-    const { remove } = await import('@tauri-apps/plugin-fs');
-    await remove(targetPath);
+    const entry = joinPath(getBaseName(targetDir), filePath);
+    await removeSkillEntry(workspacePath, existing.source === 'draft' ? joinPath(DRAFTS_DIRNAME, entry) : entry);
   } catch (e) {
     return { success: false, error: `remove failed: ${e instanceof Error ? e.message : String(e)}` };
   }
 
-  await skillLoader.discoverSkills(workspacePath).catch(() => {});
+  await rescanSkills(workspacePath).catch(() => {});
 
   await appendHistoryEntry(targetDir, {
     turnId: newTurnId(),
@@ -1373,6 +1367,10 @@ export const skillManageTool: ToolDefinition = {
     const action = input.action as SkillAction;
     let result: ActionResult;
     try {
+      if (['edit', 'patch', 'write_file', 'remove_file', 'delete'].includes(action)) {
+        // remove_file writes a history snapshot before it requests deletion.
+        await assertSkillsOfWorkspace(requireWorkspace(context), action === 'remove_file');
+      }
       switch (action) {
         case 'install':
           result = await installAction(input);

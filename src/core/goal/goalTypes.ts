@@ -81,6 +81,10 @@ export const GOAL_COMPLETION_SUMMARY_MAX_CHARS = 4000;
 export const GOAL_COMPLETION_EVIDENCE_MAX_ITEMS = 20;
 export const GOAL_COMPLETION_EVIDENCE_MAX_CHARS = 500;
 
+export function limitGoalObjective(objective: string): string {
+  return [...objective].slice(0, GOAL_OBJECTIVE_MAX_CHARS).join('');
+}
+
 export function goalRef(goal: Pick<GoalState, 'id' | 'revision'>): GoalRef {
   return { id: goal.id, revision: goal.revision };
 }
@@ -117,7 +121,7 @@ export function sanitizeGoalState(value: unknown): GoalState | undefined {
   const goal: GoalState = {
     id: raw.id,
     revision: raw.revision,
-    objective: raw.objective.slice(0, GOAL_OBJECTIVE_MAX_CHARS),
+    objective: limitGoalObjective(raw.objective),
     phase: raw.phase as GoalPhase,
     maxRounds: Math.min(raw.maxRounds, GOAL_MAX_MAX_ROUNDS),
     roundsStarted: raw.roundsStarted,

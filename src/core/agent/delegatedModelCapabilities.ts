@@ -16,8 +16,9 @@ import { resolveModelDeclared } from '../llm/resolveModelDeclared';
 export function resolveDelegatedModelCapabilities(
   agentModel: string | undefined,
   settings: Readonly<SettingsState>,
+  resolvedModelId?: string,
 ): AgentModelCapabilities & { modelId: string } {
-  const modelId = resolveAgentModel(agentModel, settings);
+  const modelId = resolvedModelId ?? resolveAgentModel(agentModel, settings);
   const provider = getActiveProvider(settings);
   return {
     modelId,

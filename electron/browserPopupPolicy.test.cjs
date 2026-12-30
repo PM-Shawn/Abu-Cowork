@@ -42,6 +42,17 @@ test('a top-level lease allows exactly one same-origin native child owned by its
   assert.equal(ticket.valid(), false);
 });
 
+test('answers whether an action may activate its window with a boolean, also for a lease that names no origin', () => {
+  const { policy, begin, source } = fixture();
+  const lease = begin({ origin: null });
+  assert.equal(policy.canActivate(source), false);
+  lease.end();
+  const open = begin();
+  assert.equal(policy.canActivate(source), true);
+  open.end();
+  assert.equal(policy.canActivate(source), false);
+});
+
 for (const url of ['https://other.example/', 'https://example.com/checkout', 'https://example.com/%74ransfer', 'file:///etc/passwd', 'javascript:alert(1)', 'chrome://settings', 'garbage']) {
   test(`lease does not authorize ${url}`, () => {
     const { source, policy, begin } = fixture();

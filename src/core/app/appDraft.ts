@@ -17,6 +17,7 @@ import { ensureRoleId } from '@/core/team/roleIdentity';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useTeamStore } from '@/stores/teamStore';
 import { useChatStore } from '@/stores/chatStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import { useAppStore } from '@/stores/appStore';
 import { useAppDraftStore, type AppDraft } from '@/stores/appDraftStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -69,6 +70,7 @@ export async function createAppDraft({ leaveApp }: { leaveApp: boolean }): Promi
   const id = randomId();
   const dir = joinPath(await homeDir(), APPS_FOLDER, id);
   await mkdir(dir, { recursive: true });
+  await registerProject(dir);
   const conversationId = createGeneralShellConversation(dir, { leaveApp });
   const chat = useChatStore.getState();
   useAppDraftStore.getState().record(conversationId, { id, dir, createdAt: new Date().toISOString() });

@@ -31,6 +31,10 @@ export function drainDispatchInstructionEntries(dispatchKey: string): DispatchIn
   return queue;
 }
 
+export function snapshotDispatchInstructions(dispatchKey: string): DispatchInstruction[] {
+  return (queues.get(dispatchKey) ?? []).map(entry => ({ ...entry }));
+}
+
 /** Legacy text-only consumer. Receipt-bearing loops drain entries instead. */
 export function drainDispatchInputs(dispatchKey: string): string[] {
   return drainDispatchInstructionEntries(dispatchKey).map((item) => item.text);

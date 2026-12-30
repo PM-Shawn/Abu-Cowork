@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"remote.task.create","params":{"message":"Collect the project notes.","permissionMode":"smart","model":{"providerId":"provider-1","modelId":"claude-sonnet-4-6"},"workspace":{"kind":"empty"},"origin":{"deviceId":"device-1"},"clientRequestId":"00000000-0000-4000-8000-000000000306"}}

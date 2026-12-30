@@ -1,7 +1,11 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { RpcErrorCode } from '@abu/protocol';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
+import { useToastStore } from '@/stores/toastStore';
+import { showCloudRun } from '@/test/cloudRun';
 import { initLanguage } from '@/i18n';
 import { requestDispatchCancel } from '@/core/agent/dispatchCancel';
 import { useChatStore } from '@/stores/chatStore';
@@ -165,6 +169,13 @@ describe('TeamTab', () => {
     expect(within(writer).getByText('待命').querySelector('.rounded-full')).not.toBeNull();
   });
 
+  it('does not offer local cancellation for a read-only hand-off', () => {
+    useChatStore.setState(s => { s.conversations.c1.readOnly = true; });
+    startLiveHandOffs(['zz取数员']);
+    render(<TeamTab conversationId="c1" />);
+    expect(screen.queryByRole('button', { name: '停止 zz取数员 这次的活' })).toBeNull();
+  });
+
   it('stops one running hand-off from its own Stop button', () => {
     startLiveHandOffs(['zz取数员']);
     render(<TeamTab conversationId="c1" />);
@@ -179,6 +190,53 @@ describe('TeamTab', () => {
     fireEvent.click(stop);
     expect(requestDispatchCancel).toHaveBeenCalledTimes(1);
     expect(requestDispatchCancel).toHaveBeenCalledWith('tc-live-0:0');
+  });
+
+  describe('in the cloud', () => {
+    const name = '停止 zz取数员 这次的活';
+    let cloud: ReturnType<typeof showCloudRun>;
+    beforeEach(() => {
+      useToastStore.setState({ toasts: [] });
+      cloud = showCloudRun('c1', [{ id: 'a2', role: 'assistant', content: '', loopId: 'run-1', timestamp: 6, toolCalls: [
+        { id: 'tc-cloud', name: 'delegate_to_agent', input: { agent_name: 'zz取数员', task: '取数' } },
+      ] }], { teamId: 't1' });
+    });
+    afterEach(() => cloud.close());
+
+    it('stops one hand-off through the server, and offers it again when the server could not be asked', async () => {
+      cloud.call.mockRejectedValueOnce(new CloudDisconnectedError()).mockResolvedValueOnce({ ok: true, stopped: true });
+      render(<TeamTab conversationId="c1" />);
+      expect(screen.getAllByTestId('team-member-row')[0]).toHaveTextContent('派活 1 次');
+      const stop = screen.getByRole('button', { name });
+      await act(async () => { fireEvent.click(stop); });
+      expect(useToastStore.getState().toasts).toMatchObject([{ type: 'error', title: '服务器没有在线' }]);
+      expect(stop).not.toHaveAttribute('aria-disabled');
+
+      await act(async () => { fireEvent.click(stop); });
+      expect(cloud.call.mock.lastCall).toEqual(['tasks.stopExpert',
+        { conversationId: 'c1', runId: 'run-1', expert: 'tc-cloud', clientRequestId: expect.any(String) }]);
+      expect(stop).toHaveAttribute('aria-disabled', 'true');
+      expect(useToastStore.getState().toasts).toHaveLength(1);
+      expect(requestDispatchCancel).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['conversationBusy', ['此对话正在切换运行位置，或只能在云端运行。']],
+      ['notFound', []],
+    ] as const)('answers %s of the server', async (code, titles) => {
+      cloud.call.mockRejectedValueOnce(new CloudRpcError(RpcErrorCode[code], 'no'));
+      render(<TeamTab conversationId="c1" />);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name })); });
+      expect(useToastStore.getState().toasts.map((toast) => toast.title)).toEqual(titles);
+    });
+
+    it('gives the reason while the server is offline', () => {
+      cloud.lose();
+      render(<TeamTab conversationId="c1" />);
+      const stop = screen.getByRole('button', { name });
+      expect(stop).toBeDisabled();
+      expect(stop).toHaveAttribute('title', '服务器没有在线');
+    });
   });
 
   it('calls out a hand-off without a new step for a while, with a warning mark next to the words', () => {

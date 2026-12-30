@@ -24,6 +24,7 @@ const { getRuntimeDiagnostics } = require('./runtimeObservability.cjs');
 
 const app = { isPackaged: false, once() {} };
 const TICK_COMMAND = `node -e "setInterval(()=>console.log('tick'),100)"`;
+const PID_COMMAND = `node -e "console.log('pid=' + process.pid); setInterval(()=>{},1000)"`;
 let backgroundEvents = [];
 
 function lastCommandFinishedEvent() {
@@ -726,6 +727,28 @@ test('stops a conversation and removes its rows', async () => {
     }),
     /does not exist/,
   );
+});
+
+test('answers a stop of a conversation once its processes have exited', async () => {
+  const result = await startBackground('c1', PID_COMMAND);
+  let pid;
+  for (let i = 0; i < 100 && pid === undefined; i += 1) {
+    const { text } = await commandDispatch(app, 'background_command_output', {
+      conversationId: 'c1',
+      id: result.backgroundCommandId,
+      since: 0,
+    });
+    const match = /pid=(\d+)/.exec(text);
+    if (match) pid = Number(match[1]);
+    else await wait(50);
+  }
+  assert.ok(pid, 'the command did not print its pid');
+  assert.equal(pidAlive(pid), true);
+
+  await commandDispatch(app, 'background_command_stop_conversation', { conversationId: 'c1' });
+
+  assert.equal(pidAlive(pid), false);
+  assert.deepEqual(await commandDispatch(app, 'background_command_list', { conversationId: 'c1' }), []);
 });
 
 test("refuses to read or stop another conversation's command", async () => {

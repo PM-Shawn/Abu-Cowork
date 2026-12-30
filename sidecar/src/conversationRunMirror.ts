@@ -8,51 +8,13 @@
  * pushed in by the shell (`state.convPatch` — workspacePath/title/
  * activeSkills/model changing mid-run, e.g. via `bindWorkspaceFromWrite`).
  *
- * ── Scope: which of the 30 ChatDelta methods get a real apply ───────────
- * Design doc §1 fact 5 enumerates the loop's actual read surface via
- * `ConversationReader`: messages by id (including reading back its OWN
- * just-written message — the "flush-then-read" hazard), `workspacePath`,
- * `activeSkills`, `title`, `indexEntry.model`, `getThinkingStartTime()`,
- * `getActiveSkills()` (the shell-resolved copy of the active skills, seeded
- * at run start and replaced by `state.convPatch`), plus the turn message's
- * `usage` (read back for the per-turn `replaceMessageById` persistence).
- * Only the WRITE methods that touch these facts get a real, faithful apply
- * below (mirroring `chatStore.ts`'s own action bodies side by side — same
- * `msgId ?? "last message"` targeting semantics `findTargetMessage`/
- * `FALLBACK_LAST` implement in-process). Every OTHER `ChatDelta` method
- * (`flushTokens`/`setExecutionStepsSnapshot`/`setPlannedStepsSnapshot`/
- * `setCurrentUsage`/`setRetryInfo`/`setContextUsage`/
- * `setIsCompressing`/`setPendingProposalSignal`/`removeActiveAgent`) is a
- * documented no-op HERE — the frame itself still always travels to the
- * shell (`portFrameSenders.ts`'s `send()` unconditionally pushes), so the
- * shell's REAL `chatStore` stays authoritative and complete; only this
- * LOCAL read-mirror is intentionally partial, because nothing the loop reads
- * back during the run depends on those fields. (`pendingProposalSignal` is
- * read once, at run start, from the seed: `takePendingProposalNote`. The
- * signal this run stashes at its end is for the next run, which is seeded
- * from the shell's store again.)
- *
- * ── Stronger-than-in-process by design ───────────────────────────────────
- * The in-process `chatDelta.appendText`/`updateMessageThinking` RAF-batch
- * tokens (see `chatStore.ts`'s `tokenBuffer`/`thinkingBuffer` +
- * `scheduleFlush`) before mutating the store — so an in-process
- * `conversationReader.getConversation(...).messages` read mid-stream can
- * observe STALE (not-yet-flushed) content. This mirror applies EVERY write
- * immediately, synchronously, in call order — a stronger, more coherent
- * view than the in-process path ever gave the loop. `flushTokens` itself is
- * therefore an intentional no-op here (see the fall-through above): there
- * is no buffer to flush.
- *
- * ── `cancelStreaming` simplification (documented, bounded) ───────────────
- * The real `chatStore.cancelStreaming` appends a cosmetic "*[已停止]*"
- * marker and synthesizes a `thinkingDuration` fallback via `getI18n()`.
- * This mirror only flips `isStreaming` false on the trailing message and
- * clears `thinkingStartTime` — the two read-facts a loop could observe.
- * `agentLoop.ts`'s own `chatDelta.cancelStreaming(...)` call site (the
- * `@abu`-delegate abort-check block) returns immediately afterward without
- * re-reading the message via `ConversationReader`, so this is a bounded,
- * verified-safe simplification, not a silent behavior gap — see
- * P1-3B-3A-REPORT.md.
+ * Message mutations apply synchronously in frame order. Completion, stop
+ * state and execution snapshots share their message rules with the desktop.
+ * View-only state remains in the receiving client. A persistence receiver
+ * uses its own cloned seed and cloned frames so it owns its message objects.
+ * `pendingProposalSignal` is read once, at run start, from the seed
+ * (`takePendingProposalNote`); the signal this run stores at its end is for
+ * the next run.
  */
 import type { ChatDelta } from '@/core/agent/ports/chatDelta';
 import type { ConversationReader } from '@/core/agent/ports/conversationReader';
@@ -66,6 +28,8 @@ import type { ConversationMeta } from '@/core/session/conversationStorage';
 import type { ActiveSkillInfo } from '@/core/skill/activeSkillInstructions';
 import { appendBoundedSubagentToolCall } from '@/core/session/durableToolResultContent';
 import { sanitizeGoalState, type GoalState } from '@/core/goal/goalTypes';
+import { completeMessageStreaming, keepExistingChildSteps, stopMessageStreaming } from '@/core/session/messageLifecycle';
+import { getI18n } from '@/i18n';
 
 export interface ConversationRunMirrorSeed {
   conversation: Conversation;
@@ -78,6 +42,7 @@ export interface ConversationPatch {
   workspacePath?: string | null;
   title?: string;
   activeSkills?: string[];
+  activeSkillArgs?: Conversation['activeSkillArgs'];
   /** Travels with every `activeSkills` change: the same names, shell-resolved. */
   activeSkillInfo?: ActiveSkillInfo[];
   model?: { providerId: string; modelId: string };
@@ -126,6 +91,7 @@ export function createConversationRunMirror(
     switch (method as keyof ChatDelta) {
       case 'addMessage': {
         const [, message] = args as [string, Message];
+        if (message.role === 'assistant' && message.fileCards === undefined) message.fileCards = 'declared';
         conversation.messages.push(message);
         conversation.updatedAt = Date.now();
         if (indexEntry) {
@@ -182,14 +148,24 @@ export function createConversationRunMirror(
       case 'finishStreaming': {
         const [, msgId] = args as [string, string | undefined];
         const target = findTarget(msgId);
-        if (target) target.isStreaming = false;
+        if (target) completeMessageStreaming(target);
         break;
       }
       case 'cancelStreaming': {
-        // See module doc's "cancelStreaming simplification" section.
-        const last = conversation.messages[conversation.messages.length - 1];
-        if (last) last.isStreaming = false;
+        stopMessageStreaming(conversation.messages, thinkingStartTime, Date.now(), getI18n().task.cancelled);
         thinkingStartTime = null;
+        break;
+      }
+      case 'setExecutionStepsSnapshot': {
+        const [, loopId, steps] = args as Parameters<ChatDelta['setExecutionStepsSnapshot']>;
+        const target = conversation.messages.findLast(message => message.role === 'assistant' && message.loopId === loopId);
+        if (target) target.executionSteps = keepExistingChildSteps(target.executionSteps, steps);
+        break;
+      }
+      case 'setPlannedStepsSnapshot': {
+        const [, loopId, steps] = args as Parameters<ChatDelta['setPlannedStepsSnapshot']>;
+        const target = conversation.messages.findLast(message => message.role === 'assistant' && message.loopId === loopId);
+        if (target) target.plannedSteps = steps;
         break;
       }
       case 'deactivateSkills': {
@@ -225,6 +201,8 @@ export function createConversationRunMirror(
           tc.result = result;
           if (resultContent) tc.resultContent = resultContent;
           if (isError) tc.isError = true;
+          // A success the tool stated is kept as one: the text of its result may begin with "Error:".
+          else if (metadata?.resultIsError === false) tc.isError = false;
           if (hideScreenshot != null) tc.hideScreenshot = hideScreenshot;
           if (metadata?.computerStep) tc.computerStep = metadata.computerStep;
           if (metadata?.fileChange) tc.fileChange = metadata.fileChange;
@@ -232,6 +210,8 @@ export function createConversationRunMirror(
           if (metadata?.commandOutcome) tc.commandOutcome = metadata.commandOutcome;
           if (metadata?.fileReadOutcome) tc.fileReadOutcome = metadata.fileReadOutcome;
           if (metadata?.httpFetchOutcome) tc.httpFetchOutcome = metadata.httpFetchOutcome;
+          if (metadata?.userConfirmed) tc.userConfirmed = true;
+          if (metadata?.userQuestionAnswers) tc.userQuestionAnswers = metadata.userQuestionAnswers;
           if (tc.name === 'run_command' && metadata?.sandboxRecovery) {
             tc.sandboxRecovery = metadata.sandboxRecovery;
             tc.isError = true;
@@ -384,6 +364,7 @@ export function createConversationRunMirror(
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'activeSkills')) {
       conversation.activeSkills = patch.activeSkills;
+      if (patch.activeSkillArgs) conversation.activeSkillArgs = patch.activeSkillArgs;
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'activeSkillInfo')) {
       activeSkillInfo = patch.activeSkillInfo ?? [];

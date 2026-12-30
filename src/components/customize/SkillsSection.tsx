@@ -24,7 +24,10 @@ import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { writeFile } from '@tauri-apps/plugin-fs';
 import { packSkill } from '@/core/skill/packager';
 import { useToastStore } from '@/stores/toastStore';
-import { getParentDir } from '@/utils/pathUtils';
+import { getBaseName, getParentDir } from '@/utils/pathUtils';
+import { deleteProjectEntry } from '@/core/memdir/projectAccess';
+import { projectKey } from '@/core/memdir/projectKey';
+import { rejectDraft } from '@/core/skill/drafts';
 import type { Skill } from '@/types';
 import { sourceToUXCategory } from '@/core/skill/uxCategory';
 import type { ExtensionSource } from '@/components/toolbox/extensionSource';
@@ -294,7 +297,17 @@ export default function SkillsSection({ manualCreateTrigger, showUploadModal: ex
     if (skill.filePath.includes('builtin-skills')) return;
     try {
       const skillDir = getParentDir(skill.filePath);
-      await remove(skillDir, { recursive: true });
+      if (skill.source === 'workspace-auto' || skill.source === 'draft') {
+        const workspace = skillLoader.getCurrentWorkspace();
+        if (!workspace) throw new Error('Missing project workspace');
+        const skills = skill.source === 'draft' ? getParentDir(getParentDir(skillDir)) : getParentDir(skillDir);
+        if (getBaseName(getParentDir(skills)) !== projectKey(workspace)) throw new Error('Workspace changed');
+        const name = getBaseName(skillDir);
+        if (skill.source === 'draft') await rejectDraft(name, workspace);
+        else await deleteProjectEntry(workspace, 'skills/' + name);
+      } else {
+        await remove(skillDir, { recursive: true });
+      }
       if (selectedSkill === skill.name) setSelectedSkill(null);
       await refresh();
     } catch (err) {

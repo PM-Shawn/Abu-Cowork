@@ -18,7 +18,8 @@ function validateTargets(targets) {
       || !['read', 'write', 'list', 'traverse', 'delete'].includes(target.purpose)
       || typeof target.followFinalSymlink !== 'boolean'
       || (target.purpose === 'delete' && target.followFinalSymlink)) throw new Error('Invalid file operation target');
-    return Object.freeze({ path: target.path, purpose: target.purpose, followFinalSymlink: target.followFinalSymlink });
+    return Object.freeze({ path: target.path, purpose: target.purpose, followFinalSymlink: target.followFinalSymlink,
+      ...(target.remoteDeviceRead === true && { remoteDeviceRead: true }) });
   }));
 }
 
@@ -91,10 +92,10 @@ function createFileOperationHost({ trashItem, app, processorRoot }) {
         }
       }
       if (action === 'processor') {
-        return await runFileProcessor(app, record.native, request.reference, request,
+        return await runFileProcessor(app, record.native, request.reference, { ...request, remoteDeviceRead: target.remoteDeviceRead === true },
           processorRoot ?? path.join(app.getPath('userData'), 'file-processors'));
       }
-      const result = await record.native.request(action, request);
+      const result = await record.native.request(action, { ...request, remoteDeviceRead: target.remoteDeviceRead === true });
       record.native.assertCurrent();
       if (action === 'observe' || action === 'observe-child') {
         if (!result || typeof result.reference !== 'string' || typeof result.path !== 'string'

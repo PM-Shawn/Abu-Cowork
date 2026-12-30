@@ -1,4 +1,4 @@
-import type { CommandOutcome, ToolDefinition } from '../../../types';
+import type { CommandOutcome, ToolDefinition, ToolExecutionContext } from '../../../types';
 import { getPlatform, getShell, isWindows } from '../../../utils/platform';
 import { resolveCommandPython } from '../../../utils/pythonRuntime';
 import { isSandboxEnabled, isNetworkIsolationEnabled } from '../../sandbox/config';
@@ -21,6 +21,42 @@ import { hasElectronCommandHost } from '../../../utils/electronHost';
 const PART_SEPARATOR = '\n\n';
 const STDOUT_HEADING = 'stdout:\n';
 const STDERR_HEADING = 'stderr:\n';
+
+/**
+ * The result text of a command that ended or went to the background, with the
+ * positions of its parts in `commandOutcome`. Nothing is cut here: the result
+ * is bounded once, by `boundToolResult`, which saves the whole text to a file.
+ * (The command host already caps each stream, which is what protects memory.)
+ */
+export function formatCommandResult(
+  output: CommandOutput & { backgroundCommandId?: string; running?: boolean },
+  context?: ToolExecutionContext,
+  recovery?: string,
+): string {
+  const stdout = output.stdout.trim();
+  const stderr = output.stderr.trim();
+  const commandOutcome: CommandOutcome = { exitCode: output.code };
+  const parts: string[] = recovery ? [recovery] : [];
+  // Where the next part starts in the joined result.
+  const nextStart = (): number => (parts.length === 0 ? 0 : parts.join(PART_SEPARATOR).length + PART_SEPARATOR.length);
+  if (stdout) {
+    const start = nextStart() + STDOUT_HEADING.length;
+    parts.push(`${STDOUT_HEADING}${stdout}`);
+    commandOutcome.stdout = [start, start + stdout.length];
+  }
+  if (stderr) {
+    const start = nextStart() + STDERR_HEADING.length;
+    parts.push(`${STDERR_HEADING}${stderr}`);
+    commandOutcome.stderr = [start, start + stderr.length];
+  }
+  parts.push(`exit code: ${output.code}`);
+  if (output.backgroundCommandId && output.running === true) {
+    commandOutcome.background = true;
+    parts.push(`Background command id: ${output.backgroundCommandId} (still running). Use background_command_output to read later output, stop_background_command to stop it.`);
+  }
+  context?.reportMetadata?.({ commandOutcome });
+  return parts.join(PART_SEPARATOR);
+}
 
 /**
  * Global-workspace fallback for direct invocations that carry no context.
@@ -186,36 +222,7 @@ Use it for: moving/copying/renaming files (mv/cp), package management (npm/pip/b
         showSandboxBlockedToast(resolvedCommand);
       }
 
-      // No cut here: the result is bounded once, by `boundToolResult`, which
-      // saves the whole text to a file. (The command host already caps each
-      // stream at ~2 MB, which is what protects memory.)
-      const stdout = output.stdout.trim();
-      const stderr = output.stderr.trim();
-      const commandOutcome: CommandOutcome = { exitCode: output.code };
-      const parts: string[] = [];
-      // Where the next part starts in the joined result.
-      const nextStart = (): number => (parts.length === 0 ? 0 : parts.join(PART_SEPARATOR).length + PART_SEPARATOR.length);
-      if (appAutomationRecovery) {
-        parts.push(formatAppAutomationRecovery(appAutomationRecovery));
-      }
-      if (stdout) {
-        const start = nextStart() + STDOUT_HEADING.length;
-        parts.push(`${STDOUT_HEADING}${stdout}`);
-        commandOutcome.stdout = [start, start + stdout.length];
-      }
-      if (stderr) {
-        const start = nextStart() + STDERR_HEADING.length;
-        parts.push(`${STDERR_HEADING}${stderr}`);
-        commandOutcome.stderr = [start, start + stderr.length];
-      }
-      parts.push(`exit code: ${output.code}`);
-      if (output.backgroundCommandId && output.running === true) {
-        commandOutcome.background = true;
-        parts.push(`Background command id: ${output.backgroundCommandId} (still running). Use background_command_output to read later output, stop_background_command to stop it.`);
-      }
-
-      context?.reportMetadata?.({ commandOutcome });
-      return parts.join(PART_SEPARATOR);
+      return formatCommandResult(output, context, appAutomationRecovery ? formatAppAutomationRecovery(appAutomationRecovery) : undefined);
     } catch (err) {
       if (isTaskCommandAbortedError(err)) {
         return 'Error executing command: command was aborted before it started';

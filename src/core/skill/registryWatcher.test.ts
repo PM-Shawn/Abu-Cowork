@@ -55,6 +55,17 @@ describe('registryWatcher', () => {
     expect(mockMkdir).toHaveBeenCalledWith(expect.stringContaining('/.abu/agents'), { recursive: true });
   });
 
+  it('watches the skills shared with other apps when their folder is there, and never makes it', async () => {
+    await startRegistryWatcher();
+    expect(mockWatch.mock.calls.map((c) => String(c[0]))).toContain('/Users/test/.agents/skills');
+
+    mockWatch.mockClear();
+    mockExists.mockImplementation(async (path) => !String(path).includes('/.agents/'));
+    await startRegistryWatcher();
+    expect(mockWatch).toHaveBeenCalledTimes(2);
+    expect(mockMkdir).not.toHaveBeenCalled();
+  });
+
   it('triggers a debounced discovery refresh when a registry dir changes', async () => {
     let cb: WatchCb = () => {};
     mockWatch.mockImplementation(async (_p, callback) => {
@@ -91,16 +102,14 @@ describe('registryWatcher', () => {
     const p3 = startRegistryWatcher(); // the "real" mount
     await Promise.all([p1, p3]);
 
-    // Only the final start actually created watchers (2 dirs) — the superseded
+    // Only the final start actually created watchers (3 dirs) — the superseded
     // in-flight start created none, so nothing leaks.
-    expect(mockWatch).toHaveBeenCalledTimes(2);
+    expect(mockWatch).toHaveBeenCalledTimes(3);
   });
 
   it('stops all watchers and cancels a pending refresh', async () => {
-    const unwatchA = vi.fn();
-    const unwatchB = vi.fn();
+    const handles = [vi.fn(), vi.fn(), vi.fn()];
     let cb: WatchCb = () => {};
-    const handles = [unwatchA, unwatchB];
     let i = 0;
     mockWatch.mockImplementation(async (_p, callback) => {
       cb = callback as WatchCb;
@@ -110,8 +119,7 @@ describe('registryWatcher', () => {
     cb(); // schedule a refresh
     stopRegistryWatcher();
 
-    expect(unwatchA).toHaveBeenCalledTimes(1);
-    expect(unwatchB).toHaveBeenCalledTimes(1);
+    for (const unwatch of handles) expect(unwatch).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(900);
     expect(refreshMock).not.toHaveBeenCalled(); // cancelled
   });

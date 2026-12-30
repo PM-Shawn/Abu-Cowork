@@ -19,6 +19,7 @@ import { homeDir } from '@tauri-apps/api/path';
 import { joinPath, normalizeSeparators } from '@/utils/pathUtils';
 import { authorizeWorkspace } from '@/core/tools/pathSafety';
 import { useChatStore } from '@/stores/chatStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { usePermissionStore } from '@/stores/permissionStore';
 import { getI18n } from '@/i18n';
@@ -143,6 +144,7 @@ export async function bindWorkspaceFromWrite(
   const segments = normPath.slice(prefix.length).split('/').filter(Boolean);
   if (segments.length === 0) return;
   const workspace = segments.length > 1 ? joinPath(root, segments[0]) : root;
+  await registerProject(workspace);
 
   usePermissionStore.getState().grantPermission(workspace, ['read', 'write', 'execute'], 'always');
   chat.setConversationWorkspace(conversationId, workspace);

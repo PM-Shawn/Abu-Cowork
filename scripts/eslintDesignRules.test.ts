@@ -268,6 +268,22 @@ describe('where the design-system rules apply', { timeout: 60_000 }, () => {
   });
 });
 
+describe('background runtime imports', () => {
+  it.each([
+    'src/core/goal/goalService.ts',
+    'src/core/scheduler/scheduler.ts',
+    'src/core/trigger/triggerEngine.ts',
+    'src/core/safety/reviewer.ts',
+  ])('requires host ports in %s', async (file) => {
+    expect(await messages("import '@/stores/chatStore';\nimport '../../components/common/CloseDialog';", file))
+      .toEqual([expect.stringContaining('must use host ports'), expect.stringContaining('must use host ports')]);
+  });
+
+  it('allows desktop adapters to access their host stores', async () => {
+    expect(await messages("import '@/stores/chatStore';", 'src/core/goal/desktopPorts.ts')).toEqual([]);
+  });
+});
+
 describe('overlayLintConfig', { timeout: 60_000 }, () => {
   const FILE = 'src/components/__overlay_fixture__.tsx';
 

@@ -49,6 +49,18 @@ export interface SelfExtensionFacts {
 }
 
 /**
+ * A `skill_manage` call in a cloud task that writes to the person's own skills,
+ * which every task uses: an install, and any change while the conversation has
+ * no project. A project's own skills need no confirmation.
+ */
+export function skillWriteAffectsAllTasks(input: Record<string, unknown>, hasProject: boolean): SelfExtensionAction | null {
+  const action = typeof input.action === 'string' ? input.action : '';
+  if (hasProject && action !== 'install') return null;
+  const target = [action === 'install' ? input.source : input.name].find((value) => typeof value === 'string' && value);
+  return { summary: target ? `skill_manage (${action}): ${target}` : `skill_manage (${action})` };
+}
+
+/**
  * Classify a tool call that would extend the agent's own capabilities.
  * Returns null when the call does not write durable capability state.
  */

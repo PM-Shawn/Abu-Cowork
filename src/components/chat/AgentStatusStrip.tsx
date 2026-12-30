@@ -9,17 +9,24 @@ import { getConversationAgentState, useChatStore } from '@/stores/chatStore';
  *
  * Renders nothing when neither is active.
  */
-export default function AgentStatusStrip({ conversationId }: { conversationId: string }) {
+export default function AgentStatusStrip({ conversationId, retrying = false, compacting = false }: {
+  conversationId: string;
+  /** The server retries a model request of the conversation. */
+  retrying?: boolean;
+  /** The server compacts the conversation. */
+  compacting?: boolean;
+}) {
   const { t, format } = useI18n();
-  const isCompressing = useChatStore((s) => s.conversations[conversationId]?.isCompressing ?? false);
+  const compressingHere = useChatStore((s) => s.conversations[conversationId]?.isCompressing ?? false);
+  const isCompressing = compressingHere || compacting;
   const retryInfo = useChatStore((s) => getConversationAgentState(s.agentStates, conversationId).retryInfo);
 
-  if (!isCompressing && !retryInfo) return null;
+  if (!isCompressing && !retryInfo && !retrying) return null;
 
   // Retry is the more urgent signal — show it first if both are somehow active.
   const text = retryInfo
     ? format(t.chat.retrying, { attempt: retryInfo.attempt, max: retryInfo.maxAttempts })
-    : t.chat.compressingContext;
+    : retrying ? t.cloud.runRetrying : t.chat.compressingContext;
 
   // The strip is one place: its only spinner carries the words.
   return (

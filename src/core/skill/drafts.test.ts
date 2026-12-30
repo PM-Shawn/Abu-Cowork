@@ -55,9 +55,9 @@ const mockRemove = vi.mocked(remove);
 const mockInvoke = vi.mocked(invoke);
 
 const WS = '/Users/testuser/projects/myapp';
-// sanitizePath('/Users/testuser/projects/myapp') → '-Users-testuser-projects-myapp'
-const DRAFTS = '/Users/testuser/.abu/projects/-Users-testuser-projects-myapp/skills/drafts';
-const SKILLS = '/Users/testuser/.abu/projects/-Users-testuser-projects-myapp/skills';
+import { projectKey } from '@/core/memdir/projectKey';
+const SKILLS = `/Users/testuser/.abu/projects/${projectKey(WS)}/skills`;
+const DRAFTS = `${SKILLS}/drafts`;
 
 /**
  * Track an in-memory VFS so exists/readTextFile/readDir see consistent state
@@ -412,7 +412,9 @@ describe('drafts · rejectDraft', () => {
 
     const { trashDir } = await rejectDraft('bad', WS);
     expect(trashDir).toMatch(new RegExp(`^${DRAFTS}/\\.trash/bad-\\d+$`));
-    expect(renameMock).toHaveBeenCalledWith(`${DRAFTS}/bad`, trashDir);
+    expect(mockInvoke).toHaveBeenCalledWith('project_delete', {
+      workspacePath: WS, target: 'skills/drafts/bad', trash: trashDir.split('/').at(-1),
+    });
   });
 
   it('throws when draft missing', async () => {

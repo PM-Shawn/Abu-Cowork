@@ -104,7 +104,7 @@ test('branches every edit attachment, reopens without the parent, and captures a
   f.cleanup.push(() => sender.emit('destroyed'));
   for (const ref of refs) assert.equal(path.resolve(reopened.resolveFile('child', ref).path), path.resolve(ref.originalPath));
   await assert.rejects(reopened.dispatch(sender, 'execute-edit', { conversationId: 'child', requestId: childRequest.id }), /historical/);
-  await assert.rejects(reopened.dispatch(sender, 'get-edit', { conversationId: 'child', requestId: childRequest.id }), /unavailable/);
+  assert.equal(await reopened.dispatch(sender, 'get-edit', { conversationId: 'child', requestId: childRequest.id }), null);
   const fresh = await reopened.dispatch(sender, 'capture', { conversationId: 'child', fileRef: refs[0] });
   assert.notEqual(fresh.fileRef.captureId, refs[0].captureId);
   assert.deepEqual(fs.readFileSync(reopened.resolveFile('child', fresh.fileRef).path), f.bytes);

@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { readTextFile, exists, readDir, mkdir } from '@tauri-apps/plugin-fs';
 import { skillManageTool } from './skillManageTool';
+import { projectKey } from '@/core/memdir/projectKey';
+import { invoke } from '@tauri-apps/api/core';
 import { skillLoader, parseSkillFile } from '../../skill/loader';
 import { useWorkspaceStore } from '../../../stores/workspaceStore';
 import { useSettingsStore } from '../../../stores/settingsStore';
@@ -384,7 +386,7 @@ describe('skill_manage · create', () => {
 
     expect(result.success).toBe(true);
     // Write landed under the context-provided workspace, not the (null) store.
-    expect(result.path).toContain('projects/-Users-testuser-projects-from-ctx/skills/ctx-fallback');
+    expect(result.path).toContain(`projects/${projectKey('/Users/testuser/projects/from-ctx')}/skills/ctx-fallback`);
   });
 
   it('blocks dangerous content via contentGuard before any write happens', async () => {
@@ -424,7 +426,7 @@ describe('skill_manage · create', () => {
 // has always superseded.
 
 describe('skill_manage · create name guard', () => {
-  const WS_AUTO = '/Users/testuser/.abu/projects/-workspace-myapp/skills';
+  const WS_AUTO = `/Users/testuser/.abu/projects/${projectKey('/workspace/myapp')}/skills`;
   const WS_DRAFTS = `${WS_AUTO}/drafts`;
 
   function claims(...entries: Array<[string, SkillSource]>): void {
@@ -596,7 +598,7 @@ describe('skill_manage · create name guard', () => {
       expect(result.success).toBe(true);
       expect(result.status).toBe('applied');
       expect(result.path).toBe(`${WS_AUTO}/digest/SKILL.md`);
-      expect(reject).toHaveBeenCalledWith('digest', '/workspace/myapp');
+      expect(reject).toHaveBeenCalledWith('digest', '/workspace/myapp', undefined, true);
     });
 
     it('the manifest is filed under the name parameter, whatever frontmatter.name said', async () => {
@@ -645,7 +647,7 @@ describe('skill_manage · patch', () => {
   it('patches a workspace-auto skill in place (no CoM)', async () => {
     const skill = makeSkill('local-skill', {
       source: 'workspace-auto',
-      skillDir: '/Users/testuser/.abu/projects/-workspace-myapp/skills/local-skill',
+      skillDir: `/Users/testuser/.abu/projects/${projectKey('/workspace/myapp')}/skills/local-skill`,
     });
     vi.spyOn(skillLoader, 'getSkill').mockReturnValue(skill);
 
@@ -997,10 +999,9 @@ describe('skill_manage · delete', () => {
 
     expect(result.success).toBe(true);
     expect(result.message).toMatch(/permanently/i);
-    expect(mockRemove).toHaveBeenCalledWith(
-      '/ws/.abu/projects/key/skills/wa-skill',
-      { recursive: true },
-    );
+    expect(invoke).toHaveBeenCalledWith('project_delete', {
+      workspacePath: '/workspace/myapp', target: 'skills/wa-skill',
+    });
     // Notice card reflects destructive action so chat shows "Abu
     // deleted skill X — permanently removed".
     expect(result.notice_card?.type).toBe('skill-deleted');
@@ -1059,6 +1060,18 @@ describe('skill_manage · delete', () => {
 // ── remove_file (Task #17 v2) ─────────────────────────────────────────
 
 describe('skill_manage · remove_file', () => {
+  it('prepares every sibling before writing a history snapshot', async () => {
+    vi.spyOn(skillLoader, 'getSkill').mockReturnValue(makeSkill('wa', { source: 'workspace-auto' }));
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('incomplete sibling'));
+    const result = JSON.parse(await skillManageTool.execute(
+      { action: 'remove_file', name: 'wa', file_path: 'scripts/build.sh' }, {},
+    ) as string);
+    expect(result.success).toBe(false);
+    expect(invoke).toHaveBeenCalledWith('project_prepare', { workspacePath: '/workspace/myapp', forDeletion: true });
+    expect(invoke).not.toHaveBeenCalledWith('atomic_write_text', expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith('project_delete', expect.anything());
+  });
+
   it('removes a supporting file from a workspace-auto skill', async () => {
     const { remove } = await import('@tauri-apps/plugin-fs');
     const mockRemove = vi.mocked(remove);
@@ -1077,7 +1090,9 @@ describe('skill_manage · remove_file', () => {
     );
 
     expect(result.success).toBe(true);
-    expect(mockRemove).toHaveBeenCalledWith('/ws/skills/wa/scripts/build.sh');
+    expect(invoke).toHaveBeenCalledWith('project_delete', {
+      workspacePath: '/workspace/myapp', target: 'skills/wa/scripts/build.sh',
+    });
   });
 
   it('rejects SKILL.md root file (must use delete for whole-skill removal)', async () => {
@@ -1431,6 +1446,8 @@ describe("skill_manage · the organization's skill policy", () => {
     const result = await run({ action: 'delete', name: 'blocked-skill' });
 
     expect(result.success).toBe(true);
-    expect(remove).toHaveBeenCalledWith('/ws/skills/blocked-skill', { recursive: true });
+    expect(invoke).toHaveBeenCalledWith('project_delete', {
+      workspacePath: '/workspace/myapp', target: 'skills/blocked-skill',
+    });
   });
 });

@@ -15,8 +15,17 @@
 
 import type { UsageAttempt } from '@/core/llm/usageAccounting';
 import { encodeUsageFrame } from '../usageFrame';
+import { currentRuntimeHost } from '../runtimeHostContext';
 
-/** 把一份用量快照写成一行 stdout 帧。写完即返回，不等待主进程确认。 */
+/**
+ * 把一份用量快照写成一行 stdout 帧。写完即返回，不等待主进程确认。
+ * 在 runtime host 里运行时，快照交给 host 的 `usage.record` 通知，由 host 决定去处。
+ */
 export function emitUsageAttempt(attempt: UsageAttempt): void {
+  const host = currentRuntimeHost();
+  if (host) {
+    host.transport.notify('usage.record', attempt);
+    return;
+  }
   process.stdout.write(`${encodeUsageFrame(attempt)}\n`);
 }

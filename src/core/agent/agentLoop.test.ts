@@ -2284,8 +2284,12 @@ describe('runAgentLoop 模型档案的两条护栏', () => {
         required: ['path'],
       },
       execute: async () => 'ok',
+    }, {
+      name: 'recall', description: 'search memory',
+      inputSchema: { type: 'object', properties: {} },
+      execute: async () => 'ok',
     }];
-    const executeAnyTool = vi.fn(async () => '# Source');
+    const executeAnyTool = vi.fn<ToolInvoker['executeAnyTool']>(async () => '# Source');
     setToolInvoker({ getAllTools: () => tools, toolResultToString: String, executeAnyTool });
     const conversationId = useChatStore.getState().createConversation();
     const restore = () => {
@@ -2303,6 +2307,134 @@ describe('runAgentLoop 模型档案的两条护栏', () => {
     { type: 'done', stopReason: 'tool_use' },
   ];
   const textOnly = (text: string): StreamEvent[] => [{ type: 'text', text }, { type: 'done', stopReason: 'end_turn' }];
+
+  it('keeps only recall results from a confirmed conversation read after a memory edit', async () => {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const { createRecallTool } = await import('../tools/definitions/recallSpecs');
+    const { conversationId, chat, emit, executeAnyTool, restore } = await setup('deepseek-chat');
+    const ipc = vi.mocked(invoke);
+    const original = ipc.getMockImplementation()!;
+    let epoch = '0:0';
+    ipc.mockImplementation(async (cmd, args) => cmd === 'memory_epoch' ? epoch : original(cmd, args));
+    const tool = createRecallTool(async () => [], {
+      mayOpen: () => true,
+      read: async id => 'Conversation ' + id,
+      search: async () => ({ hits: [], failed: false }),
+    });
+    const input = { conversation_id: 'past', query: 'topic' };
+    chat.mockImplementationOnce(emit([
+      { type: 'tool_use', name: 'recall', id: 'read', input },
+      { type: 'tool_use', name: 'recall', id: 'search', input },
+      { type: 'done', stopReason: 'tool_use' },
+    ])).mockImplementation(emit(textOnly('Done.')));
+    executeAnyTool.mockImplementation(async (_name, args, _confirm, _permission, context) => {
+      epoch = '1:1';
+      return context?.toolCallId === 'read' ? tool.execute(args, context) : 'unverified memory preview';
+    });
+    try {
+      expect((await runAgentLoop(conversationId, 'read my past conversation')).reason).toBe('completed');
+      const request = JSON.stringify(chat.mock.calls[1][0]);
+      expect(request).toContain('read my past conversation');
+      expect(request).toContain('Conversation past');
+      expect(request).not.toContain('unverified memory preview');
+    } finally {
+      ipc.mockImplementation(original);
+      restore();
+    }
+  });
+
+  it.each([true, false])('checks recall results on the next request (privacy changed: %s)', async changed => {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const { conversationId, chat, emit, executeAnyTool, messagesOf, restore } = await setup('deepseek-chat');
+    const { useChatStore } = await import('../../stores/chatStore');
+    const previous = { name: 'recall', id: 'recall-1', input: {}, result: 'older private preview' };
+    useChatStore.getState().addMessage(conversationId, {
+      id: 'older-reply', role: 'assistant', content: '', timestamp: 1,
+      toolCalls: [previous], toolCallsForContext: [previous],
+    });
+    const ipc = vi.mocked(invoke);
+    const original = ipc.getMockImplementation()!;
+    let epoch = '0:0';
+    ipc.mockImplementation(async (cmd, args) => cmd === 'memory_epoch' ? epoch : original(cmd, args));
+    chat.mockImplementationOnce(emit([
+      { type: 'tool_use', name: 'recall', id: 'recall-1', input: {} },
+      { type: 'done', stopReason: 'tool_use' },
+    ])).mockImplementation(emit(textOnly('Done.')));
+    executeAnyTool.mockImplementationOnce(async () => {
+      if (changed) epoch = '1:1';
+      return 'temporary recall preview';
+    });
+    try {
+      expect((await runAgentLoop(conversationId, 'search memories')).reason).toBe('completed');
+      expect(JSON.stringify(messagesOf())).toContain('temporary recall preview');
+      const request = JSON.stringify(chat.mock.calls[1].slice(0, 2));
+      expect(request).toContain('recall-1');
+      expect(request).not.toContain('older private preview');
+      expect(request.includes('temporary recall preview')).toBe(!changed);
+    } finally {
+      ipc.mockImplementation(original);
+      restore();
+    }
+  });
+
+  it.each(['private', 'edited', 'truncated', 'deleted', 'touched', 'context recovery', 'capability retry'])(
+    'rechecks selected memory before another model request (%s)', async (change) => {
+      const { readDir, readTextFile } = await import('@tauri-apps/plugin-fs');
+      const { LLMError } = await import('../llm/adapter');
+      const { resetRejectionMemory } = await import('../llm/rejectionMemory');
+      const { conversationId, chat, emit, executeAnyTool, restore } = await setup('deepseek-chat');
+      const original = '---\nname: source notes\ndescription: selected public body\nprivate: false\nupdated: 1700000000000\n---\n\nselected public body'
+        + (change === 'truncated' ? 'x'.repeat(5000) : '');
+      let text = original;
+      const updated = () => {
+        if (change === 'edited') text = original.replaceAll('public body', 'edited body');
+        else if (change === 'truncated') text += ' changed suffix';
+        else if (change === 'deleted') text = '';
+        else if (change === 'touched') text = original.replace('1700000000000', '1700000000001');
+        else text = original.replace('private: false', 'private: true');
+      };
+      const dir = vi.mocked(readDir);
+      const read = vi.mocked(readTextFile);
+      const prevDir = dir.getMockImplementation();
+      const prevRead = read.getMockImplementation();
+      dir.mockImplementation(async path => String(path).endsWith('/memory')
+        ? [{ name: 'notes.md', isFile: true, isSymlink: false, isDirectory: false }] : []);
+      read.mockImplementation(async path => String(path).endsWith('/notes.md') ? text : '');
+      executeAnyTool.mockImplementationOnce(async () => { updated(); return '# Source'; });
+      chat.mockImplementationOnce(async (...args: Parameters<ReturnType<typeof emit>>) => {
+        if (change === 'context recovery' || change === 'capability retry') {
+          updated();
+          throw change === 'context recovery'
+            ? new LLMError('too long', 'context_too_long', { statusCode: 400, contextLimit: 16384 })
+            : new LLMError('unsupported', 'invalid_request', { statusCode: 400, capabilityRejection: 'reasoning_effort' });
+        }
+        await emit(readWithStringLimit)(...args);
+      }).mockImplementation(emit(textOnly('Done.')));
+      try {
+        const result = await runAgentLoop(conversationId, 'read source notes');
+        expect(result.reason).toBe('completed');
+        expect(chat).toHaveBeenCalledTimes(2);
+        expect(chat.mock.calls[0][1].volatileContextTail).toContain('selected public body');
+        expect(chat.mock.calls[0][1].systemPrompt).toContain('notes.md');
+        expect(JSON.stringify(chat.mock.calls[0][1].systemPromptSections)).toContain('selected public body');
+        if (!['touched', 'edited', 'truncated'].includes(change)) {
+          expect(JSON.stringify(chat.mock.calls[1].slice(0, 2))).not.toMatch(/notes\.md|selected public body/);
+        }
+        if (change === 'edited') expect(chat.mock.calls[1][1].systemPrompt).toContain('selected edited body');
+        const tail = chat.mock.calls[1][1].volatileContextTail ?? '';
+        if (change === 'touched') expect(tail).toContain('selected public body');
+        else expect(tail).not.toContain('selected public body');
+        expect(tail).not.toContain('selected edited body');
+      } finally {
+        dir.mockReset();
+        read.mockReset();
+        if (prevDir) dir.mockImplementation(prevDir);
+        if (prevRead) read.mockImplementation(prevRead);
+        resetRejectionMemory();
+        restore();
+      }
+    },
+  );
 
   it('档案打开参数修复时，数字文字在交给工具前转成数字', async () => {
     const { conversationId, chat, emit, executeAnyTool, restore } = await setup('deepseek-chat');

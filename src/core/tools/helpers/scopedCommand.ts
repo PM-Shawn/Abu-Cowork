@@ -28,7 +28,7 @@ function makeCommandId(prefix: string): string {
 export async function invokeTaskCommand<T>(
   cmd: 'run_shell_command' | 'run_argv_command',
   args: Record<string, unknown>,
-  context?: ToolExecutionContext,
+  context?: Pick<ToolExecutionContext, 'abortSignal' | 'conversationId' | 'loopId'>,
   options?: {
     commandIdPrefix?: string;
     keepAbortListenerAfterResolve?: (result: T) => boolean;

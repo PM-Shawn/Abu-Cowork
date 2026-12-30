@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
-import { requestDispatchCancel } from '@/core/agent/dispatchCancel';
-import { Button } from '@/components/ds/button';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import StopDispatchButton from '@/components/team/StopDispatchButton';
+import { cloudExpert, type StopTarget } from '@/components/team/teamDispatches';
 import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
 import { Spinner } from '@/components/ds/spinner';
@@ -9,7 +9,10 @@ import { useI18n, format, type TranslationDict } from '@/i18n';
 import { useBatchProgress, type BatchTaskProgress } from '@/stores/batchProgressStore';
 import { TaskStepItem, convertExecutionStep, type UnifiedStep } from '@/components/chat/TaskBlock';
 import { toUnifiedBatchStep } from '@/components/chat/batchTaskStepAdapter';
-import { batchRowStatusLabel, rowsFromPersistedSummary, type BatchTaskRow } from '@/components/chat/batchProgressViewModel';
+import { batchRowStatusLabel, rowsFromCloudBatch, rowsFromPersistedSummary, type BatchTaskRow } from '@/components/chat/batchProgressViewModel';
+import { TOOL_NAMES } from '@/core/tools/toolNames';
+import { useIsCloudTurnActive } from '@/hooks/useCloudRun';
+import { useCloudConversationId } from '@/hooks/useConversationMove';
 import { snapshotToExecutionSteps } from '@/core/agent/executionSnapshot';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import type { ExecutionStep, TaskExecution } from '@/types/execution';
@@ -180,22 +183,7 @@ function findPersistedBatchTask(
   return null;
 }
 
-/** Stops this one hand-off; shown only while its member is running. */
-function StopDispatchButton({ dispatchKey, member, t }: { dispatchKey: string; member: string; t: TranslationDict }) {
-  return (
-    <Button
-      variant="secondary"
-      size="sm"
-      icon={AppIcons.stop}
-      onClick={() => requestDispatchCancel(dispatchKey)}
-      aria-label={format(t.workspace.teamStopDispatch, { member })}
-    >
-      {t.workspace.teamStopDispatchShort}
-    </Button>
-  );
-}
-
-function PersistedTaskView({ title, persisted, locale, t, dispatchKey }: { title: string; persisted: PersistedBatchTask; locale: string; t: TranslationDict; dispatchKey?: string }) {
+function PersistedTaskView({ title, persisted, locale, t, stopButton }: { title: string; persisted: PersistedBatchTask; locale: string; t: TranslationDict; stopButton?: ReactNode }) {
   const { steps, row, liveStatus } = persisted;
   // One backward pass instead of a slice+some per row.
   const laterTool: boolean[] = new Array(steps.length).fill(false);
@@ -213,7 +201,7 @@ function PersistedTaskView({ title, persisted, locale, t, dispatchKey }: { title
   // Persisted rows are terminal; a stale live status maps to the warning icon.
   const iconStatus: BatchTaskProgress['status'] | null = !rowStatus
     ? null
-    : rowStatus === 'queued' ? 'incomplete' : rowStatus;
+    : rowStatus === 'queued' && !row?.isLive ? 'incomplete' : rowStatus;
   return (
     <div className="h-full overflow-auto p-5">
       <div className="mx-auto max-w-4xl">
@@ -226,7 +214,7 @@ function PersistedTaskView({ title, persisted, locale, t, dispatchKey }: { title
             {statusText && iconStatus && <TaskStatusTag status={iconStatus} label={statusText} />}
             <span>{format(t.workspace.agentTools, { count: steps.length })}</span>
             <span>{running ? t.workspace.teamLiveProcess : t.workspace.agentPersistedProcess}</span>
-            {running && dispatchKey && <StopDispatchButton dispatchKey={dispatchKey} member={title} t={t} />}
+            {running && stopButton}
           </div>
         </header>
         {steps.length === 0 ? (
@@ -269,20 +257,42 @@ export default function SubagentTab({ identity, taskIndex, title }: SubagentTabP
   );
   const persistedMessages = useChatStore((s) => s.conversations[identity.conversationId]?.messages);
   const liveExecutions = useTaskExecutionStore((s) => s.executions);
+  const cloudId = useCloudConversationId(identity.conversationId);
+  const dispatchMessage = persistedMessages?.find((m) => identity.assistantMessageId ? m.id === identity.assistantMessageId : ownsCall(m, identity.batchToolCallId));
+  const cloudTurnActive = useIsCloudTurnActive(cloudId, dispatchMessage?.loopId);
+  // The call while the server works on it.
+  const cloudCall = cloudTurnActive
+    ? dispatchMessage?.toolCalls?.find((call) => call.id === identity.batchToolCallId && call.result === undefined)
+    : undefined;
   const persisted = useMemo(
-    () => {
+    (): PersistedBatchTask | null => {
       if (batch && task) return null;
-      return preferRicherDispatch(
+      const found = preferRicherDispatch(
         findLiveDispatch(liveExecutions, persistedMessages, identity, taskIndex, locale, t),
         findPersistedBatchTask(persistedMessages, identity, taskIndex, locale, t),
       );
+      if (!cloudCall) return found;
+      const working = found ?? { steps: [], row: undefined };
+      return cloudCall.name === TOOL_NAMES.RUN_AGENT_BATCH
+        ? { ...working, row: rowsFromCloudBatch(identity, cloudCall, [], t)[taskIndex] }
+        : { ...working, liveStatus: 'running' };
     },
-    [batch, task, liveExecutions, persistedMessages, identity, taskIndex, locale, t],
+    [batch, task, liveExecutions, persistedMessages, identity, taskIndex, locale, t, cloudCall],
   );
-  const dispatchKey = `${identity.batchToolCallId}:${taskIndex}`;
+  const key = `${identity.batchToolCallId}:${taskIndex}`;
+  const runId = dispatchMessage?.loopId;
+  const stop = useMemo((): StopTarget | undefined => {
+    if (!cloudId) return { key };
+    return cloudCall && runId ? cloudExpert(runId, cloudCall, taskIndex) : undefined;
+  }, [cloudId, key, cloudCall, runId, taskIndex]);
+  const stopButton = stop && (
+    <StopDispatchButton key={key} conversationId={identity.conversationId} target={stop} member={title || (task?.label ?? '')}>
+      {t.workspace.teamStopDispatchShort}
+    </StopDispatchButton>
+  );
 
   if (persisted) {
-    return <PersistedTaskView title={title} persisted={persisted} locale={locale} t={t} dispatchKey={dispatchKey} />;
+    return <PersistedTaskView title={title} persisted={persisted} locale={locale} t={t} stopButton={stopButton} />;
   }
 
   if (!batch || !task) {
@@ -327,7 +337,7 @@ export default function SubagentTab({ identity, taskIndex, title }: SubagentTabP
             {tokens !== null && <span>{format(t.workspace.agentTokens, { count: tokens })}</span>}
             {elapsed !== null && <span>{formatElapsed(elapsed)}</span>}
             {task.activity && <span>{task.activity}</span>}
-            {task.status === 'running' && <StopDispatchButton dispatchKey={dispatchKey} member={title || task.label} t={t} />}
+            {task.status === 'running' && stopButton}
           </div>
         </header>
 

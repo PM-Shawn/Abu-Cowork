@@ -85,7 +85,8 @@ export type WorkspaceTab = (
   // `lineRequest` counts the requests that named a line, so the same line asked for
   // again is a new request.
   // `keptCopyOf` is set when `filePath` is the copy Abu kept of a file that is no longer at
-  // its own path, and names that path; the preview of such a tab is read-only.
+  // its own path, or of a file a cloud task made, and names that path; the preview of such a
+  // tab is read-only.
   | { id: string; kind: 'preview'; filePath: string; line?: number; lineRequest?: number; keptCopyOf?: string; mediaRef?: MediaFileRef }
   // Agent views carry main's ownerKey; user-created tabs inherit the current conversation.
   | { id: string; kind: 'browser'; url: string }
@@ -225,6 +226,9 @@ interface PreviewState {
   // True while a design-system menu, select list or popover is shown (reported by the layer
   // registry). The app page's native view hides for it: a sidebar menu spreads over it. Ephemeral.
   dsFloatingOpen: boolean;
+  // True while the preview in view covers the whole window. It is no dialog, so `dsModalOpen`
+  // does not count it; an approval card under it reads both. Ephemeral.
+  previewFullscreen: boolean;
   // Resizable chat-column width (px) while the workspace is open; null = use default.
   // The workspace column flex-fills whatever the chat leaves.
   chatWidth: number | null;
@@ -334,6 +338,7 @@ interface PreviewState {
   setAppModalOpen: (open: boolean) => void;
   setDsModalOpen: (open: boolean) => void;
   setDsFloatingOpen: (open: boolean) => void;
+  setPreviewFullscreen: (open: boolean) => void;
 }
 
 export const usePreviewStore = create<PreviewState>((set, get) => {
@@ -433,6 +438,7 @@ export const usePreviewStore = create<PreviewState>((set, get) => {
   appModalOpen: false,
   dsModalOpen: false,
   dsFloatingOpen: false,
+  previewFullscreen: false,
   chatWidth: null,
   emptyPanelShown: {},
   previewFilePath: null,
@@ -828,6 +834,10 @@ export const usePreviewStore = create<PreviewState>((set, get) => {
 
   setDsFloatingOpen: (open) => {
     set({ dsFloatingOpen: open });
+  },
+
+  setPreviewFullscreen: (open) => {
+    set({ previewFullscreen: open });
   },
   });
 });

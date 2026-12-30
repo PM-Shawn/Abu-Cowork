@@ -113,6 +113,49 @@ describe('triggerStore', () => {
     });
   });
 
+  it('retains recent runs and updates the owner by run ID', () => {
+    const store = useTriggerStore.getState();
+    const triggerInput = {
+      name: 'Alert',
+      source: { type: 'http' },
+      filter: { type: 'always' },
+      action: { prompt: 'Analyze alert' },
+      debounce: { enabled: false, windowSeconds: 0 },
+    } as const;
+    const triggerId = store.createTrigger(triggerInput);
+    const otherTriggerId = store.createTrigger(triggerInput);
+    const startedAt = 1_700_000_000_000;
+    for (let index = 0; index < 21; index++) {
+      store.appendRun({
+        id: `run-${index}`,
+        triggerId,
+        conversationId: 'conversation',
+        startedAt: startedAt + index,
+        status: 'running',
+      });
+    }
+    const completedAt = startedAt + 30;
+    store.updateRun('run-20', { status: 'completed', completedAt });
+    store.updateRun('run-20', { outputStatus: 'sent', outputSentAt: startedAt + 40 });
+
+    const { triggers } = useTriggerStore.getState();
+    expect(triggers[triggerId].runs).toHaveLength(20);
+    expect(triggers[triggerId].runs.at(-1)?.id).toBe('run-1');
+    expect(triggers[triggerId]).toMatchObject({
+      totalRuns: 21,
+      lastTriggeredAt: startedAt + 20,
+      updatedAt: completedAt,
+    });
+    expect(triggers[triggerId].runs[0]).toMatchObject({
+      id: 'run-20',
+      status: 'completed',
+      completedAt,
+      outputStatus: 'sent',
+      outputSentAt: startedAt + 40,
+    });
+    expect(triggers[otherTriggerId].runs).toEqual([]);
+  });
+
   describe('v2→v3 migration', () => {
     // We test the migration logic by calling it directly via persist's migrate function.
     // Since Zustand persist exposes the migrate fn internally, we simulate it

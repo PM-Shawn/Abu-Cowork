@@ -101,12 +101,13 @@ vi.mock('@/core/agent/ports/chatDelta', () => ({
   getChatDelta: () => ({
     updateToolCall,
     checkpointToolCallMetadata: vi.fn(),
+    appendToolCallContext: vi.fn(),
     setMessageToolCalls: vi.fn(),
     setAgentStatus: vi.fn(),
   }),
 }));
 vi.mock('@/core/agent/lifecycleHooks', () => ({ emitHook: vi.fn(async () => ({ blocked: false })) }));
-vi.mock('@/core/agent/planMode', () => ({ getPlanMode: () => 'off', evaluatePlanGate: () => ({ allow: true }) }));
+vi.mock('@/core/agent/planMode', () => ({ getPlanMode: () => 'off', evaluatePlanGate: () => ({ allow: true }), teamPlanNeedsUser: () => false }));
 vi.mock('@/core/session/sessionMemory', () => ({
   writeToolResultFile: async (conversationId: string, toolCallId: string) => `/data/conversations/${conversationId}/results/${toolCallId}.txt`,
 }));

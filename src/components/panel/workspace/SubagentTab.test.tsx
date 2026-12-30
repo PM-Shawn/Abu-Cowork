@@ -9,6 +9,7 @@ import {
   BATCH_PROGRESS_MAX_RICH_CONTENT_BYTES,
   useBatchProgressStore,
 } from '@/stores/batchProgressStore';
+import { showCloudRun } from '@/test/cloudRun';
 import { useChatStore } from '@/stores/chatStore';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { makeBatchKey, type BatchIdentity } from '@/types';
@@ -98,6 +99,54 @@ describe('SubagentTab', () => {
       'src',
       'data:image/png;base64,aW1hZ2U=',
     );
+  });
+
+  describe('an expert of a cloud run', () => {
+    const calls = [
+      { id: 'batch', name: 'run_agent_batch', input: { concurrency: 1, tasks: [{ task: 'North' }, { task: 'South' }] } },
+      { id: 'single', name: 'delegate_to_agent', input: { agent_name: 'writer', task: 'Draft' } },
+    ];
+    let cloud: ReturnType<typeof showCloudRun>;
+    const showTask = (batchToolCallId: string, taskIndex: number, title: string) =>
+      render(<SubagentTab identity={{ conversationId: 'cloud-batch', assistantMessageId: 'a', batchToolCallId }} taskIndex={taskIndex} title={title} />);
+    beforeEach(() => {
+      cloud = showCloudRun('cloud-batch', [{ id: 'a', role: 'assistant', content: '', loopId: 'run-1', timestamp: 1, toolCalls: calls }]);
+    });
+    afterEach(() => cloud.close());
+
+    it('shows whether it works or waits, and stops alone', async () => {
+      cloud.call.mockResolvedValue({ ok: true, stopped: true });
+      const working = showTask('batch', 0, 'North');
+      expect(headerOf(working.container)).toHaveTextContent('Running');
+      const stop = within(headerOf(working.container)).getByRole('button', { name: 'Stop this hand-off to North' });
+      await act(async () => { fireEvent.click(stop); });
+      expect(cloud.call).toHaveBeenCalledExactlyOnceWith('tasks.stopExpert',
+        { conversationId: 'cloud-batch', runId: 'run-1', expert: 'batch:0', clientRequestId: expect.any(String) });
+      expect(requestDispatchCancel).not.toHaveBeenCalled();
+      // It takes no second press while the server ends the expert.
+      expect(stop).toHaveAttribute('aria-disabled', 'true');
+      fireEvent.click(stop);
+      expect(cloud.call).toHaveBeenCalledOnce();
+      working.unmount();
+
+      const waiting = showTask('batch', 1, 'South');
+      expect(headerOf(waiting.container)).toHaveTextContent('Queued');
+      expect(within(headerOf(waiting.container)).queryByRole('button')).toBeNull();
+    });
+
+    it('names an expert that works by itself by its call, before its first step is saved', async () => {
+      cloud.call.mockResolvedValue({ ok: true, stopped: true });
+      const view = showTask('single', 0, 'writer');
+      expect(headerOf(view.container)).toHaveTextContent('Running');
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Stop this hand-off to writer' })); });
+      expect(cloud.call.mock.lastCall![1]).toMatchObject({ expert: 'single' });
+    });
+
+    it('offers no stop once the run has ended', () => {
+      cloud.finish();
+      showTask('batch', 0, 'North');
+      expect(screen.queryByRole('button', { name: /Stop this hand-off/ })).toBeNull();
+    });
   });
 
   it('replays a member process from the message snapshot when the live batch is gone', () => {

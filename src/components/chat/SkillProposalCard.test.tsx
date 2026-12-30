@@ -4,6 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, waitFor, cleanup } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import SkillProposalCard from './SkillProposalCard';
+import { scanMemory } from '@/core/memdir/scan';
 import type { InteractiveNoticeCard } from '@/types';
 
 // ── Mocks ───────────────────────────────────────────────────────────────
@@ -47,9 +48,10 @@ vi.mock('@/stores/skillDraftsStore', () => ({
   useSkillDraftsStore: (selector: (s: unknown) => unknown) => selector(draftsStoreState),
 }));
 
+let conversations: Record<string, { workspacePath?: string; messages: never[] }> = {};
 vi.mock('@/stores/chatStore', () => ({
   useChatStore: (selector: (s: unknown) => unknown) =>
-    selector({ conversations: {}, setToolCallNoticeCardAction: mockSetAction }),
+    selector({ conversations, setToolCallNoticeCardAction: mockSetAction }),
 }));
 
 vi.mock('@/stores/toastStore', () => ({
@@ -80,6 +82,7 @@ vi.mock('@/stores/settingsStore', () => {
 vi.mock('@/core/memdir/write', () => ({
   writeMemory: (...args: unknown[]) => mockWriteMemory(...args),
 }));
+vi.mock('@/core/memdir/scan', () => ({ scanMemory: vi.fn().mockResolvedValue({ status: 'found', headers: [], withheld: [] }) }));
 
 // MarkdownRenderer is non-trivial — stub to a simple div so we can assert
 // the expand-preview renders the full SKILL.md content without pulling in
@@ -103,13 +106,13 @@ const SAMPLE_CARD: InteractiveNoticeCard = {
   },
 };
 
-function renderCard(overrides: { settledAction?: 'accepted' | 'rejected' | 'rejected-category' | 'deferred' } = {}) {
+function renderCard(overrides: { settledAction?: 'accepted' | 'rejected' | 'rejected-category' | 'deferred'; card?: InteractiveNoticeCard } = {}) {
   return render(
     <SkillProposalCard
       conversationId="conv-1"
       messageId="msg-1"
       toolCallId="tc-1"
-      card={SAMPLE_CARD}
+      card={overrides.card ?? SAMPLE_CARD}
       settledAction={overrides.settledAction}
     />,
   );
@@ -120,6 +123,7 @@ beforeEach(() => {
   mockAcceptDraft.mockReset().mockResolvedValue({ ok: true });
   mockRejectDraft.mockReset().mockResolvedValue({ ok: true });
   mockWriteMemory.mockReset().mockResolvedValue('memo.md');
+  conversations = {};
   // Reset drafts state to "live draft, store initialized" baseline.
   draftsStoreState.drafts = [{ skillName: 'weekly-digest' }];
   draftsStoreState.isLoading = false;
@@ -190,6 +194,16 @@ describe('SkillProposalCard · accept', () => {
     expect(mockAddToast).not.toHaveBeenCalled();
   });
 
+  it('answers a proposal of a cloud task in the folder the conversation has on this computer', async () => {
+    conversations = { 'conv-1': { workspacePath: '/Users/test/reports', messages: [] } };
+    const user = userEvent.setup();
+    renderCard({ card: { ...SAMPLE_CARD, skillProposal: { ...SAMPLE_CARD.skillProposal!, workspacePath: '/workspace' } } });
+
+    await user.click(screen.getByRole('button', { name: /^Accept$/ }));
+
+    await waitFor(() => expect(mockAcceptDraft).toHaveBeenCalledWith('weekly-digest', '/Users/test/reports'));
+  });
+
   it('surfaces a toast and does NOT commit when acceptDraft returns ok:false', async () => {
     mockAcceptDraft.mockResolvedValueOnce({ ok: false, error: 'duplicate skill name' });
     const user = userEvent.setup();
@@ -249,6 +263,16 @@ describe('SkillProposalCard · reject', () => {
 });
 
 describe('SkillProposalCard · reject-category (writes feedback memory)', () => {
+  it('reuses the exact feedback file for a repeated rejection', async () => {
+    vi.mocked(scanMemory).mockResolvedValueOnce({ status: 'found', withheld: [], headers: [{
+      filename: 'feedback_specific_2.md', filePath: '/mock/feedback_specific_2.md',
+      name: '不要主动为类似 "weekly-digest" 的任务建议 skill', description: 'topic',
+      source: 'agent_explicit', type: 'feedback', private: false, created: 1, updated: 1, accessCount: 0,
+    }] });
+    renderCard();
+    await userEvent.setup().click(screen.getByRole('button', { name: /Don't propose this kind/ }));
+    expect(mockWriteMemory).toHaveBeenCalledWith(expect.objectContaining({ filename: 'feedback_specific_2.md' }));
+  });
   it('rejects the draft AND writes a feedback memory so future proposals skip this category', async () => {
     const user = userEvent.setup();
     renderCard();

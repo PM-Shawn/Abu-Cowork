@@ -6,6 +6,9 @@ import ToolCard, { type ToolItem } from '@/components/toolbox/ToolCard';
 import { cardProps } from '@/components/toolbox/cardFocus';
 import { useI18n } from '@/i18n';
 import { useScheduleStore } from '@/stores/scheduleStore';
+import { useAutomationSession } from '@/hooks/useCloudConnection';
+import { pauseCloudSchedule } from '@/core/cloud/scheduleLocation';
+import { reportAutomationError } from '@/core/cloud/automationConnection';
 import type { ScheduledTask, ScheduleFrequency } from '@/types/schedule';
 
 function formatTimeAgo(timestamp: number, agoTemplate: string): string {
@@ -71,7 +74,10 @@ interface Props {
  */
 const ScheduleTaskCard = memo(function ScheduleTaskCard({ task }: Props) {
   const { t } = useI18n();
+  const session = useAutomationSession();
   const isPaused = task.status === 'paused';
+  const isCloud = task.location === 'cloud';
+  const pending = useScheduleStore((s) => !!s.pendingAdoptions[task.id]);
 
   const item: ToolItem = {
     id: task.id,
@@ -84,9 +90,11 @@ const ScheduleTaskCard = memo(function ScheduleTaskCard({ task }: Props) {
         <span className="block truncate">{getScheduleDescription(task, t)}</span>
         {task.lastRunAt && (
           <span className="block truncate">
+            {isCloud && `${t.cloud.title} · `}
             {t.schedule.lastRun}: {formatTimeAgo(task.lastRunAt, t.schedule.ago)}
           </span>
         )}
+        {!task.lastRunAt && isCloud && <span className="block truncate">{t.cloud.title}</span>}
       </>
     ),
     toggle: (
@@ -94,7 +102,12 @@ const ScheduleTaskCard = memo(function ScheduleTaskCard({ task }: Props) {
       <span onClick={(event) => event.stopPropagation()}>
         <Switch
           checked={!isPaused}
+          disabled={pending || (isCloud && !session)}
           onCheckedChange={() => {
+            if (isCloud && session) {
+              void pauseCloudSchedule(session, task.id, !isPaused).then(undefined, reportAutomationError);
+              return;
+            }
             const { pauseTask, resumeTask } = useScheduleStore.getState();
             if (isPaused) resumeTask(task.id);
             else pauseTask(task.id);

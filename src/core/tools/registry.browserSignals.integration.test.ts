@@ -51,6 +51,8 @@ function makeLocator(fields: Record<string, unknown>): string {
 let responseQueue: string[] = [];
 let defaultResponse = 'ok';
 let getTabsCallCount = 0;
+/** The status the browser server states for the next results; unset, it follows the text's `Error:` form. */
+let statedError: boolean | undefined;
 
 /** Queue a one-shot response for the NEXT non-get_tabs callTool invocation. */
 function queueResponse(text: string): void {
@@ -74,13 +76,31 @@ describe('registry.ts browser observability collection', () => {
     defaultResponse = 'ok';
     getTabsCallCount = 0;
     mocks.callTool.mockReset();
-    mocks.callTool.mockImplementation(async (_server: string, toolName: string) => {
+    statedError = undefined;
+    mocks.callTool.mockImplementation(async (_server: string, toolName: string, _input: unknown,
+      opts?: { reportMetadata?: (metadata: { resultIsError: boolean }) => void }) => {
       if (toolName === 'get_tabs') {
         getTabsCallCount++;
         return JSON.stringify({ windows: [{ tabs: [{ tabId: 1, url: 'https://example.com/page', frames: [{ frameId: 'f3', origin: 'https://frame.example', accessible: true, sameOriginAsTop: false }] }] }] });
       }
-      return responseQueue.length > 0 ? responseQueue.shift() : defaultResponse;
+      const text = responseQueue.length > 0 ? responseQueue.shift()! : defaultResponse;
+      // The browser server marks its failures (`isError`), and writes them in the `Error:` form.
+      opts?.reportMetadata?.({ resultIsError: statedError ?? text.startsWith('Error:') });
+      return text;
     });
+  });
+
+  it('counts a call by the status the browser server stated, whatever its text begins with', async () => {
+    setDefaultResponse('Error: invalid field');
+    statedError = false;
+    await executeAnyTool('abu-browser__extract_text', { tabId: 1 }, undefined, undefined, { conversationId: 'conv-1' });
+    expect(getRecentBrowserSignals().filter((s) => s.kind === 'tool_call')).toEqual([expect.objectContaining({ ok: true })]);
+
+    clearBrowserSignals();
+    setDefaultResponse('Locator must contain one of: ref, css, text, role, testId, xpath');
+    statedError = true;
+    await executeAnyTool('abu-browser__click', { tabId: 1, locator: '{}' }, async () => true, undefined, { conversationId: 'conv-1' });
+    expect(getRecentBrowserSignals().filter((s) => s.kind === 'tool_call')).toEqual([expect.objectContaining({ ok: false })]);
   });
 
   afterEach(() => {

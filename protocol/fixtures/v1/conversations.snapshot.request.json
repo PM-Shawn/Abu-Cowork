@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"conversations.snapshot","params":{"conversationId":"conversation-1","snapshotId":"snapshot-1","offset":8388608}}

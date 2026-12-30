@@ -21,6 +21,8 @@ import {
   fileEntryPaths,
   findSkillEntries,
   stripPrefix,
+  unpackedTooLarge,
+  MAX_UNPACKED_SIZE,
   NpmInstallError,
   type TarEntry,
 } from './npmInstaller';
@@ -83,11 +85,14 @@ export async function installSkillFromUrl(
   } else {
     // .zip or GitHub archive (default)
     let unzipped: Record<string, Uint8Array>;
+    let unpackedSize = 0;
     try {
-      unzipped = unzipSync(bytes);
+      // `unzipSync` writes no more of a compressed file than its stated unpacked size, and of a stored one its size in the archive.
+      unzipped = unzipSync(bytes, { filter: file => (unpackedSize += Math.max(file.size, file.originalSize)) <= MAX_UNPACKED_SIZE });
     } catch {
       throw new NpmInstallError('EXTRACT_FAILED', 'Failed to extract zip archive');
     }
+    if (unpackedSize > MAX_UNPACKED_SIZE) throw unpackedTooLarge();
     entries = Object.entries(unzipped).map(([path, data]) => ({ path, data }));
   }
 

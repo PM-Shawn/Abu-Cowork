@@ -230,6 +230,7 @@ function dispatchSettingsSnapshot() {
 const getSettingsSnapshotMock = vi.fn().mockReturnValue({ agentMaxTurns: 200 });
 vi.mock('./ports/settingsReader', () => ({
   getSettingsReader: () => ({ getSnapshot: () => getSettingsSnapshotMock() }),
+  setSettingsReader: vi.fn(),
 }));
 
 const getConversationMock = vi.fn();
@@ -335,6 +336,7 @@ vi.mock('./userInputQueue', () => ({
 }));
 
 vi.mock('./subagentRunner', () => ({
+  getSubagentMemoryWorkspace: (id: string) => id === 'sub-memory' ? '/child' : undefined,
   toSerializableTool: (t: { name: string; description: string; inputSchema: unknown }) => ({
     name: t.name,
     description: t.description,
@@ -378,6 +380,7 @@ const onPlanModeChangeMock = vi.fn((cb: (conversationId: string, mode: string | 
 });
 const getPlanModeMock = vi.fn().mockReturnValue('off');
 vi.mock('./planMode', () => ({
+  applyPlanModeState: vi.fn(),
   setPlanMode: vi.fn(),
   clearPlanMode: (...a: unknown[]) => clearPlanModeMock(...a),
   onPlanModeChange: (...a: [(conversationId: string, mode: string | null) => void]) => onPlanModeChangeMock(...a),
@@ -509,6 +512,7 @@ vi.mock('../../stores/taskExecutionStore', () => ({
 
 vi.mock('../../i18n', () => ({
   getI18n: () => ({
+    chatDefaults: { newConversationTitle: 'New conversation' },
     chat: {
       sidecarInterrupted: '连接中断，可点重试',
       sidecarUnavailable: '后台服务恢复期间无法确认本次任务状态。阿布已停止等待且不会自动重跑，但无法确认原任务是否仍在执行；请先检查已有结果，再决定是否重试。',
@@ -522,6 +526,7 @@ vi.mock('../../i18n', () => ({
       sidecarNotReady: '后台服务没有启动成功，这条消息还没有发出。可点重试。',
       gatewayUnreachable: '无法连接企业 AI 网关。',
     },
+    cloudRun: { localDispatchUnavailable: '此对话正在切换运行位置，或只能在云端运行。' },
   }),
   getLocale: () => 'zh-CN',
 }));
@@ -626,6 +631,7 @@ describe('agentLoopRunner', () => {
   // later importFresh() only re-evaluates (~10-400 ms).
   beforeAll(async () => {
     await import('./agentLoopRunner');
+    await import('../../../sidecar/src/agentLoopHost');
   });
 
   beforeEach(() => {
@@ -1570,6 +1576,52 @@ describe('agentLoopRunner', () => {
   // ── native.invoke ──────────────────────────────────────────────────────
 
   describe('native.invoke handler (allowlist)', () => {
+    it('binds memory reads to the child task workspace even with a forged scope', async () => {
+      const { ensureHandlersRegistered } = await importFresh();
+      const { createRunResourceSettlement, registerRunResourceSettlement, unregisterRunResourceSettlement } =
+        await import('./runResourceSettlement');
+      ensureHandlersRegistered();
+      const runId = 'sub-memory';
+      const owner = createRunResourceSettlement();
+      registerRunResourceSettlement(runId, owner);
+      const handler = handlerFor(onSidecarRequest, 'native.invoke');
+      try {
+        await handler({ runId, cmd: 'memory_read', args: { filePath: 'note.md', restrictTo: '/other' } });
+        expect(tauriInvokeMock).toHaveBeenCalledWith('memory_read', { filePath: 'note.md', restrictTo: '/child' });
+        await handler({ runId, cmd: 'memory_epoch', args: { workspacePath: '/other' } });
+        expect(tauriInvokeMock).toHaveBeenCalledWith('memory_epoch', { forModel: true });
+      } finally {
+        unregisterRunResourceSettlement(runId, owner);
+      }
+    });
+
+    it('accepts extraction only for a foreground session and refuses later writes', async () => {
+      const { ensureHandlersRegistered, registerRunSession, unregisterRunSession } = await importFresh();
+      ensureHandlersRegistered();
+      registerRunSession('run-memory', makeSession({ workspacePathSnapshot: '/work' }));
+      registerRunSession('run-timer', makeSession({ scheduledTaskId: 'daily' }));
+      const handler = handlerFor(onSidecarRequest, 'native.invoke') as (p: unknown) => Promise<unknown>;
+      const request = { runId: 'run-memory', cmd: 'memory_extract' };
+      await expect(handler({ ...request, runId: 'run-timer' })).rejects.toThrow();
+      await expect(handler({ ...request, args: { workspacePath: '/other' } })).rejects.toThrow();
+      await expect(handler(request)).resolves.toBeUndefined();
+      await expect(handler({ ...request, cmd: 'memory_save', args: { filename: 'note.md' } })).rejects.toThrow();
+      unregisterRunSession(request.runId);
+      await expect(handler(request)).rejects.toThrow();
+    });
+
+    it('allows project preparation without inspection or deletion from the sidecar', async () => {
+      const { ensureHandlersRegistered, registerRunSession } = await importFresh();
+      ensureHandlersRegistered();
+      registerRunSession('run-native', makeSession());
+      const handler = handlerFor(onSidecarRequest, 'native.invoke') as (p: unknown) => Promise<unknown>;
+      const request = { runId: 'run-native', cmd: 'project_prepare', args: { workspacePath: '/work' } };
+      await handler(request);
+      expect(tauriInvokeMock).toHaveBeenCalledWith(request.cmd, request.args);
+      await expect(handler({ ...request, args: { ...request.args, inspect: true } })).rejects.toThrow();
+      await expect(handler({ ...request, cmd: 'project_delete' })).rejects.toThrow();
+    });
+
     it.each([
       'show_screen_border',
       'get_active_window',
@@ -3168,6 +3220,19 @@ describe('agentLoopRunner', () => {
       });
       expect(result).toEqual({ result: 'file body', metadata: { fileReadOutcome: outcome } });
     });
+    it.each([true, false])('returns the result status %s a browser tool reported without a displayed tool call', async (resultIsError) => {
+      executeAnyToolMock.mockImplementationOnce(async (_name, _input, _confirm, _permission, context) => {
+        context.reportMetadata({ resultIsError });
+        return 'Error: invalid field';
+      });
+      const { ensureHandlersRegistered, registerRunSession } = await importFresh();
+      ensureHandlersRegistered();
+      registerRunSession('run-1', makeSession());
+      const result = await handlerFor(onSidecarRequest, 'tool.invoke')({
+        runId: 'run-1', toolName: 'abu-browser__extract_text', input: { tabId: 1 }, context: {},
+      });
+      expect(result).toEqual({ result: 'Error: invalid field', metadata: { resultIsError } });
+    });
     it('executes via getToolInvoker().executeAnyTool, threading the session callbacks', async () => {
       const { ensureHandlersRegistered, registerRunSession } = await importFresh();
       ensureHandlersRegistered();
@@ -4197,6 +4262,110 @@ describe('agentLoopRunner', () => {
       getSettingsSnapshotMock.mockReturnValue(dispatchSettingsSnapshot());
     });
 
+    it('preserves a send to a read-only conversation that is only in the index', async () => {
+      const { runAgentLoopDispatched } = await importFresh();
+      getConversationMock.mockReturnValue(undefined);
+      getIndexEntryMock.mockReturnValue({ id: 'conv-1', readOnly: true });
+      const onMessageTaken = vi.fn();
+
+      await expect(runAgentLoopDispatched('conv-1', 'continue', { onMessageTaken })).resolves.toMatchObject({
+        reason: 'error',
+        messageTaken: false,
+      });
+
+      expect(onMessageTaken).not.toHaveBeenCalled();
+      expect(chatStoreAddMessageMock).not.toHaveBeenCalled();
+      expect(runAgentLoopMock).not.toHaveBeenCalled();
+      expect(agentStartRequestMock).not.toHaveBeenCalled();
+    });
+
+    const SENDING = {
+      phase: 'uploading' as const, sentBytes: 0, totalBytes: 1,
+      request: {
+        task: { message: 'continue', permissionMode: 'smart' as const, model: { providerId: 'p', modelId: 'm' } },
+        localFolderPath: null, attachments: [], messageId: 'message',
+      },
+    };
+
+    it('starts no local run while the conversation is being sent to the cloud', async () => {
+      const { runAgentLoopDispatched } = await importFresh();
+      const { useCloudTaskStore } = await import('@/stores/cloudTaskStore');
+      const store = useCloudTaskStore.getState();
+      store.setSend('conv-1', SENDING);
+      try {
+        await expect(runAgentLoopDispatched('conv-1', 'edited')).resolves.toMatchObject({ reason: 'error', messageTaken: false });
+        expect(chatStoreAddMessageMock).not.toHaveBeenCalled();
+        expect(runAgentLoopMock).not.toHaveBeenCalled();
+        expect(agentStartRequestMock).not.toHaveBeenCalled();
+      } finally { store.setSend('conv-1', null); }
+    });
+
+    it('decides about a local run after a start only once the unfinished cloud sends are read', async () => {
+      const { runAgentLoopDispatched } = await importFresh();
+      const { useCloudTaskStore } = await import('@/stores/cloudTaskStore');
+      const { holdUntilSendsRead } = await import('@/core/cloud/localDispatchHandoff');
+      const read = deferred<void>();
+      holdUntilSendsRead(read.promise);
+      const dispatched = runAgentLoopDispatched('conv-1', 'edited');
+      const store = useCloudTaskStore.getState();
+      store.setSend('conv-1', SENDING);
+      try {
+        read.resolve();
+        await expect(dispatched).resolves.toMatchObject({ reason: 'error', messageTaken: false });
+        expect(agentStartRequestMock).not.toHaveBeenCalled();
+      } finally { store.setSend('conv-1', null); }
+    });
+
+    it('holds new local sends during handoff and waits for an earlier send to start and settle', async () => {
+      const { runAgentLoopDispatched, findRunSessionForConversation } = await importFresh();
+      const { beginConversationHandoff } = await import('@/core/cloud/localDispatchHandoff');
+      const orchestration = deferred<{
+        route: { type: 'general'; name: string; cleanInput: string };
+        systemPromptSections: never[];
+      }>();
+      const running = deferred<{ reason: 'completed' }>();
+      precomputeOrchestrationMock.mockReturnValueOnce(orchestration.promise);
+      sidecarRequestMock.mockReturnValueOnce(running.promise);
+      const earlier = runAgentLoopDispatched('conv-1', 'earlier');
+      await waitForCall(precomputeOrchestrationMock);
+      expect(precomputeOrchestrationMock).toHaveBeenCalledTimes(1);
+      expect(findRunSessionForConversation('conv-1')).toBeUndefined();
+      getConversationMock.mockReturnValue({ id: 'conv-1', title: 't', messages: [], status: 'running' });
+      hasAbortControllerMock.mockReturnValue(true);
+
+      const handoff = beginConversationHandoff('conv-1');
+      let prepared = false;
+      let settled = false;
+      void handoff.prepared.then(() => { prepared = true; });
+      void handoff.settled.then(() => { settled = true; });
+      try {
+        await expect(runAgentLoopDispatched('conv-1', 'later')).resolves.toMatchObject({
+          reason: 'error',
+          messageTaken: false,
+        });
+        expect(prepared).toBe(false);
+        expect(settled).toBe(false);
+        expect(chatStoreAddMessageMock).toHaveBeenCalledTimes(1);
+        expect(enqueueUserInputMock).not.toHaveBeenCalled();
+
+        orchestration.resolve({ route: { type: 'general', name: 'general', cleanInput: 'earlier' }, systemPromptSections: [] });
+        await handoff.prepared;
+        expect(findRunSessionForConversation('conv-1')).toBeDefined();
+        expect(sidecarRequestMock).toHaveBeenCalledWith('agent.run', expect.anything(), 0, expect.any(AbortSignal));
+        expect(settled).toBe(false);
+
+        running.resolve({ reason: 'completed' });
+        await handoff.settled;
+        expect(findRunSessionForConversation('conv-1')).toBeUndefined();
+        await expect(earlier).resolves.toEqual({ reason: 'completed' });
+      } finally {
+        orchestration.resolve({ route: { type: 'general', name: 'general', cleanInput: 'earlier' }, systemPromptSections: [] });
+        running.resolve({ reason: 'completed' });
+        await earlier;
+        handoff.release();
+      }
+    });
+
     describe('steering: entries taken by the run but never delivered', () => {
       it('a completed run whose steered message arrived restores nothing', async () => {
         const { runAgentLoopDispatched } = await importFresh();
@@ -4555,6 +4724,62 @@ describe('agentLoopRunner', () => {
 
       const queueShape = (real: typeof import('./userInputQueue'), conversationId: string) =>
         real.getQueuedInputs(conversationId).map((qi) => [qi.text, qi.delivery ?? 'after-run']);
+
+      it('delivers a correction typed while the visible foreground run is starting to its first step boundary once', async () => {
+        const real = await useRealQueue();
+        const { runAgentLoopDispatched } = await importFresh();
+        const runs = deferredRuns();
+        const ready = deferred<void>();
+        waitForSidecarVenueMock.mockReturnValueOnce(ready.promise);
+        try {
+          const running = runAgentLoopDispatched('conv-1', '整理每日记录', { initiatedBy: 'user' });
+          await waitForCall(waitForSidecarVenueMock);
+          expect(chatDeltaSetConversationStatusMock).toHaveBeenCalledWith('conv-1', 'running');
+          expect(runs).toHaveLength(0);
+          const input = real.enqueueUserInput('conv-1', '补充说明')!;
+          ready.resolve();
+          await waitForRuns(runs, 1);
+          const { runId } = runs[0];
+          expect(input).toMatchObject({ delivery: 'steer', runId });
+          const take = handlerFor(onSidecarRequest, 'input.takeSteering');
+          expect(await take({ runId })).toEqual({ items: [{ id: input.id, text: input.text, timestamp: input.timestamp }] });
+          expect(await take({ runId })).toEqual({ items: [] });
+          getConversationMock.mockReturnValue({
+            id: 'conv-1', status: 'running', messages: [{ id: real.steeredMessageId(input.id), role: 'user', content: input.text }],
+          });
+          runs[0].settle({ reason: 'completed' });
+          await running;
+          expect(runs).toHaveLength(1);
+          expect(real.getQueuedInputs('conv-1')).toEqual([]);
+        } finally {
+          real.clearInputQueue('conv-1');
+        }
+      });
+
+      it('releases and pauses a correction on Stop before the sidecar is ready', async () => {
+        const real = await useRealQueue();
+        const { runAgentLoopDispatched } = await importFresh();
+        const controller = new AbortController();
+        getAbortControllerMock.mockReturnValue(controller);
+        const ready = deferred<void>();
+        waitForSidecarVenueMock.mockReturnValueOnce(ready.promise);
+        try {
+          const running = runAgentLoopDispatched('conv-1', '整理每日记录', { initiatedBy: 'user' });
+          await waitForCall(waitForSidecarVenueMock);
+          const input = real.enqueueUserInput('conv-1', '补充说明')!;
+          controller.abort('user');
+          ready.reject(new Error('stopped'));
+          await expect(running).resolves.toMatchObject({ reason: 'aborted' });
+          expect(input.delivery).toBe('steer');
+          expect(queueShape(real, 'conv-1')).toEqual([['补充说明', 'after-run']]);
+          expect(real.isUserInputQueuePaused('conv-1')).toBe(true);
+          real.resumeUserInputQueue('conv-1');
+          expect(real.dequeueNextUserInput('conv-1')?.id).toBe(input.id);
+          expect(real.enqueueUserInput('conv-1', 'later')?.delivery).toBeUndefined();
+        } finally {
+          real.clearInputQueue('conv-1');
+        }
+      });
 
       it('sidecar: Stop A, steer-type into C, C ends without taking it, 「继续队列」 starts D: D is handed nothing of C\'s, and C\'s message runs after D', async () => {
         const real = await useRealQueue();
@@ -4918,6 +5143,26 @@ describe('agentLoopRunner', () => {
 
         expect(runAgentLoopMock).toHaveBeenCalledTimes(1);
         expect(endTurnMock).toHaveBeenCalledTimes(1);
+      });
+
+      it('tells the settle listeners the goal the run started under, though the goal changed while it ran', async () => {
+        const { runAgentLoopDispatched, onDispatchSettled } = await importFresh();
+        getSidecarStatusMock.mockReturnValue('stopped');
+        getConversationMock.mockReturnValue({ id: 'conv-1', title: 't', messages: [], status: 'idle', goal: { id: 'goal-1', revision: 3 } });
+        runAgentLoopMock.mockImplementationOnce(async () => {
+          // The person paused and resumed the goal while this run was ending.
+          getConversationMock.mockReturnValue({ id: 'conv-1', title: 't', messages: [], status: 'idle', goal: { id: 'goal-1', revision: 5 } });
+          return { reason: 'aborted' };
+        });
+        const listener = vi.fn();
+        const unsubscribe = onDispatchSettled(listener);
+        try {
+          await runAgentLoopDispatched('conv-1', 'hello');
+        } finally { unsubscribe(); }
+
+        expect(listener).toHaveBeenCalledExactlyOnceWith('conv-1', expect.objectContaining({ reason: 'aborted' }), {
+          startedUnder: { id: 'goal-1', revision: 3 },
+        });
       });
 
       it('returns the result of the run when settling the record fails', async () => {
@@ -6106,6 +6351,67 @@ describe('agentLoopRunner', () => {
       expect(runAgentLoopMock).not.toHaveBeenCalled();
     });
 
+    it.each(['suspended', 'stoppedForHandoff'] as const)('persists the %s sidecar terminal on the user message', async reason => {
+      const { runAgentLoopDispatched } = await importFresh();
+      const host = await import('../../../sidecar/src/agentLoopHost');
+      const rpc = await import('../../../sidecar/src/rpcClient');
+      const { useChatStore, waitForConversationPersistence } = await vi.importActual<typeof import('../../stores/chatStore')>('../../stores/chatStore');
+      const storage = await import('../session/conversationStorage');
+      const append = vi.spyOn(storage, 'appendMessage').mockResolvedValue(undefined);
+      const replace = vi.spyOn(storage, 'replaceMessageByIdStrict').mockResolvedValue(undefined);
+      waitForConversationPersistenceMock.mockImplementation(waitForConversationPersistence);
+      useChatStore.setState({ conversations: { 'conv-1': {
+        id: 'conv-1', title: 'Task', messages: [], status: 'idle', createdAt: 1, updatedAt: 1,
+      } } });
+      chatStoreAddMessageMock.mockImplementation(useChatStore.getState().addMessage);
+      chatStoreUpdateUserMessageRunMock.mockImplementation(useChatStore.getState().updateUserMessageRun);
+      const send = vi.spyOn(rpc, 'sendNotification').mockImplementation((method, value) => {
+        handlerFor(onSidecarNotification, method)(value);
+      });
+      agentStartRequestMock.mockImplementationOnce(async params => await host.handleAgentStart(params));
+      let hostResponse: Promise<unknown> | undefined;
+      sidecarRequestMock.mockImplementationOnce((_method, params) => {
+        hostResponse = host.handleAgentRun(params);
+        return hostResponse;
+      });
+      runAgentLoopMock.mockResolvedValueOnce({ reason });
+      const result = await runAgentLoopDispatched('conv-1', 'hello');
+      await expect(hostResponse).resolves.toEqual({ reason });
+      expect(result).toEqual({ reason });
+      expect(send).toHaveBeenCalledWith('agent.terminal', expect.objectContaining({ state: reason }));
+      const stage = reason === 'suspended' ? 'suspended' : 'stopped_for_handoff';
+      expect(traceRuntimeEventMock).toHaveBeenCalledWith('renderer.agent_run_' + stage, expect.objectContaining({ stage, outcome: reason }));
+      const message = useChatStore.getState().conversations['conv-1'].messages[0];
+      expect(message).toMatchObject({ role: 'user', runState: reason });
+      expect(message.runEndedAt !== undefined).toBe(reason === 'stoppedForHandoff');
+      expect(replace).toHaveBeenCalledWith('conv-1', expect.objectContaining({ id: message.id, runState: reason }));
+      replace.mockRestore();
+      append.mockRestore();
+      send.mockRestore();
+    });
+
+    it.each(['suspended', 'stoppedForHandoff'] as const)('preserves %s across raw and replayed RPC responses', async reason => {
+      const { runAgentLoopDispatched } = await importFresh();
+      sidecarRequestMock.mockResolvedValueOnce({ reason })
+        .mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce({ reason });
+      for (const message of ['raw', 'replay']) {
+        await expect(runAgentLoopDispatched('conv-1', message)).resolves.toEqual({ reason });
+        expect(chatStoreUpdateUserMessageRunMock).toHaveBeenLastCalledWith('conv-1', expect.any(String), { state: reason });
+      }
+      expect(sidecarRequestMock).toHaveBeenCalledTimes(3);
+    });
+
+    it.each(['suspended', 'stoppedForHandoff'] as const)('preserves %s on an in-process user message', async reason => {
+      const { runAgentLoopDispatched } = await importFresh();
+      getSidecarStatusMock.mockReturnValue('stopped');
+      runAgentLoopMock.mockImplementationOnce(async (_id, _message, options) => {
+        options.onMessageTaken('local-user');
+        return { reason };
+      });
+      await expect(runAgentLoopDispatched('conv-1', 'hello')).resolves.toEqual({ reason });
+      expect(chatStoreUpdateUserMessageRunMock).toHaveBeenLastCalledWith('conv-1', 'local-user', { state: reason });
+    });
+
     it('settles from agent.terminal when the RPC response is lost, without surfacing an error or rerunning', async () => {
       const { runAgentLoopDispatched } = await importFresh();
       let runSignal: AbortSignal | undefined;
@@ -6210,6 +6516,116 @@ describe('agentLoopRunner', () => {
         { p: 'chat', m: 'finishStreaming', a: ['conv-1', 'a1'] },
         { p: 'chat', m: 'setConversationStatus', a: ['conv-1', status] },
       ];
+
+      it.each([
+        ['a workspace selected mid-run', { workspacePath: '/selected' }, '/selected'],
+        ['confirmed global memory', { workspacePath: null }, null],
+        ['an unconfirmed workspace', {}, undefined],
+        ['a blank workspace', { workspacePath: ' ' }, undefined],
+        ['a missing conversation', undefined, undefined],
+      ] as const)('handles extraction for %s using the session conversation', async (_, current, expected) => {
+        const { runAgentLoopDispatched } = await importFresh();
+        const extraction = vi.spyOn(await import('../memdir/extractor'), 'extractMemoriesFromConversation');
+        pendingRun();
+        getConversationMock.mockReturnValue({ id: 'conv-1', workspacePath: null, messages: [], status: 'idle' });
+        const running = runAgentLoopDispatched('conv-1', 'hello');
+        await waitForCall(sidecarRequestMock);
+        const { runId } = sidecarRequestMock.mock.calls[0][1];
+        getConversationMock.mockImplementation((id: string) => current && id === 'conv-1'
+          ? { id, ...current, messages: [], status: 'running' } : undefined);
+        try {
+          await handlerFor(onSidecarRequest, 'native.invoke')({ runId, cmd: 'memory_extract' });
+          handlerFor(onSidecarNotification, 'agent.terminal')({
+            version: 1, runId, state: 'completed', result: { reason: 'completed' },
+          });
+          await running;
+          if (expected === undefined) expect(extraction).not.toHaveBeenCalled();
+          else expect(extraction).toHaveBeenCalledExactlyOnceWith('conv-1', expected);
+        } finally {
+          await extraction.mock.results[0]?.value;
+          extraction.mockRestore();
+        }
+      });
+
+      it('skips pending extraction when exit begins during the last message write', async () => {
+        const { runAgentLoopDispatched, closeRunningRunsForExit, acquireAgentDispatchBarrier } = await importFresh();
+        const extraction = vi.spyOn(await import('../memdir/extractor'), 'extractMemoriesFromConversation');
+        pendingRun();
+        getConversationMock.mockReturnValue({ id: 'conv-1', workspacePath: null, messages: [], status: 'idle' });
+        const running = runAgentLoopDispatched('conv-1', 'hello');
+        await waitForCall(sidecarRequestMock);
+        const { runId } = sidecarRequestMock.mock.calls[0][1];
+        const writing = deferred<void>();
+        const saved = deferred<void>();
+        waitForConversationPersistenceMock.mockImplementationOnce(async () => {
+          writing.resolve();
+          await saved.promise;
+        });
+        handlerFor(onSidecarNotification, 'agent.delta')({ runId, frames: endedFrames('completed') });
+        await handlerFor(onSidecarRequest, 'native.invoke')({ runId, cmd: 'memory_extract' });
+        handlerFor(onSidecarNotification, 'agent.terminal')({
+          version: 1, runId, state: 'completed', result: { reason: 'completed' },
+        });
+        await writing.promise;
+        closeRunningRunsForExit();
+        const barrier = acquireAgentDispatchBarrier();
+        try {
+          saved.resolve();
+          await barrier.wait();
+          await running;
+          expect(extraction).not.toHaveBeenCalled();
+        } finally {
+          extraction.mockRestore();
+          barrier.release();
+        }
+      });
+
+      it('reads the last assistant message only after the final frame and its write complete', async () => {
+        const { runAgentLoopDispatched } = await importFresh();
+        const saved: string[] = [];
+        const reads: string[][] = [];
+        const load = vi.spyOn(await import('../session/conversationStorage'), 'loadMessages')
+          .mockImplementation(async () => {
+            reads.push([...saved]);
+            return saved.map(content => ({ id: 'a1', role: 'assistant', timestamp: 1, content }));
+          });
+        const extraction = vi.spyOn(await import('../memdir/extractor'), 'extractMemoriesFromConversation');
+        pendingRun();
+        getConversationMock.mockReturnValue({ id: 'conv-1', workspacePath: null, messages: [], status: 'idle' });
+        const running = runAgentLoopDispatched('conv-1', 'hello');
+        await waitForCall(sidecarRequestMock);
+        const { runId } = sidecarRequestMock.mock.calls[0][1];
+        const frame = deferred<void>();
+        const write = deferred<void>();
+        const order: string[] = [];
+        applyDeltaFramesMock.mockImplementationOnce(async () => { await frame.promise; order.push('frame'); });
+        waitForConversationPersistenceMock.mockImplementationOnce(async () => {
+          order.push('write');
+          await write.promise;
+          saved.push('last assistant message');
+        });
+        handlerFor(onSidecarNotification, 'agent.delta')({ runId, frames: endedFrames('completed') });
+        try {
+          await handlerFor(onSidecarRequest, 'native.invoke')({ runId, cmd: 'memory_extract' });
+          handlerFor(onSidecarNotification, 'agent.terminal')({
+            version: 1, runId, state: 'completed', result: { reason: 'completed' },
+          });
+          frame.resolve();
+          await vi.waitFor(() => expect(order).toContain('write'));
+          expect(order).toEqual(['frame', 'write']);
+          expect.soft(reads).toEqual([]);
+          write.resolve();
+          await running;
+          await extraction.mock.results[0]?.value;
+          expect(reads).toEqual([['last assistant message']]);
+        } finally {
+          frame.resolve();
+          write.resolve();
+          await running;
+          extraction.mockRestore();
+          load.mockRestore();
+        }
+      });
 
       it('reaches the conversation only after the completed run state is saved', async () => {
         const { runAgentLoopDispatched } = await importFresh();
@@ -8369,6 +8785,25 @@ describe('agentLoopRunner', () => {
         expect(routedRow).toBeGreaterThan(-1);
         expect(order.slice(routedRow, point)).toContain('barrier');
         expect(order.filter((entry) => entry === 'history-point')).toHaveLength(1);
+      });
+
+      it('reuses the pending handoff row and its run identity before starting the sidecar', async () => {
+        const { runAgentLoopDispatched } = await importFresh();
+        const id = 'handoff-existing-turn';
+        const content = 'Check the numbers';
+        getConversationMock.mockReturnValue({ id: 'conv-1', title: 't', status: 'idle', messages: [
+          { id, role: 'user', content, timestamp: 1, runId: id, clientMessageId: id, runState: 'pending' },
+        ] });
+
+        await expect(runAgentLoopDispatched('conv-1', content, { handoffMessageId: id, loopId: id }))
+          .resolves.toEqual({ reason: 'completed' });
+
+        expect(chatStoreAddMessageMock).not.toHaveBeenCalled();
+        expect(chatStoreUpdateUserMessageRunMock).toHaveBeenCalledWith('conv-1', id, { state: 'pending' });
+        expect(waitForConversationPersistenceMock.mock.invocationCallOrder[0]).toBeLessThan(agentStartRequestMock.mock.invocationCallOrder[0]);
+        expect(agentStartRequestMock.mock.calls[0][0]).toMatchObject({
+          runId: id, clientMessageId: id, options: { prePersistedUserMessageId: id },
+        });
       });
 
       it('agent.run carries three ids and nothing else', async () => {

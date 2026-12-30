@@ -138,11 +138,12 @@ function buildMessages(toolCalls: ToolCall[]): Message[] {
   ];
 }
 
-async function renderGroup(toolCalls: ToolCall[]) {
+async function renderGroup(toolCalls: ToolCall[], readOnly = false) {
   const messages = buildMessages(toolCalls);
   const conversation: Conversation = {
     id: CONV_ID,
     title: 'MCP Apps',
+    readOnly,
     messages,
     createdAt: 1_000,
     updatedAt: 3_000,
@@ -250,6 +251,14 @@ describe('MessageGroup · MCP Apps dispatch', () => {
     const stored = useChatStore.getState().conversations[CONV_ID]
       .messages.find((m) => m.id === 'a-tools')?.toolCalls?.[0];
     expect(stored?.ui).toEqual({ server: 'weather', resourceUri: 'ui://weather/view.html' });
+  });
+
+  it('does not persist an MCP interface for a read-only conversation', async () => {
+    connectWeather();
+    await renderGroup([appCall], true);
+    const stored = useChatStore.getState().conversations[CONV_ID]
+      .messages.find((m) => m.id === 'a-tools')?.toolCalls?.[0];
+    expect(stored?.ui).toBeUndefined();
   });
 
   it('persists the resolved ui onto the step so replay does not need the server', async () => {

@@ -1,11 +1,12 @@
 import { memo, useState, useEffect, useCallback, useId, useLayoutEffect, useRef, useMemo, type ComponentProps } from 'react';
 import { useI18n, format } from '@/i18n';
 import { scanMemoryFiles, readMemoryFile } from '@/core/memdir/scan';
-import { deleteMemory, setMemoryPrivate, setMemoryDescription } from '@/core/memdir/write';
+import { confirmMemory, deleteMemory, setMemoryPrivate, setMemoryDescription } from '@/core/memdir/write';
 import { memoryAge, isStale } from '@/core/memdir/age';
 import type { MemoryHeader, MemoryType } from '@/core/memdir/types';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { useToastStore } from '@/stores/toastStore';
 import { Button, IconButton } from '@/components/ds/button';
 import { Checkbox } from '@/components/ds/checkbox';
 import { useConfirm } from '@/components/ds/confirm-context';
@@ -292,9 +293,12 @@ export default function PersonalMemorySection() {
   const [groups, setGroups] = useState<MemoryGroup[]>([]);
   const [expandedContent, setExpandedContent] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const recentPaths = useWorkspaceStore((s) => s.recentPaths);
   const hasRunAudit = useSettingsStore((s) => s.hasRunSensitiveAudit_v015);
+  const auditItems = useSettingsStore(s => s.pendingMemoryAudit);
+  const addToast = useToastStore(s => s.addToast);
   const setShouldRunMemoryAudit = useSettingsStore((s) => s.setShouldRunMemoryAudit);
 
   // Trigger the one-shot sensitive-memory audit when the user first opens
@@ -351,43 +355,33 @@ export default function PersonalMemorySection() {
 
   const loadEntries = useCallback(async () => {
     setLoading(true);
-    try {
-      const result: MemoryGroup[] = [];
-
-      const globalItems = await scanMemoryFiles(null);
-      if (globalItems.length > 0) {
+    const result: MemoryGroup[] = [];
+    let failed = false;
+    for (const workspacePath of [null, ...recentPaths]) {
+      const [scan] = await Promise.allSettled([
+        scanMemoryFiles(workspacePath, workspacePath !== null, undefined, { onReadError: () => { failed = true; } }),
+      ]);
+      if (scan.status === 'rejected') {
+        failed = true;
+        continue;
+      }
+      if (scan.value.length > 0) {
         result.push({
-          label: t.memory.globalMemories,
-          icon: 'global',
-          workspacePath: null,
-          headers: globalItems.sort((a, b) => b.updated - a.updated),
+          label: workspacePath === null ? t.memory.globalMemories : workspacePath.split('/').filter(Boolean).pop() || workspacePath,
+          icon: workspacePath === null ? 'global' : 'workspace',
+          workspacePath,
+          headers: scan.value.sort((a, b) => b.updated - a.updated),
         });
       }
-
-      for (const wsPath of recentPaths) {
-        try {
-          const wsItems = await scanMemoryFiles(wsPath);
-          if (wsItems.length > 0) {
-            const folderName = wsPath.split('/').filter(Boolean).pop() || wsPath;
-            result.push({
-              label: folderName,
-              icon: 'workspace',
-              workspacePath: wsPath,
-              headers: wsItems.sort((a, b) => b.updated - a.updated),
-            });
-          }
-        } catch { /* skip inaccessible workspaces */ }
-      }
-
-      setGroups(result);
-    } catch {
-      setGroups([]);
-    } finally {
-      setLoading(false);
     }
-  }, [recentPaths, t.memory]);
+    if (failed) addToast({ type: 'error', title: t.toolResult.recall.memoryReadFailed });
+    setLoadFailed(failed);
+    setGroups(result);
+    setLoading(false);
+    return result;
+  }, [recentPaths, t.memory, t.toolResult.recall.memoryReadFailed, addToast]);
 
-  useEffect(() => { loadEntries(); }, [loadEntries]);
+  useEffect(() => { loadEntries(); }, [loadEntries, auditItems]);
 
   const exitBulkMode = useCallback(() => {
     setBulkMode(false);
@@ -412,17 +406,20 @@ export default function PersonalMemorySection() {
   };
 
   const handleExpand = async (header: MemoryHeader) => {
-    const id = header.filename;
+    const id = header.filePath;
     if (expandedId === id) {
       setExpandedId(null);
       return;
     }
     setExpandedId(id);
     if (!expandedContent[id]) {
-      const file = await readMemoryFile(header.filePath);
-      if (file) {
-        setExpandedContent((prev) => ({ ...prev, [id]: file.content }));
+      const [result] = await Promise.allSettled([readMemoryFile(header.filePath)]);
+      if (result.status === 'rejected' || !result.value) {
+        addToast({ type: 'error', title: t.toolResult.recall.memoryReadFailed });
+        return;
       }
+      const { content } = result.value;
+      setExpandedContent((prev) => ({ ...prev, [id]: content }));
     }
   };
 
@@ -431,23 +428,52 @@ export default function PersonalMemorySection() {
   const current = useRef({ allEntries, selectedKeys });
   useLayoutEffect(() => { current.current = { allEntries, selectedKeys }; });
 
-  const requestDelete = async (header: MemoryHeader, workspacePath: string | null) => {
-    const key = entryKey(workspacePath, header.filename);
-    const confirmed = await confirm({
-      title: t.memory.deleteTitle,
-      message: header.name,
-      confirmLabel: t.common.delete,
-      tone: 'danger',
-    });
-    if (!confirmed) return;
-    // The memory the question named: still in the list, and still that memory.
-    const target = current.current.allEntries.find((entry) => entry.key === key);
-    if (!target || target.header.name !== header.name) return;
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const deleting = useRef(false);
+  const requestDelete = async (single?: SelectableEntry) => {
+    if (deleting.current) return;
+    deleting.current = true;
     try {
-      await deleteMemory(target.header.filename, target.workspacePath);
+      const targets = single ? [single] : allEntries.filter(entry => selectedKeys.has(entry.key));
+      const checks = await Promise.allSettled(targets.map(({ header, workspacePath }) => confirmMemory(header.filename, workspacePath)));
+      if (!mounted.current) return;
+      let failed = checks.filter(check => check.status === 'rejected').length;
+      const ready = checks.flatMap((check, index) => check.status === 'fulfilled' && check.value
+        ? [{ ...targets[index], confirmation: check.value }] : []);
+      const confirmed = ready.length > 0 && await confirm({
+        title: single ? t.memory.deleteTitle : t.memory.bulkConfirmTitle,
+        message: single ? single.header.name : format(t.memory.bulkConfirmMessage, { count: String(ready.length) }),
+        confirmLabel: t.common.delete,
+        tone: 'danger',
+      });
+      if (!mounted.current || (!confirmed && ready.length === targets.length)) return;
+      if (confirmed) {
+        for (const { key, header, workspacePath, confirmation } of ready) {
+          const now = current.current;
+          const listed = now.allEntries.find(entry => entry.key === key);
+          if (!listed || (!single && !now.selectedKeys.has(key))) continue;
+          if (listed.header.name !== header.name || (header.digest !== undefined && header.digest !== confirmation.digest)) {
+            failed++;
+            continue;
+          }
+          const [deleted] = await Promise.allSettled([deleteMemory(header.filename, workspacePath, false, confirmation)]);
+          if (deleted.status === 'rejected') failed++;
+        }
+        if (!single) exitBulkMode();
+      }
+      if (failed) addToast({
+        type: 'error',
+        title: single ? t.memory.deleteFailed : format(t.memory.bulkDeleteFailed, { count: failed }),
+      });
+      setExpandedId(null);
+      setExpandedContent({});
       await loadEntries();
-    } catch (err) {
-      console.error('Failed to delete memory:', err);
+    } finally {
+      deleting.current = false;
     }
   };
 
@@ -457,24 +483,31 @@ export default function PersonalMemorySection() {
     next: boolean,
   ) => {
     try {
-      await setMemoryPrivate(header.filename, next, workspacePath);
-      await loadEntries();
+      const filename = await setMemoryPrivate(header.filename, next, workspacePath);
+      const groups = await loadEntries();
+      const current = groups?.find(group => group.workspacePath === workspacePath)?.headers.find(h => h.filename === filename);
+      if (!current) return;
+      if (current.filePath !== header.filePath) {
+        setExpandedId(id => id === header.filePath ? current.filePath : id);
+        setExpandedContent(previous => ({ ...previous, [current.filePath]: previous[header.filePath] }));
+      }
       // After flipping ON, surface the description-leak hint when the
       // existing description looks like a value rather than a topic.
       // Flipping OFF clears the hint regardless. Pre-fill `draft` with
       // a derived topic so the user just clicks save (or tweaks).
-      const key = entryKey(workspacePath, header.filename);
-      if (next && descriptionLooksRevealing(header.description)) {
+      const key = entryKey(workspacePath, current.filename);
+      if (next && descriptionLooksRevealing(current.description)) {
         setDescHint({
           key,
-          pristineDescription: header.description,
-          draft: deriveTopicDescription(header, t),
+          pristineDescription: current.description,
+          draft: deriveTopicDescription(current, t),
         });
       } else if (descHint?.key === key) {
         setDescHint(null);
       }
-    } catch (err) {
-      console.error('Failed to toggle memory private flag:', err);
+    } catch {
+      addToast({ type: 'error', title: t.memory.privacyFailed });
+      await loadEntries();
     }
   };
 
@@ -488,31 +521,9 @@ export default function PersonalMemorySection() {
     try {
       await setMemoryDescription(header.filename, draft, workspacePath);
       setDescHint(null);
-      await loadEntries();
-    } catch (err) {
-      console.error('Failed to update memory description:', err);
+    } catch {
+      addToast({ type: 'error', title: t.memory.descriptionFailed });
     }
-  };
-
-  const requestBulkDelete = async () => {
-    const confirmed = await confirm({
-      title: t.memory.bulkConfirmTitle,
-      message: format(t.memory.bulkConfirmMessage, { count: String(selectedKeys.size) }),
-      confirmLabel: t.common.delete,
-      tone: 'danger',
-    });
-    if (!confirmed) return;
-    // Only the ticked memories that are still in the list.
-    const now = current.current;
-    const targets = now.allEntries.filter((e) => now.selectedKeys.has(e.key));
-    for (const target of targets) {
-      try {
-        await deleteMemory(target.header.filename, target.workspacePath);
-      } catch (err) {
-        console.error(`Failed to delete ${target.header.filename}:`, err);
-      }
-    }
-    exitBulkMode();
     await loadEntries();
   };
 
@@ -526,7 +537,9 @@ export default function PersonalMemorySection() {
     toggleSelected: (key) => handlers.current.toggleSelected(key),
     expand: (header) => { void handlers.current.handleExpand(header); },
     togglePrivate: (header, workspacePath, next) => { void handlers.current.handleTogglePrivate(header, workspacePath, next); },
-    requestDelete: (header, workspacePath) => { void handlers.current.requestDelete(header, workspacePath); },
+    requestDelete: (header, workspacePath) => {
+      void handlers.current.requestDelete({ header, workspacePath, key: entryKey(workspacePath, header.filename) });
+    },
     editHintDraft: (draft) => setDescHint((prev) => (prev ? { ...prev, draft } : prev)),
     saveDescription: (header, workspacePath) => { void handlers.current.handleSaveDescription(header, workspacePath); },
     dismissHint: () => setDescHint(null),
@@ -588,7 +601,7 @@ export default function PersonalMemorySection() {
                   variant="danger"
                   icon={AppIcons.delete}
                   disabled={selectedKeys.size === 0}
-                  onClick={() => { void requestBulkDelete(); }}
+                  onClick={() => { void requestDelete(); }}
                 >
                   {t.memory.bulkDelete}
                 </Button>
@@ -623,7 +636,7 @@ export default function PersonalMemorySection() {
                 {/* Group entries — hidden when collapsed */}
                 {!isCollapsed && group.headers.map((header) => {
                   const key = entryKey(group.workspacePath, header.filename);
-                  const expanded = expandedId === header.filename;
+                  const expanded = expandedId === header.filePath;
                   return (
                     <MemoryRow
                       key={key}
@@ -632,7 +645,7 @@ export default function PersonalMemorySection() {
                       bulkMode={bulkMode}
                       selected={selectedKeys.has(key)}
                       expanded={expanded}
-                      content={expanded ? expandedContent[header.filename] : undefined}
+                      content={expanded ? expandedContent[header.filePath] : undefined}
                       hint={descHint?.key === key ? descHint : null}
                       actions={rowActions}
                     />
@@ -642,6 +655,8 @@ export default function PersonalMemorySection() {
             );
           })}
         </div>
+      ) : loadFailed ? (
+        <EmptyState title={t.toolResult.recall.memoryReadFailed} />
       ) : (
         <EmptyState title={t.panel.memoryEmpty} description={t.memory.emptyHint} />
       )}

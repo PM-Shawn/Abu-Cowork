@@ -5,6 +5,7 @@ import { useConfirm } from '@/components/ds/confirm-context';
 import { useI18n } from '@/i18n';
 import { isTauriEnv } from '@/utils/tauriEnv';
 import { useChatStore } from '@/stores/chatStore';
+import { hasRunningLocalConversation } from '@/core/session/closeRequest';
 import { answerQuitRequest, quitQuestion, type QuitRequest } from '@/core/session/quitFlush';
 
 /**
@@ -28,8 +29,8 @@ export default function QuitRequestListener() {
       void answerQuitRequest(event.payload, {
         hasRunningConversation: () => {
           const state = useChatStore.getState();
-          return Object.values(state.conversations).some(c => c.status === 'running'
-            && (!state.hasAbortController(c.id) || !state.getAbortController(c.id).signal.aborted));
+          return hasRunningLocalConversation(state.conversations,
+            id => state.hasAbortController(id) && state.getAbortController(id).signal.aborted);
         },
         askToQuit: async (reason) => {
           // The window may be in the tray: the question has to be seen.

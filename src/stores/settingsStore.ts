@@ -1,6 +1,7 @@
 import { grantBrowserPermissionTargets, type BrowserPermissionTarget, createBrowserPermissionConfig, migrateBrowserPermissionConfig, emptyBrowserSiteRule, isBrowserDefaultDecision, isExactBrowserPermissionOrigin, parseBrowserPermissionConfig, type BrowserPermissionConfig, type BrowserSiteRule } from '@/core/permissions/browserPermissionConfig';
 import type { BrowserDefaultDecision, BrowserPermissionResource, BrowserSiteOverride } from '@/core/permissions/browserPermissionDefaults';
 import type { ComposerEnterBehavior } from '@/components/chat/composerKeys';
+import type { PendingMemoryAudit } from '@/core/memdir/types';
 import type { ExtensionSource } from '@/components/toolbox/extensionSource';
 import { create } from 'zustand';
 import { persist, createJSONStorage, type StateStorage } from 'zustand/middleware';
@@ -8,6 +9,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { LLMProvider, ApiFormat, CustomService } from '../types';
 import type { ProviderInstance, ActiveModel, AuxiliaryServices, ModelInfo, ManagedProviderInput, ImageGenBackend, ImageGenerationSettings } from '../types/provider';
 import { deriveUiCaps, resolveModelVisionUpdate } from '../core/llm/modelCapabilities';
+import { borrowedImageBackend, defaultImageBackend } from '../core/llm/imageGen/backendChoice';
 import { resolveImageVendor } from '../core/llm/imageGen/vendorResolve';
 import type { PermissionMode } from '../core/permissions/permissionMode';
 import {
@@ -182,7 +184,7 @@ function createDefaultProviders(): ProviderInstance[] {
 export type ViewMode = 'chat' | 'automation' | 'extensions' | 'settings' | 'todos' | 'inbox' | 'team' | 'app-page';
 
 export type AutomationTab = 'schedule' | 'trigger';
-export type SystemSettingsTab = 'account' | 'general' | 'capabilities' | 'ai-services' | 'sandbox' | 'im-channels' | 'pet' | 'personal-memory' | 'soul' | 'diagnostic' | 'usage' | 'about' | 'author' | 'feedback' | 'enterprise' | 'labs' | 'voice-input';
+export type SystemSettingsTab = 'account' | 'general' | 'capabilities' | 'ai-services' | 'sandbox' | 'im-channels' | 'cloud' | 'pet' | 'personal-memory' | 'soul' | 'diagnostic' | 'usage' | 'about' | 'author' | 'feedback' | 'enterprise' | 'labs' | 'voice-input';
 /** Tabs of the Extensions view (插件 / 技能 / 连接器). Agents live in the Team view, not here. */
 export type ExtensionsTab = 'plugins' | 'skills' | 'mcp';
 
@@ -447,13 +449,9 @@ export interface SettingsState {
    */
   secretWriteFailedKeys: string[];
 
-  /**
-   * One-shot flag for the v0.15 sensitive-memory audit. Set to true after the
-   * onboarding dialog runs once (whether the user marked memories private,
-   * skipped, or had no flagged memories). Persisted so the dialog never shows
-   * again. New v0.15+ users start with `true` (no legacy data to audit).
-   */
+  /** Complete only after all selected memories have been handled. */
   hasRunSensitiveAudit_v015: boolean;
+  pendingMemoryAudit: PendingMemoryAudit[];
   /** Ephemeral — not persisted. Set by the memory settings panel to kick off the audit.
    *  Do NOT add to partialize. */
   shouldRunMemoryAudit: boolean;
@@ -506,6 +504,8 @@ interface SettingsActions {
 
   // ── Auxiliary services ──
   setAuxiliaryWebSearch: (config: AuxiliaryServices['webSearch']) => void;
+  /** Forgets the legacy image-generation service; its secret is deleted by the caller. */
+  clearAuxiliaryImageGen: () => void;
 
   // ── Image-generation backends (V2, "C-a") ──
   /** Adds a backend, auto-selecting it as default when it's the first one. Returns its id. */
@@ -627,7 +627,7 @@ interface SettingsActions {
   setSoulInitialized: (initialized: boolean) => void;
   setProactivity: (level: 'shy' | 'companion' | 'butler') => void;
   setDraftsOnboardingShown: (shown: boolean) => void;
-  setHasRunSensitiveAudit_v015: (done: boolean) => void;
+  saveMemoryAudit: (pending: PendingMemoryAudit[]) => void;
   setShouldRunMemoryAudit: (run: boolean) => void;
   setHasAcknowledgedDisclaimer: (v: boolean) => void;
   setDefaultAgentAutonomy: (mode: 'suggest' | 'plan_confirm' | 'execute_review' | 'autonomous') => void;
@@ -757,9 +757,7 @@ export function getActiveProviderAndModel(state: SettingsState): {
  * back to the first configured backend, or `null` when none are configured.
  */
 export function getDefaultImageBackend(state: SettingsState): ImageGenBackend | null {
-  const { backends, defaultId } = state.imageGeneration;
-  if (backends.length === 0) return null;
-  return backends.find(b => b.id === defaultId) ?? backends[0] ?? null;
+  return defaultImageBackend(state.imageGeneration.backends, state.imageGeneration.defaultId);
 }
 
 /**
@@ -783,18 +781,7 @@ export function getUsableImageBackend(state: SettingsState): ImageGenBackend | n
   if (explicit) return explicit;
 
   const activeProvider = getActiveProvider(state);
-  if (activeProvider?.apiFormat !== 'openai-compatible') return null;
-  const apiKey = getActiveApiKey(state);
-  if (!apiKey) return null;
-
-  return {
-    id: '__zero-config-openai-fallback__',
-    name: 'OpenAI (DALL-E 3, auto)',
-    vendor: 'openai',
-    baseUrl: 'https://api.openai.com',
-    apiKey,
-    model: 'dall-e-3',
-  };
+  return borrowedImageBackend(activeProvider && { apiFormat: activeProvider.apiFormat, apiKey: getActiveApiKey(state) });
 }
 
 /** Get all models from all enabled providers (for model selector) */
@@ -1279,6 +1266,27 @@ export function useExtensionsSearchQuery(tab?: ExtensionsTab): string {
   return useSettingsStore((s) => s.extensionsSearchQueries[tab ?? s.activeExtensionsTab] ?? '');
 }
 
+let hydration = Promise.resolve();
+
+function trackHydration(finish: (state?: SettingsStore, error?: unknown) => void) {
+  let settled = () => {};
+  hydration = new Promise(resolve => { settled = resolve; });
+  return (state?: SettingsStore, error?: unknown) => {
+    settled();
+    finish(state, error);
+  };
+}
+
+/**
+ * Resolves when the latest hydration has ended, also when it failed
+ * (`persist.hasHydrated()` tells which). Settings of an earlier version are
+ * written back under the storage lock first, so their hydration ends later
+ * than the creation of the store.
+ */
+export function settingsHydrationEnded(): Promise<void> {
+  return hydration;
+}
+
 export const useSettingsStore = create<SettingsStore>()(
   persist(
     (set, get) => ({
@@ -1371,6 +1379,7 @@ export const useSettingsStore = create<SettingsStore>()(
       // The migration below sets `false` explicitly for upgraders; new installs
       // start with this default (also false).
       hasRunSensitiveAudit_v015: false,
+      pendingMemoryAudit: [],
       shouldRunMemoryAudit: false,
       hasAcknowledgedDisclaimer: false,
       defaultAgentAutonomy: 'execute_review',
@@ -1574,6 +1583,10 @@ export const useSettingsStore = create<SettingsStore>()(
           writeSecretOrDelete(SECRET_KEYS.auxWebSearch, cleaned?.apiKey ?? ''),
           'setAuxiliaryWebSearch',
         );
+      },
+
+      clearAuxiliaryImageGen: () => {
+        set((s) => ({ auxiliaryServices: { ...s.auxiliaryServices, imageGen: undefined } }));
       },
 
       // ── Image-generation backends (V2, "C-a") ──
@@ -1954,7 +1967,7 @@ export const useSettingsStore = create<SettingsStore>()(
         set((s) => ({ soul: { ...s.soul, proactivity: level } })),
       setDraftsOnboardingShown: (shown) =>
         set((s) => ({ soul: { ...s.soul, draftsOnboardingShown: shown } })),
-      setHasRunSensitiveAudit_v015: (done) => set({ hasRunSensitiveAudit_v015: done }),
+      saveMemoryAudit: pending => set({ pendingMemoryAudit: pending, hasRunSensitiveAudit_v015: pending.length === 0 }),
       setShouldRunMemoryAudit: (run) => set({ shouldRunMemoryAudit: run }),
       setHasAcknowledgedDisclaimer: (v) => set({ hasAcknowledgedDisclaimer: v }),
       setContentGuardEnabled: (enabled) =>
@@ -2009,7 +2022,7 @@ export const useSettingsStore = create<SettingsStore>()(
       // in this source file, so that a seeded localStorage entry can never
       // drift from the app's own version. A constant here would break it.
       name: 'abu-settings',
-      version: 56,
+      version: 57,
       // The default is `createJSONStorage(() => localStorage)`; this is the
       // same thing with a per-field merge and a read-back confirmation for the
       // browser authorization fields (S18). See `settingsStateStorage`.
@@ -2968,6 +2981,7 @@ export const useSettingsStore = create<SettingsStore>()(
           const ig = state.imageGeneration as { watermark?: boolean } | undefined;
           if (ig && typeof ig === 'object' && ig.watermark === undefined) ig.watermark = true;
         }
+        if (version < 57 && !Array.isArray(state.pendingMemoryAudit)) state.pendingMemoryAudit = [];
         return state;
       },
       partialize: (state) => ({
@@ -3039,6 +3053,7 @@ export const useSettingsStore = create<SettingsStore>()(
         soul: state.soul,
         safety: state.safety,
         hasRunSensitiveAudit_v015: state.hasRunSensitiveAudit_v015,
+        pendingMemoryAudit: state.pendingMemoryAudit,
         hasAcknowledgedDisclaimer: state.hasAcknowledgedDisclaimer,
         defaultAgentAutonomy: state.defaultAgentAutonomy,
         petPosition: state.petPosition,
@@ -3051,7 +3066,7 @@ export const useSettingsStore = create<SettingsStore>()(
           ? migrateBrowserPermissionConfig({ ...persisted, browserPermissionConfigV2: (persisted as Partial<SettingsState>).browserPermissionConfigV2 ?? {} })
           : current.browserPermissionConfigV2,
       }),
-      onRehydrateStorage: () => (state, error) => {
+      onRehydrateStorage: () => trackHydration((state, error) => {
         if (error || !state) return;
         // Initialize i18n module with persisted language setting
         if (state.language) {
@@ -3094,7 +3109,7 @@ export const useSettingsStore = create<SettingsStore>()(
         // Main owns the runtime gate. Restore it only from persisted user
         // settings; Computer Use tools are never allowed to enable themselves.
         syncComputerUseGate(state.computerUseEnabled);
-      },
+      }),
     }
   )
 );

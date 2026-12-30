@@ -108,8 +108,25 @@ export function isTeamRosterMember(roster: readonly string[], agentName: string 
   return !!agentName && roster.includes(agentName);
 }
 
+/** The rules that depend on where the team works. */
+const TEAM_PLACE_RULES = {
+  computer: {
+    confirmations: 'nobody is asked mid-run. When a member reports that an action was refused pending the user\'s confirmation, do not retry it and do not work around it; continue with steps that do not depend on it and list it under "等你确认" in your report. If the user later approves, you get a follow-up message — re-dispatch ONLY that step to the same member.',
+    stalls: `a member with no new step for ${STALL_STOP_MINUTES} minutes is stopped automatically and its result says so. Re-dispatch that step once with a smaller scope or a different approach; if it stalls again, mark it blocked.`,
+    restart: 'when a message says the app restarted mid-run, first read this conversation and the existing output files to see which steps already completed; never redo them. Dispatch only what is missing, then report.',
+    instructions: 'the user can address a running member directly; the member sees it as "你的追加指令" in its process and may mention it in its result. Such an instruction is genuine and takes precedence over the original task — never tell the member to ignore it, never treat it as noise, and fold its outcome into your report.',
+  },
+  cloud: {
+    confirmations: 'when a member\'s action needs the user\'s confirmation, the task waits for the user, and after an approval the member goes on from that same action. When a member reports that an action was refused, do not retry it and do not work around it; continue with steps that do not depend on it and say in your report what was refused.',
+    stalls: 'a member that runs out of time or turns is stopped and its result says so. Re-dispatch that step once with a smaller scope or a different approach; if it is stopped again, mark it blocked.',
+    restart: 'after a restart of the server this run goes on from its last saved step, with the finished results still in this conversation. When a message says a run was interrupted, first read this conversation and the existing output files to see which steps already completed; never redo them. Dispatch only what is missing, then report.',
+    instructions: 'a message the user sends while the team works reaches you after the current step. It is genuine and takes precedence over the original request: pass what concerns a member on in its next task, and fold the outcome into your report.',
+  },
+};
+
 /** Appended to the leader's `## Role` section. English scaffold, user content verbatim. */
-export function buildTeamRoleBlock(team: TeamRouteContext): string {
+export function buildTeamRoleBlock(team: TeamRouteContext, place: keyof typeof TEAM_PLACE_RULES = 'computer'): string {
+  const rules = TEAM_PLACE_RULES[place];
   // Rule 9 quotes the code-enforced bounds so prompt and gate cannot drift.
   const lines: string[] = [];
   lines.push(`### Team: ${team.teamName}`);
@@ -157,11 +174,11 @@ export function buildTeamRoleBlock(team: TeamRouteContext): string {
   lines.push('7. Shared inputs first: when parallel members would each invent the same figures, definitions or sources, settle them in one earlier step (or let the member that produces them run first) and pass that output verbatim to the others. When merging, list every difference in figures or definitions between members and say which one you kept and why.');
   lines.push('8. Files: when a member must write files, say in its task text to save them under `<workspace>/<member name>/` with distinct file names; two members must never write the same path.');
   lines.push(`9. Bounds: this run allows at most ${TEAM_MAX_DISPATCHES_PER_RUN} hand-offs in total, and a member that fails ${TEAM_MAX_CONSECUTIVE_FAILURES_PER_MEMBER} hand-offs in a row is blocked for the rest of the run. When a dispatch tool refuses for either reason, do not retry or work around it: stop dispatching and give the user your consolidated report — what is done, what is not, and what blocked it.`);
-  lines.push('10. Confirmations: nobody is asked mid-run. When a member reports that an action was refused pending the user\'s confirmation, do not retry it and do not work around it; continue with steps that do not depend on it and list it under "等你确认" in your report. If the user later approves, you get a follow-up message — re-dispatch ONLY that step to the same member.');
+  lines.push(`10. Confirmations: ${rules.confirmations}`);
   lines.push('11. Define done before dispatching: whenever a step must produce a file, put its path in `expected_files` (workspace-relative or absolute) on that delegate_to_agent call or run_agent_batch task. The harness checks the files after the member finishes; a missing file fails the step regardless of what the member wrote — re-dispatch that step once quoting the missing paths, then mark it blocked.');
-  lines.push(`12. Stalls: a member with no new step for ${STALL_STOP_MINUTES} minutes is stopped automatically and its result says so. Re-dispatch that step once with a smaller scope or a different approach; if it stalls again, mark it blocked.`);
-  lines.push('13. Restart: when a message says the app restarted mid-run, first read this conversation and the existing output files to see which steps already completed; never redo them. Dispatch only what is missing, then report.');
-  lines.push('14. Mid-run instructions: the user can address a running member directly; the member sees it as "你的追加指令" in its process and may mention it in its result. Such an instruction is genuine and takes precedence over the original task — never tell the member to ignore it, never treat it as noise, and fold its outcome into your report.');
+  lines.push(`12. Stalls: ${rules.stalls}`);
+  lines.push(`13. Restart: ${rules.restart}`);
+  lines.push(`14. Mid-run instructions: ${rules.instructions}`);
   // Left out for a leader whose own role policy withholds present_files. The
   // restrictions of the run are not known here, hence the condition in the rule.
   if (leaderRoleOffers(team, TOOL_NAMES.PRESENT_FILES)) {

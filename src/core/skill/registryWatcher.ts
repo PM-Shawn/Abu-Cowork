@@ -6,9 +6,9 @@
  * folder straight into `~/.abu/skills/` or `~/.abu/agents/` (the intuitive "just
  * put it in the directory" flow) would otherwise not show up until a restart.
  *
- * This watcher observes BOTH registry dirs and triggers a debounced discovery
- * refresh (which re-scans skills and agents together) on any change, so manually
- * added / removed skills and agents appear live.
+ * This watcher observes BOTH registry dirs, and `~/.agents/skills/` when it is there,
+ * and triggers a debounced discovery refresh (which re-scans skills and agents
+ * together) on any change, so manually added / removed skills and agents appear live.
  */
 
 import { watch, exists, mkdir, type UnwatchFn } from '@tauri-apps/plugin-fs';
@@ -48,7 +48,7 @@ function teardown(): void {
 }
 
 /**
- * Start watching `~/.abu/skills/` and `~/.abu/agents/`. Idempotent and race-safe:
+ * Start watching the folders of skills and agents. Idempotent and race-safe:
  * a start superseded by a later stop/start (generation bump) tears down anything
  * it created instead of leaking it. Failures are logged and swallowed.
  */
@@ -65,6 +65,12 @@ export async function startRegistryWatcher(): Promise<void> {
       const un = await watch(dir, () => scheduleRefresh(), { recursive: true, delayMs: 500 });
       if (myGen !== generation) { un(); created.forEach((u) => u()); return; } // superseded mid-flight
       created.push(un);
+    }
+    // Skills shared with other apps. Those apps make this folder.
+    const shared = joinPath(home, '.agents', 'skills');
+    if (await exists(shared)) {
+      created.push(await watch(shared, () => scheduleRefresh(), { recursive: true, delayMs: 500 }));
+      dirs.push(shared);
     }
     if (myGen !== generation) { created.forEach((u) => u()); return; }
     unwatchers = created;

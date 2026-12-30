@@ -125,6 +125,22 @@ describe('evaluateBrowserGate', () => {
   });
 
   describe('automatic runs', () => {
+    it('reports a payment pause only when the caller opts in', () => {
+      const highRiskFacts = facts({ runMode: 'unattended', siteVerdict: 'high-risk' });
+      expect(evaluateBrowserGate(highRiskFacts)).toMatchObject({ outcome: 'deny', denialReason: 'high-risk-site' });
+      expect(evaluateBrowserGate({ ...highRiskFacts, highRiskDisposition: 'pauseForPayment' }))
+        .toMatchObject({ outcome: 'pauseForPayment', denialReason: null, ask: null });
+    });
+
+    it('preserves independent refusals when the caller opts into a payment pause', () => {
+      const highRiskFacts = facts({ runMode: 'unattended', siteVerdict: 'high-risk', highRiskDisposition: 'pauseForPayment' });
+      expect(evaluateBrowserGate({ ...highRiskFacts, masterSwitchUnattended: false }).outcome).toBe('deny');
+      expect(evaluateBrowserGate({ ...highRiskFacts, siteVerdict: 'denied' }).outcome).toBe('deny');
+      expect(evaluateBrowserGate({ ...highRiskFacts, originResolved: false }).outcome).toBe('deny');
+      expect(evaluateBrowserGate({ ...highRiskFacts, policy: { ...ALL_ALLOW, interactive: 'deny' } }).outcome).toBe('deny');
+      expect(evaluateBrowserGate({ ...highRiskFacts, runPermissionCeiling: buildIMRunPermissionCeiling('read_tools') }).outcome).toBe('deny');
+    });
+
     it('are refused entirely while the master switch is off', () => {
       const evaluation = evaluateBrowserGate(facts({
         opClass: 'read-only',

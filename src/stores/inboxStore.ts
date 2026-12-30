@@ -15,6 +15,8 @@ function monotonicNow(): number {
 }
 
 interface AddItemInput {
+  /** The id of what the item shows, where that has one: an item already here under it stays as it is. */
+  id?: string;
   type: InboxItemType;
   summary: string;
   conversationId?: string;
@@ -50,8 +52,9 @@ export const useInboxStore = create<InboxStore>()(
       items: {},
 
       addItem: (input) => {
-        const id = generateId();
+        const id = input.id ?? generateId();
         set((state) => {
+          if (state.items[id]) return;
           state.items[id] = {
             id,
             type: input.type,

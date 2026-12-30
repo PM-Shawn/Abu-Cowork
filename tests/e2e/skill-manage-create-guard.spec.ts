@@ -18,6 +18,8 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import path from 'node:path';
+import { sanitizePath } from '../../src/core/memdir/legacyProjectKey';
+import { projectKey } from '../../src/core/memdir/projectKey';
 import type { ElectronApplication, Page } from 'playwright';
 import {
   closeAbuElectron,
@@ -216,12 +218,12 @@ test('skill_manage create refuses a built-in skill name and creates a fresh one'
   fs.mkdirSync(workspace, { recursive: true });
   // `taken/SKILL.md` says `name: other`: the loader would list it as `other`,
   // so a create of `taken` that only asked the loader would overwrite it.
-  // Same key derivation as sanitizePath (src/core/memdir/paths.ts) below its
-  // 200-char hashing threshold.
-  const projectKey = workspace.replace(/[^a-zA-Z0-9]/g, '-');
-  expect(projectKey.length).toBeLessThanOrEqual(200);
-  const skillsDir = path.join(dataRoot.appDataDir, 'Home', '.abu', 'projects', projectKey, 'skills');
-  const takenSkillMd = path.join(skillsDir, 'taken', 'SKILL.md');
+  // The skill is left by an earlier version in the folder's legacy directory;
+  // the first use of the folder copies it into the folder's own directory.
+  const projects = path.join(dataRoot.appDataDir, 'Home', '.abu', 'projects');
+  const legacySkillsDir = path.join(projects, sanitizePath(workspace), 'skills');
+  const skillsDir = path.join(projects, projectKey(workspace), 'skills');
+  const takenSkillMd = path.join(legacySkillsDir, 'taken', 'SKILL.md');
   const takenContent = '---\nname: other\ndescription: hand-made\n---\n\nmine\n';
   fs.mkdirSync(path.dirname(takenSkillMd), { recursive: true });
   fs.writeFileSync(takenSkillMd, takenContent);
@@ -270,6 +272,7 @@ test('skill_manage create refuses a built-in skill name and creates a fresh one'
   expect(refusedTaken.success).toBe(false);
   expect(refusedTaken.error).toMatch(/技能「taken」未创建/);
   expect(fs.readFileSync(takenSkillMd, 'utf8')).toBe(takenContent);
+  expect(fs.readFileSync(path.join(skillsDir, 'taken', 'SKILL.md'), 'utf8')).toBe(takenContent);
 
   const created = latestToolResult(mock.taskBodies[3]);
   expect(created.success, JSON.stringify(created)).toBe(true);

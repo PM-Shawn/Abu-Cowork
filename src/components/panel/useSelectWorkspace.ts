@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import { useChatStore } from '@/stores/chatStore';
 import { usePermissionStore, type PermissionDuration } from '@/stores/permissionStore';
 import { useI18n } from '@/i18n';
@@ -32,7 +33,9 @@ export function useSelectWorkspace(): SelectWorkspaceResult {
   const hasPermission = usePermissionStore((s) => s.hasPermission);
   const [pendingFolder, setPendingFolder] = useState<string | null>(null);
 
-  const setWorkspace = useCallback((path: string) => {
+  const setWorkspace = useCallback(async (path: string) => {
+    await registerProject(path);
+    if (useChatStore.getState().activeConversationId !== activeConversationId) return;
     setWorkspaceGlobal(path);
     if (activeConversationId) setConversationWorkspace(activeConversationId, path);
   }, [setWorkspaceGlobal, activeConversationId, setConversationWorkspace]);

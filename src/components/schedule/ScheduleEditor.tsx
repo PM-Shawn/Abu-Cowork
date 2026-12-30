@@ -1,4 +1,6 @@
-import { useState, useEffect, useId, useMemo } from 'react';
+import { useContext, useState, useEffect, useId, useMemo, useRef } from 'react';
+import AutomationFolderField from '@/components/cloud/AutomationFolderField';
+import AutomationLocationField from '@/components/cloud/AutomationLocationField';
 import { Button } from '@/components/ds/button';
 import { Combobox, type ComboboxOption } from '@/components/ds/combobox';
 import { Dialog, DialogClose } from '@/components/ds/dialog';
@@ -8,13 +10,20 @@ import { TextArea } from '@/components/ds/text-area';
 import { TextField } from '@/components/ds/text-field';
 import TeamAvatar from '@/components/team/TeamAvatar';
 import { useVisibleTeams } from '@/core/team/useVisibleTeams';
+import { reportAutomationError } from '@/core/cloud/automationConnection';
+import { saveCloudSchedule, scheduleLocation } from '@/core/cloud/scheduleLocation';
+import { cloudTeamRefusal, cloudTeamRefusalText } from '@/core/cloud/teamSync';
+import { CloudConnectionContext, useAutomationSession } from '@/hooks/useCloudConnection';
 import { localizedTeam } from '@/core/team/localizedTeam';
 import { useI18n } from '@/i18n';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useIMChannelStore } from '@/stores/imChannelStore';
 import { useProjectStore } from '@/stores/projectStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import { useScheduleStore } from '@/stores/scheduleStore';
+import { useToastStore } from '@/stores/toastStore';
 import type {
+  AutomationLocation,
   ScheduleFrequency,
   ScheduleConfig,
   ScheduledTask,
@@ -51,6 +60,7 @@ interface Fields {
   skillName: string;
   teamId: string;
   workspacePath: string;
+  cloudFolderId: string;
   projectId: string;
   outputChannelId: string;
   outputChatIds: string;
@@ -71,6 +81,7 @@ function fieldsOf(task: ScheduledTask | null): Fields {
     skillName: task?.skillName ?? '',
     teamId: task?.teamId ?? '',
     workspacePath: task?.workspacePath ?? '',
+    cloudFolderId: task?.cloudFolderId ?? '',
     projectId: task?.projectId ?? '',
     outputChannelId: task?.outputChannelId ?? '',
     outputChatIds: task?.outputChatIds ?? '',
@@ -93,6 +104,9 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
 }) {
   const { t, locale } = useI18n();
   const id = useId();
+  const connection = useContext(CloudConnectionContext);
+  const session = useAutomationSession();
+  const cloudReady = session?.capabilities.includes('schedules') === true;
   const { showEditor, editingTaskId, closeEditor, createTask, updateTask } =
     useScheduleStore();
   const skills = useDiscoveryStore((s) => s.skills);
@@ -119,6 +133,10 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
   const visibleTeams = useVisibleTeams();
   const teams = useMemo(() => visibleTeams.filter(team => !team.managed || team.managed.ready), [visibleTeams]);
   const [workspacePath, setWorkspacePath] = useState('');
+  const [cloudFolderId, setCloudFolderId] = useState('');
+  const [preferredLocation, setPreferredLocation] = useState<AutomationLocation>();
+  const [saving, setSaving] = useState(false);
+  const draftId = useRef<string | null>(null);
   const [projectId, setProjectId] = useState('');
   const [outputChannelId, setOutputChannelId] = useState('');
   const [outputChatIds, setOutputChatIds] = useState('');
@@ -129,15 +147,16 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
   // Both stay as they are while the window fades out, like the fields.
   const [opened, setOpened] = useState<Fields | null>(null);
   const [editing, setEditing] = useState(false);
+  const editingTask = useScheduleStore((s) => editingTaskId ? s.cloudTasks[editingTaskId] ?? s.tasks[editingTaskId] : undefined);
+  const originalLocation = editingTask ? editingTask.location ?? 'device' : undefined;
 
   // Initialize the form when the window opens, or moves to another task. A run of the task that
   // starts or ends while the window is open leaves the form alone: the task is read from the
   // store here, not subscribed to.
   useEffect(() => {
     if (!showEditor) return;
-    const editingTask = editingTaskId
-      ? useScheduleStore.getState().tasks[editingTaskId] ?? null
-      : null;
+    const { tasks, cloudTasks } = useScheduleStore.getState();
+    const editingTask = editingTaskId ? cloudTasks[editingTaskId] ?? tasks[editingTaskId] ?? null : null;
     const fields = fieldsOf(editingTask);
     setName(fields.name);
     setDescription(fields.description);
@@ -149,6 +168,9 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
     setSkillName(fields.skillName);
     setTeamId(fields.teamId);
     setWorkspacePath(fields.workspacePath);
+    setCloudFolderId(fields.cloudFolderId);
+    setPreferredLocation(undefined);
+    draftId.current = null;
     setProjectId(fields.projectId);
     setOutputChannelId(fields.outputChannelId);
     setOutputChatIds(fields.outputChatIds);
@@ -196,15 +218,20 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
 
   const current: Fields = {
     name, description, prompt, frequency, hour, minute, dayOfWeek, skillName, teamId, workspacePath,
-    projectId, outputChannelId, outputChatIds, outputUserIds, permissionMode,
+    cloudFolderId, projectId, outputChannelId, outputChatIds, outputUserIds, permissionMode,
   };
-  const dirty = showEditor && opened !== null && (Object.keys(opened) as (keyof Fields)[]).some((key) => current[key] !== opened[key]);
+  const effectiveWorkspace = (projectsMap[projectId]?.workspacePath || workspacePath).trim();
+  const location = scheduleLocation({ connected: cloudReady, existing: preferredLocation ?? originalLocation, workspacePath: effectiveWorkspace });
+  const needsCloud = location === 'cloud' || originalLocation === 'cloud';
+  const pendingAdoption = useScheduleStore((s) => !!editingTaskId && !!s.pendingAdoptions[editingTaskId]);
+  const canSave = !!name.trim() && !!prompt.trim() && !saving && !pendingAdoption && (!needsCloud || cloudReady);
+  const dirty = showEditor && opened !== null && ((preferredLocation !== undefined && location !== originalLocation)
+    || (Object.keys(opened) as (keyof Fields)[]).some((key) => current[key] !== opened[key]));
 
-  const handleSave = () => {
+  const handleSave = async () => {
     // The window stays on the page while it fades out; a key press there saves nothing.
     if (!showEditor) return;
-    if (!name.trim()) return;
-    if (!prompt.trim()) return;
+    if (!canSave) return;
 
     const schedule: ScheduleConfig = {
       frequency,
@@ -212,11 +239,37 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
       dayOfWeek: frequency === 'weekly' ? dayOfWeek : undefined,
     };
 
-    // Resolve effective workspace: project's path takes priority
-    const effectiveWorkspace = projectId
-      ? useProjectStore.getState().projects[projectId]?.workspacePath || workspacePath
-      : workspacePath;
+    if (needsCloud && session) {
+      // A team the cloud schedule already has is the server's to check; any computer can edit the rest.
+      const keepsTeam = editingTask?.location === 'cloud' && editingTask.teamId === teamId;
+      const refusal = location === 'cloud' && teamId && !keepsTeam ? cloudTeamRefusal(connection, teamId) : undefined;
+      if (refusal) {
+        useToastStore.getState().addToast({ type: 'error', title: cloudTeamRefusalText(t, refusal) });
+        return;
+      }
+      const now = Date.now();
+      const draft: ScheduledTask = {
+        id: editingTaskId ?? (draftId.current ??= crypto.randomUUID()),
+        status: editingTask?.status ?? 'active', createdAt: editingTask?.createdAt ?? now,
+        timezone: editingTask?.timezone, updatedAt: now, runs: [], totalRuns: 0, location,
+        name: name.trim(), description: description.trim() || undefined, prompt: prompt.trim(), schedule,
+        skillName: skillName || undefined, teamId: teamId || undefined, projectId: projectId || undefined,
+        workspacePath: effectiveWorkspace || undefined, cloudFolderId: location === 'cloud' ? cloudFolderId || undefined : undefined,
+        outputChannelId: outputChannelId || undefined,
+        outputChatIds: outputChannelId && outputChatIds.trim() ? outputChatIds.trim() : undefined,
+        outputUserIds: outputChannelId && outputUserIds.trim() ? outputUserIds.trim() : undefined,
+        permissionMode,
+      };
+      setSaving(true);
+      void saveCloudSchedule(session, draft).then(closeEditor, reportAutomationError).finally(() => setSaving(false));
+      return;
+    }
 
+    if (effectiveWorkspace) {
+      await registerProject(effectiveWorkspace);
+      const editor = useScheduleStore.getState();
+      if (!editor.showEditor || editor.editingTaskId !== editingTaskId) return;
+    }
     if (editingTaskId) {
       // The form holds every field, so an empty optional field is removed (null).
       updateTask(editingTaskId, {
@@ -256,7 +309,7 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
   return (
     <Dialog
       open={showEditor}
-      onOpenChange={(next) => { if (!next) closeEditor(); }}
+      onOpenChange={(next) => { if (!next && !saving) closeEditor(); }}
       title={editing ? t.schedule.editTask : t.schedule.newTask}
       // Wide enough for the seven weekdays in one row, in English as well.
       size="lg"
@@ -266,7 +319,7 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
       footer={(
         <>
           <DialogClose asChild><Button variant="plain">{t.common.cancel}</Button></DialogClose>
-          <Button variant="primary" disabled={!name.trim() || !prompt.trim()} onClick={handleSave}>
+          <Button variant="primary" disabled={!canSave} busy={saving} onClick={handleSave}>
             {t.common.save}
           </Button>
         </>
@@ -431,11 +484,19 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
           <TextField
             id={`${id}-workspace`}
             value={projectId ? (useProjectStore.getState().projects[projectId]?.workspacePath || workspacePath) : workspacePath}
-            onChange={(e) => setWorkspacePath(e.target.value)}
+            onChange={(e) => { setWorkspacePath(e.target.value); setCloudFolderId(''); }}
             placeholder={t.schedule.workspacePathPlaceholder}
             disabled={!!projectId}
           />
         </div>
+        {showEditor && session?.capabilities.includes('cloudFolders') && cloudReady && (
+          <AutomationFolderField session={session} value={cloudFolderId} onChange={(next) => {
+            setCloudFolderId(next);
+            if (next) { setWorkspacePath(''); setProjectId(''); setPreferredLocation('cloud'); }
+          }} />
+        )}
+        <AutomationLocationField value={location} onChange={setPreferredLocation} connected={!!session}
+          cloudDisabled={!cloudReady || !!effectiveWorkspace} deviceDisabled={!!cloudFolderId} localFolder={!!effectiveWorkspace} />
 
         {/* Autonomy tier — the ceiling for this unattended run. Reuses
             chat's own standard/smart/autonomous wording (plus a
@@ -461,7 +522,7 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
         </div>
 
         {/* Output to IM channel */}
-        <div>
+        {location !== 'cloud' && <div>
           <div className={FIELD_LABEL}>{t.schedule.outputChannel}</div>
           <Select
             fullWidth
@@ -499,7 +560,7 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
               </div>
             </div>
           )}
-        </div>
+        </div>}
       </div>
     </Dialog>
   );

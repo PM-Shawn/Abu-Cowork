@@ -1,0 +1,21 @@
+{
+  "name": "@abu/protocol",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./errors": "./src/errors.ts",
+    "./library-files": "./src/libraryFiles.mjs",
+    "./pairing": "./src/pairing.ts",
+    "./rpc": "./src/rpc.ts",
+    "./tool-limits": "./src/toolLimits.ts",
+    "./version": "./src/version.ts",
+    "./worker": "./src/worker.ts",
+    "./worker-automations": "./src/workerAutomations.ts"
+  },
+  "dependencies": {
+    "unicode-case-folding": "2.1.0",
+    "zod": "4.6.7"
+  }
+}

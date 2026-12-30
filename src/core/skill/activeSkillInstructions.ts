@@ -1,18 +1,22 @@
 /**
  * Rendering and resolution of a conversation's active skills.
  *
- * Shell-only: everything here reads the skill index (`skillLoader`), which is
- * populated in the shell process and nowhere else. The agent loop may run in
- * the sidecar, so it never renders skill text itself. It receives the text
- * (a `use_skill` tool result, or the entry system-prompt section for skills
- * that were already active when the run started) and the per-skill facts it
- * needs for tool exposure (`ActiveSkillInfo`).
+ * Hosts provide their resource index when preparing a run. The desktop skill
+ * loader is the default. The agent loop receives rendered instructions and
+ * the per-skill facts needed for tool exposure (`ActiveSkillInfo`).
  */
 import type { PromptSection } from '../llm/promptSections';
 import type { Skill } from '../../types';
 import { joinPath } from '../../utils/pathUtils';
 import { skillLoader } from './loader';
 import { substituteVariables } from './preprocessor';
+
+export type ActiveSkillSource = Pick<typeof skillLoader, 'getSkill' | 'listSupportingFiles'> & { fileReferenceRoot?: string };
+
+/** Absolute resource locations accompany instructions in hosts using file tools. */
+export function skillFileInstructions(skill: Pick<Skill, 'skillDir' | 'filePath'>, content: string): string {
+  return `Skill directory: ${JSON.stringify(skill.skillDir)}\nSkill manifest: ${JSON.stringify(skill.filePath)}\nRead supporting files with read_file using absolute paths inside this directory.\n\n${content}`;
+}
 
 /** What the agent loop needs to know about an active skill. Plain data, safe to send to the sidecar. */
 export interface ActiveSkillInfo {
@@ -25,10 +29,10 @@ export interface ActiveSkillInfo {
  * not return (removed, disabled by the organization's policy) is dropped, so
  * it stops influencing the run.
  */
-export function resolveActiveSkillInfo(names: readonly string[] | undefined): ActiveSkillInfo[] {
+export function resolveActiveSkillInfo(names: readonly string[] | undefined, source: ActiveSkillSource = skillLoader): ActiveSkillInfo[] {
   const resolved: ActiveSkillInfo[] = [];
   for (const name of names ?? []) {
-    const skill = skillLoader.getSkill(name);
+    const skill = source.getSkill(name);
     if (!skill) continue;
     resolved.push(skill.blockedTools?.length
       ? { name: skill.name, blockedTools: [...skill.blockedTools] }
@@ -42,15 +46,17 @@ export async function renderSkillInstructions(
   skill: Skill,
   args: string,
   conversationId: string,
+  source: ActiveSkillSource = skillLoader,
 ): Promise<string> {
   const processed = substituteVariables(skill.content, args, skill.skillDir, conversationId);
-  let block = `### ${skill.name}\n${processed}`;
+  let block = `### ${skill.name}\n${source.fileReferenceRoot ? skillFileInstructions(skill, processed) : processed}`;
 
   // SK-5: List supporting files for progressive disclosure
-  const supportingFiles = await skillLoader.listSupportingFiles(skill.name);
+  const supportingFiles = await source.listSupportingFiles(skill.name);
   if (supportingFiles.length > 0) {
-    block += '\n\n**Available reference files** (use `read_skill_file` tool to load when needed):\n';
+    block += `\n\n**Available reference files** (use \`${source.fileReferenceRoot ? 'read_file' : 'read_skill_file'}\` tool to load when needed):\n`;
     block += supportingFiles.map(f => {
+      if (source.fileReferenceRoot) return `- ${joinPath(skill.skillDir, f)}`;
       if (f.startsWith('scripts/') || f.startsWith('scripts\\')) {
         const absPath = joinPath(skill.skillDir, f);
         return `- ${f} (path: ${absPath})`;
@@ -71,12 +77,13 @@ export async function buildActiveSkillsSection(
   names: readonly string[] | undefined,
   argsByName: Readonly<Record<string, string>> | undefined,
   conversationId: string,
+  source: ActiveSkillSource = skillLoader,
 ): Promise<PromptSection | undefined> {
   const blocks: string[] = [];
   for (const name of names ?? []) {
-    const skill = skillLoader.getSkill(name);
+    const skill = source.getSkill(name);
     if (!skill) continue;
-    blocks.push(await renderSkillInstructions(skill, argsByName?.[name] ?? '', conversationId));
+    blocks.push(await renderSkillInstructions(skill, argsByName?.[name] ?? '', conversationId, source));
   }
   if (blocks.length === 0) return undefined;
   return {

@@ -291,6 +291,9 @@ export type SubagentWireBackedLoopOptionField = Extract<
 >;
 
 export const SUBAGENT_LOOP_OPTIONS_INTENTIONALLY_LOCAL_FIELDS = [
+  'modelIdentity',
+  'toolUseId',
+  'continuation',
   'operationOwner',
   'signal',
   'commandConfirmCallback',
@@ -416,6 +419,10 @@ interface RunSession {
 }
 
 const sessions = new Map<string, RunSession>();
+
+export function getSubagentMemoryWorkspace(runId: string): string | null | undefined {
+  return sessions.get(runId)?.options.workspaceReader?.getCurrentPath();
+}
 
 function buildTrustedSubagentToolContext(
   session: RunSession,
@@ -598,7 +605,10 @@ async function handleToolInvoke(rawParams: unknown): Promise<unknown> {
     {
       ...buildTrustedSubagentToolContext(session, params.context as ToolExecutionContext | undefined),
       reportMetadata: (next) => {
-        if (next.fileReadOutcome) metadata = { fileReadOutcome: next.fileReadOutcome };
+        if (next.readConversationText) metadata = { ...metadata, readConversationText: true };
+        if (next.fileReadOutcome) metadata = { ...metadata, fileReadOutcome: next.fileReadOutcome };
+        // The tool's own verdict on its result travels with it to the sidecar's loop.
+        if (next.resultIsError !== undefined) metadata = { ...metadata, resultIsError: next.resultIsError };
       },
     },
   ));

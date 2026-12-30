@@ -1,0 +1,87 @@
+import { useSyncExternalStore } from 'react';
+import { getI18n } from '@/i18n';
+import { useChatStore } from '@/stores/chatStore';
+import { linkedCloudId, useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { describeTransitionFailure, goalStatusMessage, type GoalCommand, type GoalCommandOutcome } from '@/core/goal/goalCommand';
+import { normalizeObjective } from '@/core/goal/goalTransitions';
+import { RpcErrorCode } from '@abu/protocol';
+import { isConnectionLoss } from './bridge';
+import { CloudRpcError } from './client';
+import { cloudConnection } from './connection';
+import type { DataLine } from './dataLine';
+
+/**
+ * `/goal` in a conversation that is in the cloud: its cloud task, or a conversation handed to
+ * the cloud. The server keeps and drives the goal (`goals.set`, `goals.edit`, `goals.pause`,
+ * `goals.resume`, `goals.clear`); this computer shows the goal the server last told it.
+ */
+
+export interface CloudGoalOutcome extends GoalCommandOutcome {
+  /** The second line of the notice. */
+  detail?: string;
+}
+
+/** The server's id of a conversation of this computer while it is in the cloud. */
+export function useCloudGoalConversation(localId: string | null | undefined): string | undefined {
+  const serverId = useSyncExternalStore(cloudConnection.subscribe, () => cloudConnection.getSnapshot().server?.serverId);
+  const linked = useCloudTaskStore((state) => (localId ? linkedCloudId(state.links, localId, serverId) : undefined));
+  // A conversation handed to the cloud is read-only here and has the same id on the server.
+  const handedOff = useChatStore((state) => {
+    const conversation = localId ? state.conversations[localId] : undefined;
+    return Boolean(conversation?.readOnly && !conversation.importedFrom);
+  });
+  return linked ?? (handedOff && localId ? localId : undefined);
+}
+
+function offline(): CloudGoalOutcome {
+  const t = getI18n().cloud;
+  return { ok: false, message: t.serverOffline, detail: t.serverOfflineHint };
+}
+
+/**
+ * Shows, edits or clears the goal of the cloud conversation `cloudId` on the server data of
+ * `line`, which the goal was shown from. A new goal, a pause and a resume are records of the main
+ * process (`cloudFollowUp.ts`).
+ */
+export async function applyCloudGoalCommand(
+  cloudId: string,
+  command: Extract<GoalCommand, { kind: 'status' | 'edit' | 'clear' }>,
+  line: DataLine | undefined,
+): Promise<CloudGoalOutcome> {
+  const t = getI18n().chat.goal;
+  const goal = useCloudTaskStore.getState().goals[cloudId];
+  if (command.kind === 'status') return { ok: true, message: goal ? goalStatusMessage(goal.state) : t.noGoal };
+  if (!line) return offline();
+  const { call } = cloudConnection.on(line);
+  try {
+    if (!goal) return { ok: false, message: t.noGoal };
+    const target = { conversationId: cloudId, goalId: goal.state.id, clientRequestId: crypto.randomUUID() };
+    if (command.kind === 'edit') {
+      const objective = normalizeObjective(command.objective);
+      if (!objective) return { ok: false, message: t.emptyObjective };
+      const edited = await call('goals.edit', { ...target, objective });
+      if (!edited.ok) return { ok: false, message: describeTransitionFailure(edited) };
+      useCloudTaskStore.getState().applyGoal(cloudId, edited.goal);
+      return { ok: true, message: t.edited };
+    }
+    const answer = await call('goals.clear', target);
+    if (!answer.ok) return { ok: false, message: describeTransitionFailure(answer) };
+    useCloudTaskStore.getState().applyGoal(cloudId, answer.goal);
+    return { ok: true, message: t.cleared };
+  } catch (error) {
+    // As a message to the cloud task: without the connection the command stays in the composer.
+    return cloudCommandFailure(error);
+  }
+}
+
+/** What the person reads when a change of a cloud conversation did not reach the server or was refused. */
+export function cloudCommandFailure(error: unknown): CloudGoalOutcome {
+  if (isConnectionLoss(error)) return offline();
+  if (error instanceof CloudRpcError) {
+    const text = getI18n();
+    if (error.code === RpcErrorCode.alreadyHandled) return { ok: false, message: text.cloudRun.localDispatchUnavailable };
+    if (error.code === RpcErrorCode.notFound) return { ok: false, message: text.chat.recordUnreadable };
+    return { ok: false, message: text.errorBoundary.appError };
+  }
+  throw error;
+}

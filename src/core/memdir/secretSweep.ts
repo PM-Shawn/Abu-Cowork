@@ -17,12 +17,15 @@
  * Precedent: the v0.38.1 orphaned `imagegen:*` secret sweep (settingsStore).
  */
 
-import { exists, readTextFile } from '@tauri-apps/plugin-fs';
+import { invoke } from '@tauri-apps/api/core';
+import { exists } from '@tauri-apps/plugin-fs';
+import { isMissingPathError } from '@/utils/fsErrors';
+import { readMemoryBytes } from './lookup';
 import { atomicWrite } from '../../utils/atomicFs';
 import { joinPath } from '../../utils/pathUtils';
 import { MEMORY_INDEX_FILENAME } from './types';
 import { getMemoryDir } from './paths';
-import { scanMemoryFiles, invalidateScanCache, readMemoryFile } from './scan';
+import { scanMemoryFiles, readMemoryFile } from './scan';
 import { writeMemory } from './write';
 import { sanitizeMemoryText } from './sanitize';
 import { createLogger } from '../logging/logger';
@@ -48,16 +51,22 @@ export async function sweepMemorySecrets(
 ): Promise<SecretSweepResult | null> {
   try {
     const dir = await getMemoryDir(workspacePath ?? null);
+    await invoke('memory_check', { workspacePath: workspacePath ?? null, sweep: true });
     const markerPath = joinPath(dir, SWEEP_MARKER);
     if (await exists(markerPath)) return null;
 
-    const headers = await scanMemoryFiles(workspacePath ?? null);
+    let total: number | undefined;
+    const headers = await scanMemoryFiles(workspacePath ?? null, false, count => { total = count; });
+    let incomplete = total !== undefined && total !== headers.length;
     const redactedFiles: string[] = [];
 
     for (const h of headers) {
       try {
         const file = await readMemoryFile(h.filePath);
-        if (!file) continue;
+        if (!file) {
+          incomplete = true;
+          continue;
+        }
         const name = sanitizeMemoryText(file.header.name);
         const description = sanitizeMemoryText(file.header.description);
         const content = sanitizeMemoryText(file.content);
@@ -67,7 +76,7 @@ export async function sweepMemorySecrets(
         // Rewrite through the normal funnel so index/frontmatter stay coherent.
         // bypassScan: this is grandfathered data — contentGuard blocking here
         // would strand the user's existing memory (same rationale as migrate).
-        await writeMemory({
+        const saved = await writeMemory({
           name: name.text,
           description: description.text,
           type: file.header.type,
@@ -75,48 +84,50 @@ export async function sweepMemorySecrets(
           source: file.header.source,
           workspacePath: workspacePath ?? null,
           filename: h.filename,
+          originalHash: file.digest,
           private: file.header.private,
           bypassScan: true,
           created: file.header.created,
           updated: file.header.updated,
           accessCount: file.header.accessCount,
         });
-        redactedFiles.push(h.filename);
-      } catch (err) {
+        if (saved) redactedFiles.push(file.header.private ? saved : h.filename);
+        else incomplete = true;
+      } catch {
         // Per-file best effort — one unreadable file must not abort the sweep.
-        logger.warn('secret sweep: failed to process file', { file: h.filename, err: String(err) });
+        incomplete = true;
+        logger.warn('secret sweep: failed to process file');
       }
     }
 
     // The per-file rewrites update matching index lines, but a legacy index
     // can hold lines the rewrite can't reach — orphan entries for deleted
     // files, or foreign label formats from hand edits / imports. Sanitize the
-    // index text itself so no credential-shaped bytes survive in the one
-    // artifact injected into EVERY conversation's system prompt.
+    // persisted index too, including entries the current prompt omits.
     try {
       const indexPath = joinPath(dir, MEMORY_INDEX_FILENAME);
-      const raw = await readTextFile(indexPath);
+      const { raw } = await readMemoryBytes(indexPath);
       const cleaned = sanitizeMemoryText(raw);
       if (cleaned.redactions.length > 0) {
         await atomicWrite(indexPath, cleaned.text);
         redactedFiles.push(MEMORY_INDEX_FILENAME);
       }
-    } catch {
-      // No index yet — nothing to sanitize.
+    } catch (error) {
+      if (!isMissingPathError(error)) throw error;
     }
 
+    if (incomplete) return null;
     await atomicWrite(markerPath, `swept at ${new Date().toISOString()}\n`);
-    invalidateScanCache(workspacePath ?? null);
 
     if (redactedFiles.length > 0) {
-      logger.info('secret sweep: redacted credential-shaped content', { count: redactedFiles.length, files: redactedFiles });
+      logger.info('secret sweep: redacted credential-shaped content', { count: redactedFiles.length });
     }
     return { scanned: headers.length, redactedFiles };
-  } catch (err) {
+  } catch {
     // Whole-sweep failure (dir unreadable, scan threw, marker unwritable):
     // log it — App.tsx fire-and-forgets this call, and a silent failure would
     // leave legacy secrets leaking with zero diagnostic trace.
-    logger.warn('secret sweep failed', { workspacePath: workspacePath ?? null, err: String(err) });
+    logger.warn('secret sweep failed');
     return null;
   }
 }

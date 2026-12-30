@@ -22,6 +22,7 @@ import { findToolResultImageSnapshot, refreshOutputManifest } from './outputSnap
 import { APP_VERSION } from '@/utils/version';
 import { acceptConversationPermissionMode } from './conversationPermissionMode';
 import { lastUserMessageAt } from './conversationActivity';
+import { serverCopyFields } from './serverCopyFields';
 import { hasElectronCommandHost, invokeElectronConversationBranch } from '@/utils/electronHost';
 import { rendererConversationFs } from './conversationFsRenderer';
 import {
@@ -64,6 +65,11 @@ const writer = createConversationWriter({
  */
 export async function flushWrites(): Promise<void> {
   await writer.flushWrites();
+}
+
+/** Releases the old file state before a handoff installs the ledger from another computer. */
+export function releaseConversationWriter(conversationId: string): Promise<void> {
+  return writer.forgetConversation(conversationId);
 }
 
 export async function checkpointMessages(convId: string, messages: Message[], signal?: AbortSignal): Promise<void> {
@@ -140,6 +146,11 @@ export async function loadIndex(): Promise<ConversationIndex> {
   if (!hasElectronCommandHost()) return index;
   const pending = new Set(await invokeElectronConversationBranch<string[]>('pending'));
   return { ...index, entries: Object.fromEntries(Object.entries(index.entries).filter(([id]) => !pending.has(id))) };
+}
+
+/** True once `index.json` was on disk and could not be read: `loadIndex` does not tell which conversations are on disk. */
+export function indexUnreadable(): boolean {
+  return writer.indexUnreadable();
 }
 
 export function getIndexEntries(): Record<string, ConversationMeta> {
@@ -452,9 +463,10 @@ export async function loadMessages(convId: string, options?: { strictRead?: bool
 /**
  * Delete all files for a conversation (messages, outputs, results).
  * Also cleans up the legacy sessions/ path from pre-migration data.
+ * `strict`: a directory that cannot be removed rejects the call.
  */
-export async function deleteConversationFiles(convId: string): Promise<void> {
-  await writer.deleteConversationFiles(convId);
+export async function deleteConversationFiles(convId: string, options?: { strict?: boolean }): Promise<void> {
+  await writer.deleteConversationFiles(convId, options);
 }
 
 // ════════════════════════════════════════════════════════════
@@ -486,6 +498,10 @@ export function buildMeta(conv: {
   projectId?: string;
   readOnly?: boolean;
   importedFrom?: { schemaVersion: number; importedAt: number };
+  shownFrom?: import('@/types').ServerData;
+  savedAs?: string;
+  savedCopy?: true;
+  localOnly?: true;
 }): ConversationMeta {
   const permissionMode = acceptConversationPermissionMode(conv.permissionMode);
   const userMessageAt = lastUserMessageAt(conv.messages);
@@ -511,6 +527,7 @@ export function buildMeta(conv: {
     projectId: conv.projectId,
     readOnly: conv.readOnly,
     importedFrom: conv.importedFrom,
+    ...serverCopyFields(conv),
     ...(permissionMode ? { permissionMode } : {}),
   };
 }

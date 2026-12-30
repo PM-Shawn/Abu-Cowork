@@ -10,7 +10,8 @@
  *   - the output budget escalates on the recovery turn
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import type { StreamEvent } from '../../types';
+import type { Message, StreamEvent } from '../../types';
+import { normalizeMessages } from '../llm/messageNormalizer';
 import type { ProviderInstance } from '../../types/provider';
 import { LLMError } from '../llm/adapter';
 
@@ -92,7 +93,7 @@ vi.mock('../../stores/discoveredCapabilitiesStore', () => ({
 }));
 
 vi.mock('../enterprise/llm-resolver', () => ({
-  resolveEffectiveLlmCreds: () => ({ apiKey: 'sk-test', baseUrl: undefined }),
+  resolveEffectiveLlmCreds: (_apiKey: string, baseUrl?: string) => ({ apiKey: 'sk-test', baseUrl }),
 }));
 
 const mockReadDelegatedMedia = vi.fn();
@@ -105,10 +106,18 @@ vi.mock('../session/outputSnapshots', () => ({
   resolveFileSource: vi.fn(),
 }));
 
-import { runSubagentLoop, SubagentResult } from './subagentLoop';
+import { runSubagentLoop, SubagentResult, type SubagentProgressEvent } from './subagentLoop';
+import { unwrapToolInvokeResult } from '../../../sidecar/src/toolInvokeResult';
+import { createDelegateProgressRecorder } from './delegateProgressRecorder';
+import { createEventRouter } from './eventRouter';
+import { createInProcessExecutionPort } from './ports/executionPort';
+import { useTaskExecutionStore } from '../../stores/taskExecutionStore';
 import { clearLogs, getRecentLogs } from '../logging/logger';
 import { agentRegistry } from './registry';
 import { getI18n } from '@/i18n';
+import { RuntimeContinuationFailure, RuntimeSuspended } from './runtimeContinuation';
+import type { SubagentLoopContinuation, SubagentLoopState } from './subagentContinuation';
+import type { ToolInvoker } from './ports/toolInvoker';
 import { rejectedCapabilities, resetRejectionMemory } from '../llm/rejectionMemory';
 
 /** Build a fake adapter.chat that synchronously emits the given stream events. */
@@ -720,6 +729,12 @@ describe('subagent max_tokens recovery (integration)', () => {
   });
 
   it('compacts a long run mid-task: the task stays verbatim, earlier steps become the summary', async () => {
+    const { scanMemoryFiles } = await import('../memdir/scan');
+    const memory = {
+      filename: 'old-file.md', filePath: '/mock/old-file.md', name: 'old-file.md', description: 'secret preview',
+      type: 'project', source: 'agent_explicit', created: 1, updated: 1, accessCount: 0, private: false,
+    } as const;
+    vi.mocked(scanMemoryFiles).mockResolvedValue([memory]);
     // A 40 000-token window: a few long tool results pass 90 % of the input budget.
     mockGetActiveProvider.mockReturnValue({
       id: 'p1',
@@ -737,6 +752,7 @@ describe('subagent max_tokens recovery (integration)', () => {
         return;
       }
       workRequests += 1;
+      vi.mocked(scanMemoryFiles).mockResolvedValue([{ ...memory, private: true }]);
       if (workRequests <= 8) {
         onEvent({ type: 'tool_use', id: `tool-${workRequests}`, name: 'noop', input: {} } as StreamEvent);
         onEvent({ type: 'done', stopReason: 'tool_use' } as StreamEvent);
@@ -746,7 +762,8 @@ describe('subagent max_tokens recovery (integration)', () => {
       onEvent({ type: 'done', stopReason: 'end_turn' } as StreamEvent);
     });
 
-    const result = await runSubagentLoop({ agent, task: 'List the folder eight times.', ...trustedDelegatedOrigin } as never);
+    const result = await runSubagentLoop({ agent, task: 'List the folder eight times.', ...trustedDelegatedOrigin } as never)
+      .finally(() => { vi.mocked(scanMemoryFiles).mockResolvedValue([]); });
 
     expect(result.text).toBe('done');
     const calls = mockClaudeChat.mock.calls.map((call) => call[0] as Array<{ id: string; role: string; content: unknown }>);
@@ -755,6 +772,10 @@ describe('subagent max_tokens recovery (integration)', () => {
       return typeof last.content === 'string' && last.content.startsWith('Stop working on the task');
     });
     expect(summaryIndex).toBeGreaterThan(0);
+    expect(mockClaudeChat.mock.calls[0][1].systemPrompt).toContain('secret preview');
+    for (const call of mockClaudeChat.mock.calls.slice(1)) {
+      expect(JSON.stringify(call.slice(0, 2))).not.toMatch(/secret preview|old-file\.md/);
+    }
     // The request after the summary: the task verbatim, then the summary, then the newest steps.
     const afterSummary = calls[summaryIndex + 1];
     expect(JSON.stringify(afterSummary[0].content)).toContain('List the folder eight times.');
@@ -1427,6 +1448,62 @@ describe('subagent max_tokens recovery (integration)', () => {
     expect(byId.t2.resultContent).toBeUndefined();
   });
 
+  it.each([
+    [true, 'Error: The page changed before the action was sent. Nothing was done.'],
+    [false, 'Error: invalid field'],
+  ])('carries isError=%s from the browser result status to the hook, the step and the model input', async (isError, text) => {
+    mockGetAllTools.mockReturnValue([{
+      name: 'abu-browser__extract_text', description: 'read', inputSchema: { type: 'object', properties: {} }, execute: vi.fn(),
+    }]);
+    mockExecuteAnyTool.mockReset();
+    mockExecuteAnyTool.mockImplementationOnce(async (_name: string, _input: unknown, _confirm: unknown, _permission: unknown,
+      context: { reportMetadata?: (metadata: { resultIsError: boolean }) => void }) => {
+      context.reportMetadata?.({ resultIsError: isError });
+      return text;
+    });
+    mockClaudeChat
+      .mockImplementationOnce(emits([
+        { type: 'tool_use', id: 't1', name: 'abu-browser__extract_text', input: { tabId: 1 } } as StreamEvent,
+        { type: 'done', stopReason: 'tool_use' } as StreamEvent,
+      ]))
+      .mockImplementationOnce(emits([
+        { type: 'text', text: 'done' } as StreamEvent,
+        { type: 'done', stopReason: 'end_turn' } as StreamEvent,
+      ]));
+
+    const events: Array<{ type: string; error?: boolean }> = [];
+    await runSubagentLoop({ agent, task: 'read the page', onProgress: (e) => events.push(e) });
+
+    expect(mockEmitHook).toHaveBeenCalledWith(expect.objectContaining({ type: 'postToolCall', result: text, error: isError }));
+    expect(events.find((e) => e.type === 'tool-end')).toMatchObject({ error: isError });
+    type CtxMessage = { toolCalls?: Array<{ id: string; isError?: boolean }>; toolCallsForContext?: Array<{ id?: string; result: string; isError?: boolean }> };
+    const withCtx = (mockClaudeChat.mock.calls[1][0] as CtxMessage[]).find((m) => m.toolCallsForContext?.length)!;
+    expect(withCtx.toolCallsForContext).toEqual([expect.objectContaining({ id: 't1', result: text, isError })]);
+    expect(withCtx.toolCalls).toEqual([expect.objectContaining({ id: 't1', isError })]);
+  });
+
+  it('keeps a file whose text begins with Error: a successful read for the hook and the model input', async () => {
+    mockExecuteAnyTool.mockReset();
+    mockExecuteAnyTool.mockResolvedValueOnce('Error: invalid field');
+    mockClaudeChat
+      .mockImplementationOnce(emits([
+        { type: 'tool_use', id: 't1', name: 'read_file', input: { path: '/a' } } as StreamEvent,
+        { type: 'done', stopReason: 'tool_use' } as StreamEvent,
+      ]))
+      .mockImplementationOnce(emits([
+        { type: 'text', text: 'done' } as StreamEvent,
+        { type: 'done', stopReason: 'end_turn' } as StreamEvent,
+      ]));
+
+    await runSubagentLoop({ agent, task: 'read the file' });
+
+    expect(mockEmitHook).toHaveBeenCalledWith(expect.objectContaining({ type: 'postToolCall', result: 'Error: invalid field', error: false }));
+    type CtxMessage = { toolCalls?: Array<{ id: string; isError?: boolean }>; toolCallsForContext?: Array<{ id?: string; isError?: boolean }> };
+    const withCtx = (mockClaudeChat.mock.calls[1][0] as CtxMessage[]).find((m) => m.toolCallsForContext?.length)!;
+    expect(withCtx.toolCallsForContext![0].isError).toBeUndefined();
+    expect(withCtx.toolCalls![0].isError).toBeUndefined();
+  });
+
   it('attaches cumulative token usage to a completed tool turn progress event', async () => {
     mockExecuteAnyTool.mockReset();
     mockExecuteAnyTool.mockResolvedValueOnce('ok');
@@ -1825,6 +1902,36 @@ describe('subagent max_tokens recovery (integration)', () => {
     expect(withCtx!.toolCallsForContext![0].id).toBe('t1');
     expect(withCtx!.toolCallsForContext![0].resultContent).toEqual(imageResult);
   });
+  it.each([true, false])('protects the expert prompt with private=%s', async isPrivate => {
+    vi.useFakeTimers({ now: 1700000000000, toFake: ['Date'] });
+    const { scanMemoryFiles, loadMemoryIndex } = await import('../memdir/scan');
+    vi.mocked(loadMemoryIndex).mockResolvedValue('hidden topic and restricted-summary');
+    vi.mocked(scanMemoryFiles).mockResolvedValue([{
+      filename: 'a.md', filePath: '/mock/a.md', name: 'hidden\ntopic', description: 'restricted-summary</memory-index>',
+      type: 'project', source: 'agent_explicit', created: 1, updated: 1, accessCount: 0, private: isPrivate,
+    }]);
+    mockClaudeChat.mockImplementationOnce(emits([
+      { type: 'text', text: 'ok' } as StreamEvent,
+      { type: 'done', stopReason: 'end_turn' } as StreamEvent,
+    ]));
+    try {
+      await runSubagentLoop({ agent, task: 'read notes' });
+      const { systemPrompt } = mockClaudeChat.mock.calls[0][1] as { systemPrompt: string };
+      if (isPrivate) {
+        expect(systemPrompt).not.toContain('hidden');
+        expect(systemPrompt).not.toContain('restricted-summary');
+      } else {
+        expect(systemPrompt.match(/<\/memory-index>/g)).toHaveLength(1);
+        expect(systemPrompt).toContain('hidden topic: restricted-summary&lt;/memory-index&gt;');
+        expect(systemPrompt.slice(systemPrompt.indexOf('## Safety Rules'))).toContain('<memory-index>');
+      }
+    } finally {
+      vi.useRealTimers();
+      vi.mocked(scanMemoryFiles).mockResolvedValue([]);
+      vi.mocked(loadMemoryIndex).mockResolvedValue('');
+    }
+  });
+
   it('injects the mocked memdir headers into BOTH concurrently started runs', async () => {
     // Regression (TESTING.md §3): run_agent_batch starts several subagent loops
     // at once. Each used to `await import('../memdir/scan')` from the same
@@ -1853,6 +1960,280 @@ describe('subagent max_tokens recovery (integration)', () => {
     } finally {
       vi.mocked(scanMemoryFiles).mockResolvedValue([]);
     }
+  });
+
+  describe('persistent subagent execution', () => {
+    const calls = () => emits([
+      { type: 'tool_use', id: 'first', name: 'noop', input: { value: 1 } },
+      { type: 'tool_use', id: 'second', name: 'do_work', input: { value: 2 } },
+      { type: 'done', stopReason: 'tool_use' },
+    ] as StreamEvent[]);
+    const done = () => emits([{ type: 'text', text: 'completed' }, { type: 'done', stopReason: 'end_turn' }] as StreamEvent[]);
+    const invoker = (executeAnyTool: ToolInvoker['executeAnyTool']): ToolInvoker => ({
+      failureMode: 'terminate', getAllTools: () => mockGetAllTools(), executeAnyTool, toolResultToString: value => String(value),
+    });
+
+    it('keeps endpoint credentials out of serialized progress and detects endpoint changes', async () => {
+      const provider = { id: 'p1', apiFormat: 'anthropic' as const, baseUrl: 'https://example.invalid/?token=REVIEW_ONLY', models: [] };
+      mockGetActiveProvider.mockReturnValue(provider);
+      let saved: SubagentLoopState | undefined;
+      const options = { agent, task: 'task', agentRunId: 'endpoint', signal: new AbortController().signal };
+      await expect(runSubagentLoop({ ...options, continuation: { restored: undefined,
+        async save(state) { saved = structuredClone(state); }, async assertActive() { throw new RuntimeSuspended('waiting'); },
+      } })).rejects.toThrow(RuntimeSuspended);
+      expect(saved?.model.providerId).toBe('p1');
+      expect(JSON.stringify(saved)).not.toContain('REVIEW_ONLY');
+      const legacy = JSON.parse(JSON.stringify(saved));
+      delete legacy.model.endpointDigest;
+      legacy.model.baseUrl = provider.baseUrl;
+      mockClaudeChat.mockImplementationOnce(done());
+      await expect(runSubagentLoop({ ...options, continuation: { restored: legacy, async save(state) {
+        expect(JSON.stringify(state)).not.toContain('REVIEW_ONLY');
+      } } })).resolves.toMatchObject({ stopReason: 'completed' });
+      expect(mockClaudeChat.mock.calls[0][1]).toMatchObject({ baseUrl: provider.baseUrl });
+      mockGetActiveProvider.mockReturnValue({ ...provider, baseUrl: 'https://other.invalid' });
+      await expect(runSubagentLoop({ ...options, continuation: { restored: saved, async save() {} } })).rejects.toThrow(RuntimeContinuationFailure);
+    });
+
+    it('resumes a JSON snapshot with the production run_command definition', async () => {
+      const { runCommandTool } = await import('../tools/definitions/commandTools');
+      mockGetAllTools.mockReturnValue([runCommandTool]);
+      let serialized = '';
+      const options = { agent, task: 'task', agentRunId: 'command', signal: new AbortController().signal };
+      await expect(runSubagentLoop({ ...options, continuation: { restored: undefined,
+        async save(state) { serialized = JSON.stringify(state); }, async assertActive() { throw new RuntimeSuspended('control'); },
+      } })).rejects.toThrow(RuntimeSuspended);
+      const restored: SubagentLoopState = JSON.parse(serialized);
+      expect(restored.tools.map(tool => tool.name)).toContain('run_command');
+      mockClaudeChat.mockImplementationOnce(done());
+      await expect(runSubagentLoop({ ...options, continuation: { restored, async save() {} } })).resolves.toMatchObject({ stopReason: 'completed' });
+    });
+
+    it('omits the durable assistant message id for desktop subagent tools', async () => {
+      mockClaudeChat.mockImplementationOnce(calls()).mockImplementationOnce(done());
+      await runSubagentLoop({ agent, task: 'task' });
+      expect(mockExecuteAnyTool).toHaveBeenCalled();
+      expect(mockExecuteAnyTool.mock.calls[0][4]).not.toHaveProperty('assistantMessageId');
+    });
+
+    it('resumes the original tool batch and retains completed results and prepared inputs', async () => {
+      mockClaudeChat.mockImplementationOnce(calls()).mockImplementationOnce(done());
+      let snapshot: SubagentLoopState | undefined;
+      const firstSaved = Promise.withResolvers<void>();
+      const executed: string[] = [];
+      const contexts: unknown[] = [];
+      let approved = false;
+      const tools = invoker(async (name, input, _confirm, _permission, context) => {
+        contexts.push(context);
+        if (name === 'do_work' && !approved) {
+          await firstSaved.promise;
+          throw new RuntimeSuspended('approval');
+        }
+        executed.push(name);
+        return JSON.stringify(input);
+      });
+      mockEmitHook.mockImplementation((raw: unknown) => {
+        const event = raw as { type: string; modifiedInput?: Record<string, unknown> };
+        if (event.type === 'preToolCall') event.modifiedInput = { value: 9 };
+        return event;
+      });
+      const storage = (): SubagentLoopContinuation => ({ restored: snapshot, async save(value) {
+        snapshot = structuredClone(value);
+        if (value.turn?.records.first?.result) firstSaved.resolve();
+      } });
+      const options = { agent, task: 'task', agentRunId: 'persistent-child', signal: new AbortController().signal, toolInvoker: tools };
+      await expect(runSubagentLoop({ ...options, continuation: storage() })).rejects.toBeInstanceOf(RuntimeSuspended);
+      expect(snapshot?.turn?.modelCompleted).toBe(true);
+      expect(snapshot?.turn?.records.first?.result?.result).toBe('{"value":9}');
+      expect(snapshot?.turn?.records.second?.input).toEqual({ value: 9 });
+      expect(snapshot?.totalToolCalls).toBe(2);
+      expect(mockEmitHook.mock.calls.filter(([event]) => (event as { type: string }).type === 'preToolCall')).toHaveLength(2);
+      approved = true;
+      const completed = await runSubagentLoop({ ...options, continuation: storage() });
+      expect(completed).toMatchObject({ stopReason: 'completed', turnCount: 2, toolCallCount: 2 });
+      expect(executed).toEqual(['noop', 'do_work']);
+      expect(mockClaudeChat).toHaveBeenCalledTimes(2);
+      expect(mockEmitHook.mock.calls.filter(([event]) => (event as { type: string }).type === 'preToolCall')).toHaveLength(2);
+      expect(contexts).toEqual(expect.arrayContaining([expect.objectContaining({ assistantMessageId: 'sub-asst-0', agentRunId: 'persistent-child', toolCallId: 'second' })]));
+      expect(snapshot?.result?.stopReason).toBe('completed');
+      expect(snapshot?.messages.filter(message => message.role === 'user')).toHaveLength(1);
+      await expect(runSubagentLoop({ ...options, continuation: storage() })).resolves.toMatchObject({ stopReason: 'completed', turnCount: 2 });
+      expect(mockClaudeChat).toHaveBeenCalledTimes(2);
+    });
+
+    it('carries the status of browser calls, read, refused and broken off, through a resumed run into the model input', async () => {
+      const browserTool = (name: string) => ({ name, description: name, inputSchema: { type: 'object' as const, properties: {} }, execute: vi.fn() });
+      mockGetAllTools.mockReturnValue([browserTool('abu-browser__extract_text'), browserTool('abu-browser__click')]);
+      mockClaudeChat.mockImplementationOnce(emits([
+        { type: 'tool_use', id: 'read', name: 'abu-browser__extract_text', input: { tabId: 1 } },
+        { type: 'tool_use', id: 'stray', name: 'abu-browser__navigate', input: { tabId: 1, url: 'https://example.com' } },
+        { type: 'tool_use', id: 'press', name: 'abu-browser__click', input: { tabId: 1, locator: '{"css":"#go"}' } },
+        { type: 'done', stopReason: 'tool_use' },
+      ] as StreamEvent[])).mockImplementationOnce(done());
+      let snapshot: SubagentLoopState | undefined;
+      const readSaved = Promise.withResolvers<void>();
+      const executed: string[] = [];
+      let resumed = false;
+      // The desktop invoker: a broken connection reaches the run as a thrown error.
+      const tools: ToolInvoker = { getAllTools: () => mockGetAllTools(), toolResultToString: value => String(value),
+        executeAnyTool: async (name, _input, _confirm, _permission, context) => {
+          if (name === 'abu-browser__click') {
+            if (resumed) throw new Error('MCP connection closed');
+            await readSaved.promise;
+            throw new RuntimeSuspended('waiting');
+          }
+          executed.push(name);
+          // The shell's answer, with the status the browser server stated, crosses the JSON boundary to the sidecar's parser.
+          const wire = JSON.parse(JSON.stringify({ result: 'Error: invalid field', metadata: { resultIsError: false } }));
+          return unwrapToolInvokeResult(wire, context);
+        } };
+      const storage = (): SubagentLoopContinuation => ({ restored: snapshot && JSON.parse(JSON.stringify(snapshot)), async save(value) {
+        snapshot = structuredClone(value);
+        if (value.turn?.records.read?.result) readSaved.resolve();
+      } });
+      const events: SubagentProgressEvent[] = [];
+      const options = { agent, task: 'task', agentRunId: 'browser-child', signal: new AbortController().signal, toolInvoker: tools,
+        onProgress: (event: SubagentProgressEvent) => { events.push(event); } };
+      await expect(runSubagentLoop({ ...options, continuation: storage() })).rejects.toBeInstanceOf(RuntimeSuspended);
+      resumed = true;
+      await expect(runSubagentLoop({ ...options, continuation: storage() })).resolves.toMatchObject({ stopReason: 'completed' });
+
+      // The page was read once; the resumed run takes its result and status from the saved record.
+      expect(executed).toEqual(['abu-browser__extract_text']);
+      const ended = Object.fromEntries(events.flatMap(event => event.type === 'tool-end' ? [[event.id, event.error]] : []));
+      expect(ended).toEqual({ read: false, stray: true, press: true });
+      // The same events, as the dispatching step shows them: through the progress recorder and the event router into the step store.
+      useTaskExecutionStore.setState({ loopIdIndex: { 'loop-1': 'exec-1' }, executions: { 'exec-1': {
+        id: 'exec-1', conversationId: 'conv-1', loopId: 'loop-1', status: 'running', startTime: 0, plannedSteps: [], planParsed: false,
+        steps: [{ id: 'parent-1', executionId: 'exec-1', type: 'delegate', label: 'Delegate', status: 'running',
+          toolName: 'delegate_to_agent', toolInput: {}, source: 'agent', detailBlocks: [] }],
+      } } });
+      const recorder = createDelegateProgressRecorder({
+        loopCtx: { loopId: 'loop-1', eventRouter: createEventRouter({ executionStore: createInProcessExecutionPort() }, 'en-US') },
+        resolveParentStepId: () => 'parent-1', logLabel: 'delegate_to_agent',
+      });
+      for (const event of events) recorder.record(event);
+      const children = useTaskExecutionStore.getState().executions['exec-1'].steps[0].childSteps ?? [];
+      expect(children.map(child => [child.toolName, child.status, child.toolResult?.startsWith('Error:')])).toEqual([
+        ['abu-browser__extract_text', 'completed', true], ['abu-browser__navigate', 'error', true], ['abu-browser__click', 'error', true]]);
+      useTaskExecutionStore.setState({ executions: {}, loopIdIndex: {} });
+      const turns = normalizeMessages(mockClaudeChat.mock.calls.at(-1)![0] as Message[]);
+      const modelCalls = turns.flatMap(turn => turn.kind === 'assistant' ? turn.toolCalls : []);
+      // In the order the model made them: the read, the tool it was never offered, the click whose connection broke.
+      expect(modelCalls.map(call => [call.name, call.isError])).toEqual([
+        ['abu-browser__extract_text', false], ['abu-browser__navigate', true], ['abu-browser__click', true]]);
+      expect(modelCalls[0].result).toBe('Error: invalid field');
+    });
+
+    it.each([1, 2])('preserves the model phase when control pauses at check %s', async pauseAt => {
+      mockClaudeChat.mockImplementationOnce(calls()).mockImplementationOnce(done());
+      let snapshot: SubagentLoopState | undefined;
+      let checks = 0;
+      const executed: string[] = [];
+      const tools = invoker(async name => { executed.push(name); return 'ok'; });
+      const options = { agent, task: 'task', agentRunId: 'persistent-child', signal: new AbortController().signal, toolInvoker: tools };
+      await expect(runSubagentLoop({ ...options, continuation: {
+        restored: undefined, async save(value) { snapshot = structuredClone(value); },
+        async assertActive() { checks++; if (checks === pauseAt) throw new RuntimeSuspended('control'); },
+      } })).rejects.toBeInstanceOf(RuntimeSuspended);
+      expect(snapshot?.turn?.modelCompleted).toBe(pauseAt === 2);
+      expect(executed).toEqual([]);
+      await expect(runSubagentLoop({ ...options, continuation: { restored: snapshot, async save(value) { snapshot = structuredClone(value); } } }))
+        .resolves.toMatchObject({ stopReason: 'completed', toolCallCount: 2, turnCount: 2 });
+      expect(mockClaudeChat).toHaveBeenCalledTimes(2);
+      expect(executed).toEqual(['noop', 'do_work']);
+    });
+
+    it('terminates on unavailable execution control before requesting a model', async () => {
+      const tools = invoker(async () => { throw new Error('Unexpected tool call'); });
+      await expect(runSubagentLoop({ agent, task: 'task', agentRunId: 'persistent-child', signal: new AbortController().signal,
+        toolInvoker: tools, continuation: { restored: undefined, async save() {}, async assertActive() { throw new TypeError('Connection closed'); } },
+      })).rejects.toBeInstanceOf(RuntimeContinuationFailure);
+      expect(mockClaudeChat).not.toHaveBeenCalled();
+    });
+
+    it('keeps model-controlled tool identifiers out of object prototypes', async () => {
+      mockClaudeChat.mockImplementationOnce(emits([
+        { type: 'tool_use', id: '__proto__', name: 'noop', input: { value: 1 } },
+        { type: 'tool_use', id: 'constructor', name: 'do_work', input: { value: 2 } },
+        { type: 'done', stopReason: 'tool_use' },
+      ] as StreamEvent[])).mockImplementationOnce(done());
+      const executed: string[] = [];
+      let snapshot: SubagentLoopState | undefined;
+      const result = await runSubagentLoop({ agent, task: 'task', agentRunId: 'persistent-child', signal: new AbortController().signal,
+        toolInvoker: invoker(async name => { executed.push(name); return name; }),
+        continuation: { restored: undefined, async save(value) { snapshot = structuredClone(value); } },
+      });
+      expect(result.stopReason).toBe('completed');
+      expect(executed).toEqual(['noop', 'do_work']);
+      expect(snapshot?.messages.flatMap(message => message.toolCalls ?? []).map(call => call.result)).toEqual(['noop', 'do_work']);
+      expect(Object.hasOwn(Object.prototype, 'input')).toBe(false);
+      expect(Object.hasOwn(Object.prototype, 'result')).toBe(false);
+    });
+
+    it.each(['approval', 'transport'])('continues context restoration after %s without repeating its summary or completed reads', async interruption => {
+      mockGetAllTools.mockReturnValue([{ name: 'read_file', description: 'Read a text file', inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }]);
+      let snapshot: SubagentLoopState | undefined;
+      const attempted: string[] = [];
+      let approved = false;
+      const tools = invoker(async (_name, input, _confirm, _permission, context) => {
+        attempted.push(String(input.path));
+        if (attempted.length === 2 && !approved) {
+          if (interruption === 'approval') throw new RuntimeSuspended('approval');
+          throw new TypeError('Read connection interrupted');
+        }
+        context?.reportMetadata?.({ fileReadOutcome: { kind: 'text', startLine: 1, lineCount: 1, totalLines: 1, bodyStart: 0 } });
+        return `Current text of ${input.path}`;
+      });
+      const options = { agent, task: 'Continue the file task', agentRunId: 'persistent-child', signal: new AbortController().signal, toolInvoker: tools };
+      await expect(runSubagentLoop({ ...options, continuation: { restored: undefined,
+        async save(value) { snapshot = structuredClone(value); }, async assertActive() { throw new RuntimeSuspended('control'); },
+      } })).rejects.toBeInstanceOf(RuntimeSuspended);
+      snapshot!.requestSettings = { contextWindowSize: 40000, maxOutputTokens: 2048 };
+      snapshot!.nextTurn = 1;
+      snapshot!.turn!.index = 1;
+      snapshot!.turn!.assistantMessageId = 'sub-asst-1';
+      snapshot!.messages.push(...['a', 'b', 'tail'].map((name, index) => ({
+        id: `history-${name}`, role: 'assistant' as const, content: 'Historical information. '.repeat(4000), timestamp: index,
+        ...(name !== 'tail' ? { toolCalls: [{ id: `read-${name}`, name: 'read_file', input: { path: `/work/${name}.txt` }, result: 'Previously read text' }] } : {}),
+      })));
+      mockClaudeChat.mockImplementationOnce(done()).mockImplementationOnce(done());
+      const storage = (): SubagentLoopContinuation => ({ restored: snapshot, async save(value) { snapshot = structuredClone(value); } });
+      await expect(runSubagentLoop({ ...options, continuation: storage() }))
+        .rejects.toBeInstanceOf(interruption === 'approval' ? RuntimeSuspended : RuntimeContinuationFailure);
+      expect(snapshot?.turn?.compactionSummary).toBe('completed');
+      expect(Object.values(snapshot!.turn!.compactionReads)[0]?.result?.metadata?.fileReadOutcome?.kind).toBe('text');
+      expect(snapshot?.result).toBeUndefined();
+      approved = true;
+      await expect(runSubagentLoop({ ...options, continuation: storage() })).resolves.toMatchObject({ stopReason: 'completed' });
+      expect(attempted).toEqual(['/work/b.txt', '/work/a.txt', '/work/a.txt']);
+      expect(mockClaudeChat).toHaveBeenCalledTimes(2);
+      const restoredFiles = snapshot!.messages.find(message => message.compactBoundary)?.compactBoundary?.restoredFiles;
+      expect(restoredFiles).toEqual([
+        { path: '/work/b.txt', content: 'Current text of /work/b.txt' },
+        { path: '/work/a.txt', content: 'Current text of /work/a.txt' },
+      ]);
+    });
+
+    it('keeps a storage failure terminal while a concurrent tool suspends', async () => {
+      mockClaudeChat.mockImplementationOnce(calls());
+      const tools = invoker(async name => { if (name === 'do_work') throw new RuntimeSuspended('approval'); return 'written'; });
+      await expect(runSubagentLoop({ agent, task: 'task', agentRunId: 'persistent-child', signal: new AbortController().signal,
+        toolInvoker: tools, continuation: { restored: undefined, async save(value) {
+          if (value.turn?.records.first?.result) throw new Error('Storage unavailable');
+        } },
+      })).rejects.toBeInstanceOf(RuntimeContinuationFailure);
+      expect(mockClaudeChat).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not turn a remote tool transport failure into model-visible tool output', async () => {
+      mockClaudeChat.mockImplementationOnce(calls());
+      const tools = invoker(async () => { throw new TypeError('Connection closed'); });
+      await expect(runSubagentLoop({ agent, task: 'task', agentRunId: 'persistent-child', signal: new AbortController().signal,
+        toolInvoker: tools, continuation: { restored: undefined, async save() {} },
+      })).rejects.toBeInstanceOf(RuntimeContinuationFailure);
+      expect(mockClaudeChat).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('model family working notes', () => {

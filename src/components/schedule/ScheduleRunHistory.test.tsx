@@ -83,6 +83,23 @@ describe('ScheduleRunHistory', () => {
     expect(rows()[3]).toHaveTextContent('出错');
   });
 
+  it('says a run made up for missed times is a catch-up run, in the words the catch-up task name uses', () => {
+    renderHistory([
+      { ...RUNS[1], id: 'cloud-catchup', catchup: true },
+      { ...RUNS[0], id: 'local-catchup', catchup: true },
+      { ...RUNS[3], id: 'failed-catchup', catchup: true },
+      RUNS[1],
+    ]);
+    expect(rows().map((row) => row.textContent)).toEqual([
+      expect.stringContaining('已完成（补跑）'),
+      expect.stringContaining('执行中（补跑）'),
+      expect.stringContaining('出错（补跑）'),
+      expect.not.stringContaining('补跑'),
+    ]);
+    // While it runs, the words are the spinner's: a screen reader hears that it is a catch-up run too.
+    expect(within(rows()[1]).getByRole('status')).toHaveTextContent('执行中（补跑）');
+  });
+
   it('marks the outcome with a shape as well as a color, and turns only for a run in progress', () => {
     renderHistory(RUNS);
     expect(rows()[0].querySelectorAll('[data-ds-spinner]')).toHaveLength(1);

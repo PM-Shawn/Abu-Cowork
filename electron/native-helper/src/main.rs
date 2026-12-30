@@ -47,6 +47,8 @@ mod error;
 mod file_name_comparison;
 mod file_operation;
 mod file_operation_platform;
+mod file_publication;
+mod file_publication_platform;
 use error::HelperError;
 
 const HELPER_PROTOCOL_VERSION: u32 = 2;

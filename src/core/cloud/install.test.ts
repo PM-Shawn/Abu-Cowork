@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { installCommands, LATEST_TIMEOUT_MS, pickDownloadMirror, type DownloadMirror } from './install';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DOWNLOAD_MIRRORS, installCommands, LATEST_TIMEOUT_MS, pickDownloadMirror, type DownloadMirror } from './install';
 
 const CN: DownloadMirror = { domain: 'dl.cn.example', registry: 'registry.cn.example/abu' };
 const GLOBAL: DownloadMirror = { domain: 'dl.example', registry: 'ghcr.example/abu' };
@@ -45,6 +47,23 @@ describe('pickDownloadMirror', () => {
     const fetchLatest = vi.fn();
     expect(await pickDownloadMirror(fetchLatest, { cn: null, global: null })).toBeNull();
     expect(fetchLatest).not.toHaveBeenCalled();
+  });
+});
+
+describe('DOWNLOAD_MIRRORS', () => {
+  it('names the address and the registry the release workflow publishes the server to', async () => {
+    const linesOf = (name: string) => fs.readFileSync(path.join(process.cwd(), '.github/workflows', name), 'utf8')
+      .split(/\r?\n/).map(line => line.trim());
+    const release = linesOf('release.yml');
+    const fetchLatest = vi.fn(async () => Response.json({ version: '1.2.3' }));
+    const mirror = (await pickDownloadMirror(fetchLatest))!;
+    expect(mirror).toEqual({ ...DOWNLOAD_MIRRORS.cn, version: '1.2.3' });
+    expect(fetchLatest).toHaveBeenCalledExactlyOnceWith(`https://${mirror.domain}/latest.json`, expect.any(AbortSignal));
+    expect(release).toContain(`download-base: https://${mirror.domain}`);
+    expect(release).toContain(`--base https://${mirror.domain}`);
+    // The images are published under the owner of the repository, whose name a container registry takes in lower case.
+    expect(linesOf('cloud-environment.yml')).toContain('REGISTRY: ghcr.io/${{ github.repository_owner }}');
+    expect(mirror.registry).toBe('ghcr.io/pm-shawn');
   });
 });
 

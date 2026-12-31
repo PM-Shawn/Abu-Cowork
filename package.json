@@ -2,7 +2,7 @@
   "name": "abu",
   "private": false,
   "license": "Apache-2.0",
-  "version": "0.62.0",
+  "version": "0.63.0",
   "description": "Abu - AI Desktop Office Assistant",
   "type": "module",
   "workspaces": [
@@ -282,7 +282,7 @@
     ]
   },
   "overrides": {
-    "js-yaml": "^4.3.2",
+    "js-yaml": "^4.3.3",
     "dompurify": "^3.5.1",
     "qs": "^6.15.2",
     "ip-address": "^10.1.1",

@@ -7,6 +7,49 @@ All notable changes to Abu are documented here. Format based on [Keep a Changelo
 > [`CHANGELOG.zh-CN.md`](./CHANGELOG.zh-CN.md); keep both in sync per release (see
 > `RELEASING.md`). Entries before v0.31.0 predate this split and remain bilingual.
 
+## v0.63.0 · 2026-12-31
+
+### Features
+
+**Running tasks in the cloud**
+
+- **Run tasks on your own server.** In Settings → Cloud choose “Connect a server”, run the command it shows on the server, then enter the address and the pairing code. A new task can then run in the cloud: it goes on while your computer is off, and its results return to the folder on your computer.
+- **Several kinds of server.** Use Linux (x64 and arm64), macOS 13.5 or later, Windows or Docker, with at least 2 cores, 4 GB of memory and 40 GB of disk. This version connects through the server address you enter, which your computer must be able to reach.
+- **Keep the setup of your computer.** Memories, skills, experts, model services and connectors can be brought to the cloud when you connect, and later changes on the computer sync by themselves.
+- **Move conversations between the computer and the cloud.** “Continue in the cloud” and “Move back to this computer” take along the conversation, its files, waiting messages and unfinished steps.
+- **Run scheduled tasks and URL-triggered tasks in the cloud**, also while your computer is off.
+- **Take over in the cloud browser.** A task that meets a sign-in, a verification or a payment waits for you and goes on when you are done.
+- **Connect several computers to one server.** The sidebar of each computer lists the cloud conversations, and Settings shows the devices and can remove them.
+- **Manage the server.** See its storage usage, update the server program, back up and restore. When a new version cannot start, the server returns to the previous version and its data by itself.
+
+**Conversations and tasks**
+
+- **Add instructions while a task runs.** A text message joins the running task at its next step, or can wait until the task has ended.
+- **Conversation titles written by the model.** After the first reply, a title that sums up the conversation replaces the one cut from your message.
+- **Steps and command approvals in plain language.** The original command stays available.
+- **Search past conversations.** Abu can find earlier conversations by keywords in their text and read on in the original.
+- **Set the thinking effort of each model.** Choose off, low, high or max; a model without a setting works as before.
+- **Tasks manage their own Chrome tabs.** A task can open and close tabs of its own, and the tabs you opened stay.
+
+**Office files and images**
+
+- **New Word, PowerPoint and PDF skills.** They check the layout of what they make, and the PDF skill fills in forms.
+- **A skill for Chinese official documents.** It makes Word files that follow GB/T 9704, with the page area, fonts, page numbers, red header and closing record.
+- **Large Excel files open faster.** Reading a 10 MB workbook takes about 1 second, down from about 20.
+- **An image generation skill.** It supports reference images, the sizes of Seedream 5.0 and an AI watermark setting. When Volcengine Ark cannot generate an image, Abu explains why and what to do.
+
+### Fixes
+
+- **Each project folder has its own memory.** Folders whose names differ only in Chinese characters could share one project memory. Each folder now has its own and keeps everything it had before the upgrade. The names of private memories no longer contain their text.
+- **An unsuitable image no longer fails the whole conversation.** Every image is checked for dimensions, file size and format before it is sent, and a short note replaces one the model cannot take.
+- **Conversations continue after reading PDF pages or Office images.** The conversation now keeps the image that was actually read.
+- **Long command and web results keep their beginning and end.** The full text is saved to a file that Abu can read.
+- **Compacted conversations leave room to go on** when the system content is large.
+- **Chinese text in charts displays correctly.**
+- **Hiding local paths leaves ordinary text alone**, such as words separated by a slash.
+
+Full Changelog: https://github.com/PM-Shawn/Abu-Cowork/compare/v0.62.0...v0.63.0
+
 ## v0.62.0 · 2026-11-29
 
 ### Features

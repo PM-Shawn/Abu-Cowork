@@ -9,14 +9,17 @@ import { z } from 'zod';
 const release = z.object({ version: z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/).max(128) });
 
 export interface DownloadMirror {
-  /** Serves `install.sh`, `install.ps1` and `latest.json`. */
+  /** The host, with a folder where there is one, that serves `install.sh`, `install.ps1` and `latest.json`. */
   domain: string;
   /** The container registry that holds `abu-server`. */
   registry: string;
 }
 
-/** Abu's two mirrors; empty until the project registers them (W12 publishes the scripts). */
-export const DOWNLOAD_MIRRORS: { cn: DownloadMirror | null; global: DownloadMirror | null } = { cn: null, global: null };
+/** Where `.github/workflows/release.yml` publishes the server; Abu has one mirror, in mainland China. */
+export const DOWNLOAD_MIRRORS: { cn: DownloadMirror | null; global: DownloadMirror | null } = {
+  cn: { domain: 'abu-agent.oss-cn-beijing.aliyuncs.com/server', registry: 'ghcr.io/pm-shawn' },
+  global: null,
+};
 
 export const LATEST_TIMEOUT_MS = 3_000;
 

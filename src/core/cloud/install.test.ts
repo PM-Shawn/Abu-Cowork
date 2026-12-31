@@ -52,16 +52,17 @@ describe('pickDownloadMirror', () => {
 
 describe('DOWNLOAD_MIRRORS', () => {
   it('names the address and the registry the release workflow publishes the server to', async () => {
-    const workflow = fs.readFileSync(path.join(process.cwd(), '.github/workflows/release.yml'), 'utf8');
-    const packaging = fs.readFileSync(path.join(process.cwd(), '.github/workflows/cloud-environment.yml'), 'utf8');
+    const linesOf = (name: string) => fs.readFileSync(path.join(process.cwd(), '.github/workflows', name), 'utf8')
+      .split(/\r?\n/).map(line => line.trim());
+    const release = linesOf('release.yml');
     const fetchLatest = vi.fn(async () => Response.json({ version: '1.2.3' }));
     const mirror = (await pickDownloadMirror(fetchLatest))!;
     expect(mirror).toEqual({ ...DOWNLOAD_MIRRORS.cn, version: '1.2.3' });
     expect(fetchLatest).toHaveBeenCalledExactlyOnceWith(`https://${mirror.domain}/latest.json`, expect.any(AbortSignal));
-    expect(workflow).toContain(`download-base: https://${mirror.domain}\n`);
-    expect(workflow).toContain(`--base https://${mirror.domain}\n`);
+    expect(release).toContain(`download-base: https://${mirror.domain}`);
+    expect(release).toContain(`--base https://${mirror.domain}`);
     // The images are published under the owner of the repository, whose name a container registry takes in lower case.
-    expect(packaging).toContain('REGISTRY: ghcr.io/${{ github.repository_owner }}\n');
+    expect(linesOf('cloud-environment.yml')).toContain('REGISTRY: ghcr.io/${{ github.repository_owner }}');
     expect(mirror.registry).toBe('ghcr.io/pm-shawn');
   });
 });

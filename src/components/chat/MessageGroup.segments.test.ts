@@ -34,6 +34,14 @@ function makeUser(id: string, text: string): Message {
   return { id, role: 'user', content: text, timestamp: 0, loopId: 'loop-1' };
 }
 
+it('shows a live step before its saved tool call arrives and matches it once afterward', () => {
+  const step = { ...makeExecStep('read'), messageId: 'a', toolCallId: 'tc-a-0' };
+  for (const count of [0, 1]) {
+    const segments = buildRenderSegments([makeAssistant('a', '', count), makeAssistant('b', 'Done')], [step], []);
+    expect(segments).toMatchObject([{ kind: 'steps', executionSteps: [step] }, { kind: 'text', text: 'Done' }]);
+  }
+});
+
 function makeExecStep(id: string): ExecutionStep {
   return {
     id,

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":3,"result":{"output":{"conversationId":"conv-1","runId":"run-1","attemptId":"a","number":0,"frames":[{"p":"chat","m":"message","a":["conv-1",{"id":"m","loopId":"run-1","timestamp":1,"isStreaming":true,"content":{"at":0,"text":"He"}}]}]}}}

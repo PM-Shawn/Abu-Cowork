@@ -1,4 +1,7 @@
-import type { ToolDefinition } from '../../../types';
+import type { ToolDefinition, ToolExecutionContext } from '../../../types';
+import { searchLimits } from '@abu/protocol/tool-limits';
+import type { SearchOptions } from '../../search/providers';
+import type { SearchOutcome } from '../../search/configured';
 import { getTauriFetch } from '../../llm/tauriFetch';
 import { getSettingsReader } from '../../agent/ports/settingsReader';
 import { TOOL_NAMES } from '../toolNames';
@@ -87,45 +90,40 @@ function htmlToSimpleMarkdown(html: string): string {
     .trim();
 }
 
-export const webSearchTool: ToolDefinition = {
+export const webSearchTool = createWebSearchTool(async (query, options) => {
+  const { searchConfigured } = await import('../../search/configured');
+  return searchConfigured(getSettingsReader().getSnapshot().auxiliaryServices.webSearch, query, options);
+});
+
+export const DEFAULT_SEARCH_MARKET = 'zh-CN';
+
+export function createWebSearchTool(
+  search: (query: string, options: SearchOptions, context?: ToolExecutionContext) => Promise<SearchOutcome>,
+): ToolDefinition {
+  return {
   name: TOOL_NAMES.WEB_SEARCH,
   description: 'Search the web for information. Returns search results with titles, URLs, and snippets. Use this when: (1) you encounter unfamiliar terms, proper nouns, or product names, (2) the user asks to research/investigate a topic, (3) you need current information. IMPORTANT: Keep proper nouns in original form (e.g. "OpenClaw" not "开放爪子"), prefer searching over guessing.',
   inputSchema: {
     type: 'object',
     properties: {
       query: { type: 'string', description: 'The search query' },
-      count: { type: 'number', description: 'Number of results to return (default 8, max 20)' },
+      count: { type: 'number', description: `Number of results to return (default ${searchLimits.defaultResults}, max ${searchLimits.maxResults})` },
       market: { type: 'string', description: 'Market/locale for results (default: zh-CN)' },
       freshness: { type: 'string', description: 'Freshness filter: Day, Week, Month (optional)' },
     },
     required: ['query'],
   },
-  execute: async (input) => {
+  execute: async (input, context) => {
     const query = input.query as string;
-    const count = Math.min(Math.max(1, Number(input.count) || 8), 20);
-    const market = (input.market as string) || 'zh-CN';
+    const count = Math.min(Math.max(1, Number(input.count) || searchLimits.defaultResults), searchLimits.maxResults);
+    const market = (input.market as string) || DEFAULT_SEARCH_MARKET;
     const freshness = input.freshness as string | undefined;
 
     try {
       const tw = getI18n().toolResult.web;
 
-      const state = getSettingsReader().getSnapshot();
-
-      const providerType = state.auxiliaryServices.webSearch?.provider ?? 'brave';
-      const apiKey = state.auxiliaryServices.webSearch?.apiKey ?? '';
-      const baseUrl = state.auxiliaryServices.webSearch?.baseUrl ?? '';
-
-      // SearXNG doesn't need API key
-      if (providerType !== 'searxng' && !apiKey) {
-        return tw.errNoApiKey;
-      }
-      if (providerType === 'searxng' && !baseUrl) {
-        return tw.errNoSearxngUrl;
-      }
-
-      const { createSearchProvider } = await import('../../search/providers');
-      const provider = createSearchProvider(providerType, apiKey, baseUrl);
-      const response = await provider.search(query, { count, market, freshness });
+      const response = await search(query, { count, market, freshness }, context);
+      if ('missing' in response) return response.missing === 'key' ? tw.errNoApiKey : tw.errNoSearxngUrl;
 
       if (response.results.length === 0) {
         return format(tw.noResults, { query });
@@ -145,7 +143,38 @@ export const webSearchTool: ToolDefinition = {
     }
   },
   isConcurrencySafe: true,
-};
+  };
+}
+
+type HttpFetchResponse = Pick<Response, 'status' | 'statusText' | 'headers' | 'text'> & { truncated?: boolean };
+
+/** Pretty-print JSON only up to this size. The cap protects memory; it does not cut the body. */
+const JSON_PRETTY_PRINT_MAX_CHARS = 100_000;
+
+/**
+ * The result text of a response. The body is not cut here: the result is
+ * bounded once, by `boundToolResult`, which saves the whole text to a file.
+ */
+export async function formatHttpFetchResponse(
+  response: HttpFetchResponse, url: string, extract: string, context?: ToolExecutionContext,
+): Promise<string> {
+  let body = await response.text();
+  const contentType = response.headers.get('content-type') || '';
+  if (extract === 'article' && contentType.includes('text/html')) {
+    body = await extractArticle(body, url) ?? body;
+  } else if (contentType.includes('application/json') && body.length <= JSON_PRETTY_PRINT_MAX_CHARS) {
+    try { body = JSON.stringify(JSON.parse(body), null, 2); }
+    catch { /* Keep the original body if the server sent malformed JSON. */ }
+  }
+  const status = `HTTP ${response.status} ${response.statusText}`;
+  const heading = response.truncated
+    ? `${status}\nThe remote server processed the request. The response body was truncated to 10 MiB.`
+    : status;
+  const start = heading.length + 2;
+  context?.reportMetadata?.({ httpFetchOutcome: { status: response.status, statusText: response.statusText,
+    body: [start, start + body.length], truncated: response.truncated === true } });
+  return `${heading}\n\n${body}`;
+}
 
 export const httpFetchTool: ToolDefinition = {
   name: TOOL_NAMES.HTTP_FETCH,
@@ -199,7 +228,6 @@ export const httpFetchTool: ToolDefinition = {
 
     const FETCH_TIMEOUT_MS = 60_000;
     const MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024; // 10MB
-    const JSON_PRETTY_PRINT_MAX_CHARS = 100_000;
 
     try {
       const fetchFn = await getTauriFetch();
@@ -225,45 +253,7 @@ export const httpFetchTool: ToolDefinition = {
         }
       }
 
-      let responseBody = await response.text();
-      const contentType = response.headers.get('content-type') || '';
-
-      // The body is not cut here: the result is bounded once, by
-      // `boundToolResult`, which saves the whole text to a file.
-      const statusLine = `HTTP ${response.status} ${response.statusText}`;
-      const withStatus = (pageBody: string): string => {
-        const bodyStart = statusLine.length + 2;
-        context?.reportMetadata?.({
-          httpFetchOutcome: {
-            status: response.status,
-            statusText: response.statusText,
-            body: [bodyStart, bodyStart + pageBody.length],
-            truncated: false,
-          },
-        });
-        return `${statusLine}\n\n${pageBody}`;
-      };
-
-      // Article extraction for HTML responses
-      if (extract === 'article' && contentType.includes('text/html')) {
-        const article = await extractArticle(responseBody, url);
-        if (article) {
-          return withStatus(article);
-        }
-        // Fallback to raw if extraction fails
-      }
-
-      // Pretty-print JSON only if response is small enough to avoid memory spikes
-      // (this cap protects memory, not the model's context; it does not cut the body).
-      if (contentType.includes('application/json') && responseBody.length <= JSON_PRETTY_PRINT_MAX_CHARS) {
-        try {
-          responseBody = JSON.stringify(JSON.parse(responseBody), null, 2);
-        } catch {
-          // Not valid JSON despite content-type; use raw text
-        }
-      }
-
-      return withStatus(responseBody);
+      return await formatHttpFetchResponse(response, url, extract, context);
     } catch (err) {
       return `Error making HTTP request: ${err instanceof Error ? err.message : String(err)}`;
     }

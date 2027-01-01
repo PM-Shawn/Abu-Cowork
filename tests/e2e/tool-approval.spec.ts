@@ -211,22 +211,23 @@ function dialogTitle(page: Page) {
 }
 
 function confirmButton(page: Page) {
-  return page.getByRole('button', { name: /^(确认执行|Confirm)$/ });
+  return page.getByRole('button', { name: /^(允许这一次|Allow once)$/ });
 }
 
 function cancelButton(page: Page) {
-  return page.getByRole('button', { name: /^(取消|Cancel)$/ });
+  return page.getByRole('button', { name: /^(拒绝|Deny)$/ });
 }
 
 async function nativeBrowserViewStates(
   electronApp: ElectronApplication,
-): Promise<Array<{ url: string; visible: boolean }>> {
+): Promise<Array<{ url: string; visible: boolean; bounds: { x: number; y: number; width: number; height: number } }>> {
   return electronApp.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
     if (!window || window.isDestroyed()) return [];
     return window.contentView.children.flatMap((child) => {
       const candidate = child as unknown as {
         getVisible?: () => boolean;
+        getBounds: () => { x: number; y: number; width: number; height: number };
         webContents?: {
           getURL: () => string;
           isDestroyed: () => boolean;
@@ -242,6 +243,7 @@ async function nativeBrowserViewStates(
       return [{
         url: candidate.webContents.getURL(),
         visible: candidate.getVisible(),
+        bounds: candidate.getBounds(),
       }];
     });
   });
@@ -393,7 +395,7 @@ test.describe.serial('Electron run_command approval E2E', () => {
     await expect.poll(() => mock!.requests.length, { timeout: READY_TIMEOUT }).toBe(1);
     await expect(dialogTitle(page)).toBeVisible({ timeout: READY_TIMEOUT });
 
-    const approval = page.getByRole('alertdialog');
+    const approval = page.locator('[data-approval-card]');
     await expect(approval).toHaveAttribute('data-ds-settling', '');
     const box = await confirmButton(page).boundingBox();
     expect(box).not.toBeNull();
@@ -402,7 +404,7 @@ test.describe.serial('Electron run_command approval E2E', () => {
     const underPointer = () => page.evaluate(({ x, y }) => {
       const hit = document.elementFromPoint(x, y);
       return {
-        approvalBox: hit?.getAttribute('role') === 'alertdialog' && hit.hasAttribute('data-ds-layer'),
+        approvalBox: hit?.hasAttribute('data-approval-card') === true,
         button: hit?.closest('button')?.textContent?.trim() ?? null,
       };
     }, centre);
@@ -416,7 +418,9 @@ test.describe.serial('Electron run_command approval E2E', () => {
     // The press was an early one: the approval still holds presses back after it.
     await expect(approval).toHaveAttribute('data-ds-settling', '');
     await expect(dialogTitle(page)).toBeVisible();
-    await expect(cancelButton(page)).toBeFocused();
+    // The card arrived within a second of the Enter that sent the message, so the field kept the
+    // focus; the early press did not move it.
+    await expect(page.locator('[data-chat-composer]')).toBeFocused();
     expect(fs.existsSync(sentinel)).toBe(true);
     expect(mock.requests).toHaveLength(1);
 
@@ -427,7 +431,7 @@ test.describe.serial('Electron run_command approval E2E', () => {
     await expect(approval).not.toHaveAttribute('data-ds-settling', '', { timeout: READY_TIMEOUT });
     // Settled: the same point is the button again.
     expect((await underPointer()).approvalBox).toBe(false);
-    expect((await underPointer()).button).toMatch(/^(确认执行|Confirm)$/);
+    expect((await underPointer()).button).toMatch(/^(允许这一次|Allow once)$/);
     await pressWhenSettled(confirmButton(page));
 
     await expect.poll(() => mock!.requests.length, { timeout: READY_TIMEOUT }).toBe(2);
@@ -437,9 +441,10 @@ test.describe.serial('Electron run_command approval E2E', () => {
     await expect(dialogTitle(page)).toBeHidden();
   });
 
-  // The Enter that sends a message is still down when the approval that message leads to opens
-  // with the focus on its cancelling button. A browser presses a focused button for every repeat
-  // of a held Enter; the approval has to be read before it is answered.
+  // The Enter that sends a message is still down when the approval that message leads to appears.
+  // The field that is being typed in keeps the focus; when the focus goes to the cancelling button
+  // with the key still down, a browser presses that button for every repeat. The approval has to
+  // be read before it is answered.
   test('leaves a command approval unanswered while the Enter that sent the message stays down; released and pressed again, Enter cancels', async () => {
     const response = `abu-e2e-held-enter-complete-${randomUUID()}`;
     const toolCallId = `call-held-enter-${randomUUID()}`;
@@ -489,7 +494,9 @@ test.describe.serial('Electron run_command approval E2E', () => {
     try {
       await expect.poll(async () => (await repeatEnter()) || dialogTitle(page).isVisible(), { timeout: READY_TIMEOUT, intervals: [30] }).toBe(true);
       expect(mock.requests.length, answeredByRepeat).toBe(1);
-      // Held on: the repeats arrive on the focused cancelling button.
+      await expect(page.locator('[data-chat-composer]')).toBeFocused();
+      // Held on: the repeats arrive on the cancelling button once it has the focus.
+      await cancelButton(page).focus();
       await expect.poll(async () => ((await repeatEnter()) ? Number.POSITIVE_INFINITY : repeatsOnCancel()), { timeout: READY_TIMEOUT, intervals: [30] }).toBeGreaterThanOrEqual(15);
       expect(mock.requests.length, answeredByRepeat).toBe(1);
 
@@ -651,7 +658,7 @@ test.describe.serial('Electron run_command approval E2E', () => {
     await expect(dialogTitle(page)).toBeHidden();
   });
 
-  test('hides a real native browser view during approval and restores it after cancellation', async () => {
+  test('keeps a real native browser view beside an approval card, clear of it, and refuses the command there', async () => {
     const response = `abu-e2e-browser-approval-complete-${randomUUID()}`;
     const browserToolCallId = `call-browser-tabs-${randomUUID()}`;
     const commandToolCallId = `call-browser-approval-${randomUUID()}`;
@@ -694,10 +701,16 @@ test.describe.serial('Electron run_command approval E2E', () => {
     }, { timeout: READY_TIMEOUT }).toBe(true);
 
     await expect(dialogTitle(page)).toBeVisible({ timeout: READY_TIMEOUT });
-    await expect.poll(async () => {
-      const states = await nativeBrowserViewStates(app!);
-      return states.length > 0 && states.every((state) => !state.visible);
-    }, { timeout: READY_TIMEOUT }).toBe(true);
+    // The native view paints above the page: the card must lie wholly outside it.
+    const card = await page.locator('[data-approval-card]').boundingBox();
+    expect(card).not.toBeNull();
+    const shown = (await nativeBrowserViewStates(app!)).filter((state) => state.visible);
+    expect(shown).toHaveLength(1);
+    const view = shown[0].bounds;
+    expect(
+      card!.x + card!.width <= view.x || view.x + view.width <= card!.x
+      || card!.y + card!.height <= view.y || view.y + view.height <= card!.y,
+    ).toBe(true);
     expect(fs.existsSync(sentinel)).toBe(true);
 
     await pressWhenSettled(cancelButton(page));

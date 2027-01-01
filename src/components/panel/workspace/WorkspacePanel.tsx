@@ -4,6 +4,7 @@ import { AppIcons } from '@/components/ds/icons';
 import { Pressable } from '@/components/ds/pressable';
 import { usePreviewStore, useVisibleTabs, isTabVisibleFor, workspaceTabButtonId, workspaceTabPanelId } from '@/stores/previewStore';
 import { useI18n } from '@/i18n';
+import { CLOUD_WORKSPACE } from '@/core/cloud/attachments';
 import TabStrip from './TabStrip';
 import SummaryBody from './SummaryBody';
 import PreviewPanel from '../PreviewPanel';
@@ -98,6 +99,7 @@ function WorkspacePanelImpl() {
                   line={tab.line}
                   lineRequest={tab.lineRequest}
                   keptCopy={tab.keptCopyOf !== undefined}
+                  cloudFile={tab.keptCopyOf?.startsWith(`${CLOUD_WORKSPACE}/`)}
                 />
               ) : tab.kind === 'terminal' ? (
                 <TerminalTab tabId={tab.id} />

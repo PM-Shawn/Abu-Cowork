@@ -27,17 +27,17 @@ const TEST_VERDICT_HELPER = join('src', 'test', 'browserSiteVerdicts.ts');
 /**
  * Every file that may write a site verdict, and the user action behind each.
  *
- * - `CommandConfirmDialog.tsx` — "always allow this site" / "block this site"
+ * - `CommandApproval.tsx` — "always allow this site" / "block this site"
  *   on a confirmation the user is looking at (writes both verdicts).
  * - `BrowserPermissionCards.tsx` — Settings › 网站授权: the per-row verdict
  *   select, and (F1, 2026-09-04) the add row. Both are the user typing or
  *   clicking in a settings page they navigated to; the add row additionally
- *   refuses to mint `'allowed'` for a high-risk origin, which the dialog also
+ *   refuses to mint `'allowed'` for a high-risk origin, which the card also
  *   refuses (`allowPersistentGrant: false`).
  * - `TeamConfirmationsStrip.tsx` (P1-a) — 「以后都允许该网站」 on a refused
- *   TEAM request the user is looking at. Same act as the dialog's button,
+ *   TEAM request the user is looking at. Same act as the card's button,
  *   in the surface a team run puts the question in: a team conversation
- *   never opens a dialog, so without this the strip could offer no scope at
+ *   never shows the card, so without this the strip could offer no scope at
  *   all and a form fill was asked field by field. It is the same decision by
  *   the same person, and it runs the same floor — `mayOfferPersistentGrant`
  *   over the requester's `allowPersistentGrant`, which the gate sets from
@@ -59,7 +59,7 @@ const TEST_VERDICT_HELPER = join('src', 'test', 'browserSiteVerdicts.ts');
  */
 const PERMITTED_WRITERS = [
   join('src', 'components', 'chat', 'TeamConfirmationsStrip.tsx'),
-  join('src', 'components', 'common', 'CommandConfirmDialog.tsx'),
+  join('src', 'components', 'chat', 'CommandApproval.tsx'),
 ];
 const SETTINGS_WRITER = join('src', 'components', 'settings', 'sections', 'NewBrowserPermissionCards.tsx');
 function sourceFiles(): string[] {
@@ -112,7 +112,7 @@ describe('browser permission writes stay in explicit user surfaces', () => {
       setBrowserPermissionDefault: [SETTINGS_WRITER],
       removeBrowserSiteRule: [SETTINGS_WRITER],
       removeBrowserEmbeddedRule: [],
-      setBrowserSiteBlocked: [join('src', 'components', 'common', 'CommandConfirmDialog.tsx')],
+      setBrowserSiteBlocked: [join('src', 'components', 'chat', 'CommandApproval.tsx')],
     };
     for (const [method, expected] of Object.entries(writers)) {
       expect(filesMatching(src => src.includes(`.${method}(`)), method).toEqual(expected);

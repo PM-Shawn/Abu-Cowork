@@ -424,7 +424,7 @@ test('files a command created, modified and deleted are listed by status after t
   const completed = runTurn(page);
   if (process.platform === 'win32') {
     await expect(page.getByRole('heading', { name: '操作确认', exact: true })).toBeVisible({ timeout: REPLY_TIMEOUT });
-    await page.getByRole('button', { name: '确认执行', exact: true }).click();
+    await page.getByRole('button', { name: '允许这一次', exact: true }).click();
   }
   await completed;
   expect(fs.readFileSync(path.join(workspace, '报表.xlsx'), 'utf8')).toBe('sheet');

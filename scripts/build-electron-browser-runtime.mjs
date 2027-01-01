@@ -2,7 +2,7 @@
 
 import { build } from 'esbuild';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { recordSourceDigest } from './check-browser-artifacts.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -21,9 +21,10 @@ async function buildLinkedomWorkerIifeSource() {
   return result.outputFiles[0].text;
 }
 
-async function main() {
+export async function buildQueryWorker(write) {
   const linkedomWorkerIifeSource = await buildLinkedomWorkerIifeSource();
-  await build({
+  return build({
+    write,
     entryPoints: [path.resolve(root, 'abu-browser-bridge/src/queryJsWorker.mjs')],
     outfile: path.resolve(root, 'electron/browser-runtime/dist/queryJsWorker.mjs'),
     bundle: true,
@@ -36,6 +37,10 @@ async function main() {
       __ABU_BUNDLED_LINKEDOM_WORKER_IIFE_SOURCE__: JSON.stringify(linkedomWorkerIifeSource),
     },
   });
+}
+
+async function main() {
+  await buildQueryWorker(true);
   await build({
     entryPoints: [path.resolve(root, 'electron/browser-runtime/server.ts')],
     outfile: path.resolve(root, 'electron/browser-runtime/dist/server.mjs'),
@@ -58,7 +63,7 @@ async function main() {
   console.log('[build-electron-browser-runtime] electron/browser-runtime/dist/queryJsWorker.mjs built');
 }
 
-main().catch((err) => {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch((err) => {
   console.error('[build-electron-browser-runtime] build failed:', err);
   process.exit(1);
 });

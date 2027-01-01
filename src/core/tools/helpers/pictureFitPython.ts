@@ -1,4 +1,4 @@
-import type { ToolExecutionContext } from '@/types';
+import type { ReadFileContext } from '@/core/tools/fileOperationHost';
 import type { FitStep } from '@/core/llm/imageFit';
 import { base64ToUint8Array } from '@/utils/base64';
 import { format, getI18n } from '@/i18n';
@@ -118,7 +118,7 @@ export async function fitPictureWithPython(
   path: string,
   step: FitStep,
   maxBytes: number,
-  context?: ToolExecutionContext,
+  context?: ReadFileContext,
 ): Promise<PythonFitResult> {
   let output: CommandOutput;
   try {

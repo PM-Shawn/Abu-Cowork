@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"result":{"items":[{"shareId":"share-1","conversationId":"conversation-1","path":"reports/weekly.md","expiresAt":1797462000000},{"shareId":"share-2","conversationId":"conversation-2","path":"report.pdf","expiresAt":null}]}}

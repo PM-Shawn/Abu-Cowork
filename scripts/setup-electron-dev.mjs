@@ -67,6 +67,7 @@ run(npmArgs('run', 'build:sidecar'), '构建 Agent sidecar');
 // 须排在 sidecar 构建之后：copy-resources 还要同步 sidecar/index.mjs。
 run(npmArgs('run', 'copy-resources'), '同步 src-tauri 资源副本');
 run(npmArgs('run', 'build:native-helper'), '构建电脑操控辅助程序');
+run(npmArgs('run', 'build:cloud-link'), '构建云端连接模块');
 run(npmArgs('run', 'build:sandbox-launcher'), '构建沙箱启动器');
 run(npmArgs('run', 'build:electron:renderer'), '构建 Electron 前端');
 

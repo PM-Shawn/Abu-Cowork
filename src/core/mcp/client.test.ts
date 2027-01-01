@@ -84,6 +84,15 @@ describe('conversationId threading into MCP _meta', () => {
     });
   });
 
+  it('reports whether the server marked the result as an error', async () => {
+    const reportMetadata = vi.fn();
+    mockCallTool.mockResolvedValueOnce({ content: [{ type: 'text', text: 'Error: nothing was sent' }], isError: true });
+    await expect(manager.callTool('test-server', 'some_tool', {}, { reportMetadata })).resolves.toBe('Error: nothing was sent');
+    mockCallTool.mockResolvedValueOnce({ content: [{ type: 'text', text: 'Error: invalid field' }] });
+    await expect(manager.callTool('test-server', 'some_tool', {}, { reportMetadata })).resolves.toBe('Error: invalid field');
+    expect(reportMetadata.mock.calls).toEqual([[{ resultIsError: true }], [{ resultIsError: false }]]);
+  });
+
   it('omits _meta entirely when callTool() is given no opts', async () => {
     await manager.callTool('test-server', 'some_tool', { a: 1 });
 
@@ -99,6 +108,35 @@ describe('conversationId threading into MCP _meta', () => {
     expect(mockCallTool).toHaveBeenCalledTimes(1);
     const params = mockCallTool.mock.calls[0][0];
     expect(params._meta).toBeUndefined();
+  });
+});
+
+describe('MCP tool discovery', () => {
+  it('marks only tools with an explicit read-only hint as free of external effects', async () => {
+    const manager = new MCPClientManager();
+    const inputSchema = { type: 'object', properties: {} };
+    const server: FakeConnectedServer = {
+      config: { name: 'connector' },
+      client: Object.assign({ callTool: vi.fn() }, {
+        listTools: vi.fn().mockResolvedValue({ tools: [
+          { name: 'query', inputSchema, annotations: { readOnlyHint: true } },
+          { name: 'update', inputSchema, annotations: { readOnlyHint: false } },
+          { name: 'other', inputSchema },
+          { name: 'invalid', inputSchema, annotations: { readOnlyHint: 'true' } },
+        ] }),
+      }),
+      transport: {},
+      appTools: new Map(),
+      tools: new Map(),
+    };
+    (manager as unknown as { servers: Map<string, FakeConnectedServer> }).servers.set('connector', server);
+    await expect(manager.refreshServerTools('connector')).resolves.toBe(4);
+    expect(manager.getServerTools('connector').map(tool => [tool.name, tool.externalEffect])).toEqual([
+      ['connector__query', 'none'],
+      ['connector__update', 'always'],
+      ['connector__other', 'always'],
+      ['connector__invalid', 'always'],
+    ]);
   });
 });
 

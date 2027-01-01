@@ -1,0 +1,31 @@
+vmType: vz
+arch: default
+cpus: 2
+memory: 3584MiB
+disk: 40GiB
+images:
+  - location: https://cloud.debian.org/images/cloud/bookworm/20261130-2678/debian-12-genericcloud-amd64-20261130-2678.qcow2
+    arch: x86_64
+    digest: sha512:2fc43c1c977c4e1d81aef0789b410e3d2b663aec32bc6b9340e102669b822311608aa93aa5fb9d98b585902134fb850a09e5aeaadfaf43be271d462b938c9397
+  - location: https://cloud.debian.org/images/cloud/bookworm/20261130-2678/debian-12-genericcloud-arm64-20261130-2678.qcow2
+    arch: aarch64
+    digest: sha512:6cc556b7227ef0b5f4025aef39789030d252ea919ff33e9187d6e3bb085f051a3c8fcef929bf80b8f8f8fdfe885d7c998d95326ab033e08d33e3213107c7be47
+mounts: []
+containerd:
+  system: false
+  user: false
+portForwards:
+  - guestPort: 7810
+    hostPort: 7810
+    hostIP: 0.0.0.0
+    proto: tcp
+  - guestPort: 7810
+    hostPort: 7810
+    hostIP: 0.0.0.0
+    proto: udp
+  - guestPort: 7811
+    hostPort: 7811
+    hostIP: 127.0.0.1
+    proto: tcp
+  - guestPortRange: [1, 65535]
+    ignore: true

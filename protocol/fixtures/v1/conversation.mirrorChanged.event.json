@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"event","params":{"seq":15,"type":"conversation.mirrorChanged","conversationId":"conversation-1","payload":{"conversationId":"conversation-1","receivedLines":2}}}

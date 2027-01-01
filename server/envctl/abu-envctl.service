@@ -1,0 +1,21 @@
+[Unit]
+Description=Abu task environment service
+After=local-fs.target
+
+[Service]
+Type=exec
+User=root
+Group=abu
+ExecStart=/opt/abu/bin/abu-envctl
+Delegate=yes
+UMask=0077
+RuntimeDirectory=abu abu-envctl
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+PrivateMounts=yes
+LimitNOFILE=65536
+TimeoutStopSec=150s
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

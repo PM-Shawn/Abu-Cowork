@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"inputs.decide","params":{"conversationId":"conversation-1","messageId":"message-1","seenFact":"mayHaveRun","decision":"send","newMessageId":"message-2","clientRequestId":"00000000-0000-4000-8000-000000000301"}}

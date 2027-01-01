@@ -17,13 +17,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
-export const SECRET_KEYS = {
-  provider: (id: string) => `provider:${id}`,
-  auxWebSearch: 'aux:webSearch',
-  auxImageGen: 'aux:imageGen',
-  imageGenBackend: (id: string) => `imagegen:${id}`,
-  accountCredentials: 'account:credentials:v1',
-} as const;
+export { SECRET_KEYS } from './secretKeys';
 
 export async function getSecret(key: string): Promise<string | null> {
   return await invoke<string | null>('secret_get', { key });

@@ -1,9 +1,11 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { invoke } from '@tauri-apps/api/core';
 import { Button } from '@/components/ds/button';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { failures, withProjectFailure } from '@/test/projectMigration';
 import { initLanguage } from '@/i18n';
 import { useAppStore } from '@/stores/appStore';
 import { useChatStore } from '@/stores/chatStore';
@@ -37,7 +39,14 @@ const shop: AppDefinition = {
 
 const chat = () => useChatStore.getState();
 const created = () => chat().conversations[chat().activeConversationId!];
-const pressNewTask = () => fireEvent.click(screen.getByRole('button', { name: `新任务 ${project.name}` }));
+// The saved project is already a folder the app knows, so the task starts within the press.
+const pressNewTask = () => {
+  const ipc = vi.mocked(invoke);
+  const next = ipc.mock.calls.length;
+  fireEvent.click(screen.getByRole('button', { name: `新任务 ${project.name}` }));
+  expect(created()?.projectId).toBe(project.id);
+  expect(ipc.mock.calls.slice(next)).not.toContainEqual(['project_prepare', expect.objectContaining({ register: true })]);
+};
 
 describe('「新任务」 on a project row', () => {
   beforeEach(() => {
@@ -58,9 +67,19 @@ describe('「新任务」 on a project row', () => {
     useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null, pendingAppBinding: undefined, pendingTeamId: undefined, pendingInput: null });
   });
 
+  it.each(failures)('creates conversations in both folders after a %s failure', async failure => {
+    await withProjectFailure(failure, project.workspacePath, async () => {
+      for (const workspacePath of [project.workspacePath, '/unrelated']) {
+        act(() => useProjectStore.setState({ projects: { [project.id]: { ...project, workspacePath } } }));
+        await pressNewTask();
+        expect(created()?.workspacePath).toBe(workspacePath);
+      }
+    });
+  });
+
   // The app home is not in view (a conversation or another page is), so it holds nothing ready.
-  it('inside an app, starts a conversation of that app: its binding for the mode in view, and its default team', () => {
-    pressNewTask();
+  it('inside an app, starts a conversation of that app: its binding for the mode in view, and its default team', async () => {
+    await pressNewTask();
     expect(created().projectId).toBe(project.id);
     expect(created().workspacePath).toBe(project.workspacePath);
     expect(created().appBinding).toMatchObject({ appId: shop.appId, appName: shop.name, modeId: 'listing' });
@@ -69,18 +88,18 @@ describe('「新任务」 on a project row', () => {
     expect(useSettingsStore.getState().viewMode).toBe('chat');
   });
 
-  it('inside an app, uses what the app home holds ready while it is in view: its scene, and no team once the user took it off', () => {
+  it('inside an app, uses what the app home holds ready while it is in view: its scene, and no team once the user took it off', async () => {
     const fromHome: ConversationAppBinding = { version: 2, appId: shop.appId, appVersion: '1.0.0', origin: 'created', appName: shop.name, modeId: 'service', sceneId: scene.id };
     chat().setPendingAppBinding(fromHome);
     chat().setPendingTeamId(undefined);
-    pressNewTask();
+    await pressNewTask();
     expect(created().appBinding).toEqual(fromHome);
     expect(created().teamId).toBeUndefined();
   });
 
-  it('in the general shell, starts a conversation of no app', () => {
+  it('in the general shell, starts a conversation of no app', async () => {
     useAppStore.setState({ selectedAppId: GENERAL_APP_ID });
-    pressNewTask();
+    await pressNewTask();
     expect(created().projectId).toBe(project.id);
     expect(created().appBinding).toBeUndefined();
     expect(created().teamId).toBeUndefined();

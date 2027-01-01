@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"results.applied","params":{"conversationId":"conversation-1","revision":3,"applied":[{"path":"report.md","outcome":"written","newSha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"},{"path":"old.txt","outcome":"deleted"},{"path":"notes.txt","outcome":"savedAside"}],"clientRequestId":"00000000-0000-4000-8000-000000000204"}}

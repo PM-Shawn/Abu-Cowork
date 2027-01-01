@@ -50,7 +50,7 @@ export interface ExecutionPort {
   /** Mirrors taskExecutionStore's `createExecution`. */
   createExecution(conversationId: string, loopId: string): TaskExecution;
   /** Mirrors taskExecutionStore's `cancelExecution`. */
-  cancelExecution(execId: string): void;
+  cancelExecution(execId: string, reason?: 'stoppedForHandoff'): void;
   /** Mirrors taskExecutionStore's `getExecutionByLoopId`. */
   getExecutionByLoopId(loopId: string): TaskExecution | undefined;
   /** Mirrors taskExecutionStore's `getExecutionByConversationId` (added
@@ -94,7 +94,7 @@ export function createInProcessExecutionPort(): ExecutionPort {
   return {
     createExecution: (conversationId, loopId) =>
       useTaskExecutionStore.getState().createExecution(conversationId, loopId),
-    cancelExecution: (execId) => useTaskExecutionStore.getState().cancelExecution(execId),
+    cancelExecution: (...args) => useTaskExecutionStore.getState().cancelExecution(...args),
     getExecutionByLoopId: (loopId) => useTaskExecutionStore.getState().getExecutionByLoopId(loopId),
     getExecutionByConversationId: (conversationId) => useTaskExecutionStore.getState().getExecutionByConversationId(conversationId),
     evictExecution: (execId) => useTaskExecutionStore.getState().evictExecution(execId),

@@ -227,6 +227,31 @@ describe('installSkillFromUrl', () => {
   });
 
   describe('error cases', () => {
+    it('refuses a zip that unpacks to more than the limit, before it unpacks the file that passes it', async () => {
+      const unpacked: string[] = [];
+      mockUnzipSync.mockImplementation((_bytes, options) => {
+        for (const name of ['SKILL.md', 'a.bin', 'b.bin']) {
+          if (options!.filter!({ name, size: 1, originalSize: 200 * 1024 * 1024, compression: 8 })) unpacked.push(name);
+        }
+        return { 'SKILL.md': SKILL_MD_BYTES };
+      });
+
+      await expect(installSkillFromUrl('https://example.com/skill.zip')).rejects.toMatchObject({ code: 'TARBALL_TOO_LARGE' });
+      expect(unpacked).toEqual(['SKILL.md', 'a.bin']);
+      expect(mockWriteFile).not.toHaveBeenCalled();
+    });
+
+    it('counts a file stored without compression by its size in the archive, whatever unpacked size it states', async () => {
+      const taken: boolean[] = [];
+      mockUnzipSync.mockImplementation((_bytes, options) => {
+        for (const name of ['SKILL.md', 'a.bin', 'b.bin']) taken.push(options!.filter!({ name, size: 200 * 1024 * 1024, originalSize: 0, compression: 0 }));
+        return { 'SKILL.md': SKILL_MD_BYTES };
+      });
+
+      await expect(installSkillFromUrl('https://example.com/skill.zip')).rejects.toMatchObject({ code: 'TARBALL_TOO_LARGE' });
+      expect(taken).toEqual([true, true, false]);
+    });
+
     it('throws ALREADY_EXISTS when skill exists and overwrite not set', async () => {
       mockExists.mockResolvedValue(true);
       mockUnzipSync.mockReturnValue({ 'root/SKILL.md': SKILL_MD_BYTES });

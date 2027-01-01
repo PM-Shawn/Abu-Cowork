@@ -537,14 +537,28 @@ function signalFromExtra(extra: unknown): AbortSignal | undefined {
  * through" isn't repeated (and can't silently drift) at each of the 19 call
  * sites below.
  */
-function sendWithSignal(
+async function sendWithSignal(
   transport: BrowserTransport,
   action: string,
   payload: Record<string, unknown>,
   extra: unknown,
   timeoutMs?: number
 ): Promise<BrowserTransportResponse> {
-  return transport.send(action, payload, timeoutMs, { signal: signalFromExtra(extra) });
+  return settledAction(action, await transport.send(action, payload, timeoutMs, { signal: signalFromExtra(extra) }));
+}
+
+/**
+ * The page's own verdict on an action. The page answers a wait that timed out, or an
+ * upload it rejected, with `{ success: false, message }`, and the extension and the
+ * built-in browser deliver that answer as the data of a reply that itself succeeded.
+ * `execute_js` is left alone: its data is whatever the script returned.
+ */
+function settledAction(action: string, response: BrowserTransportResponse): BrowserTransportResponse {
+  const data = response.data;
+  if (!response.success || action === 'execute_js' || typeof data !== 'object' || data === null
+    || (data as { success?: unknown }).success !== false) return response;
+  const message = (data as { message?: unknown }).message;
+  return { success: false, data, error: typeof message === 'string' ? message : 'The browser action did not complete' };
 }
 
 function formatResult(response: BrowserTransportResponse): string {
@@ -554,7 +568,13 @@ function formatResult(response: BrowserTransportResponse): string {
   if (typeof response.data === 'string') {
     return response.data;
   }
-  return JSON.stringify(response.data, null, 2);
+  // A script that returns nothing gives no value to serialize, and an MCP text block needs text.
+  return JSON.stringify(response.data, null, 2) ?? 'The action completed and returned no value.';
+}
+
+/** The tool's MCP result: a failed or refused action says so in `isError`, whatever the text says. */
+function toolResponse(response: BrowserTransportResponse) {
+  return { content: [{ type: 'text' as const, text: formatResult(response) }], ...(response.success ? {} : { isError: true }) };
 }
 
 // Locator / find-query / wait-condition parsing lives in `locators.ts` so
@@ -565,13 +585,23 @@ function formatResult(response: BrowserTransportResponse): string {
 // --- Register all tools ---
 
 export interface BrowserToolRegistrationOptions {
-  backend: 'chrome' | 'built-in';
+  backend: 'chrome' | 'built-in' | 'node';
+  evaluateQueryJs?(html: string, code: string, signal?: AbortSignal): Promise<string>;
+  reportOutcome?(outcome: { action: string; success: boolean }): void;
 }
 
 export function registerTools(
-  server: McpServer,
+  server: Pick<McpServer, 'tool'>,
   transport: BrowserTransport = chromeWsTransport,
   options: BrowserToolRegistrationOptions = { backend: 'chrome' },
+): void {
+  registerToolsForTransport(server, transport, options);
+}
+
+export function registerToolsForTransport(
+  server: Pick<McpServer, 'tool'>,
+  transport: BrowserTransport,
+  options: BrowserToolRegistrationOptions,
 ): void {
   if (options.backend === 'chrome') {
     server.tool(
@@ -604,9 +634,11 @@ export function registerTools(
       async ({ tabId }, extra) => {
         await ensureConnected(transport);
         const res = await sendWithSignal(transport, 'retain_tab', { tabId, ...ownerPayloadFromExtra(extra) }, extra);
-        return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+        return toolResponse(res);
       },
     );
+  }
+  if (options.backend === 'built-in' || options.backend === 'node') {
     server.tool(
       'close_tab',
       'Close an unused tab owned only by this task. Pages shown to or used by the user, shared with other runs, or preventing unload are retained. On requires_user_action, leave the page open; never force-close it. On closing, do not retry.',
@@ -614,7 +646,7 @@ export function registerTools(
       async ({ tabId }, extra) => {
         await ensureConnected(transport);
         const res = await sendWithSignal(transport, 'close_tab', { tabId, ...ownerPayloadFromExtra(extra) }, extra);
-        return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+        return toolResponse(res);
       },
     );
     server.tool(
@@ -626,7 +658,7 @@ export function registerTools(
         const res = await sendWithSignal(transport, 'create_tab', {
           url, ...ownerPayloadFromExtra(extra),
         }, extra);
-        return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+        return toolResponse(res);
       },
     );
     server.tool(
@@ -638,7 +670,7 @@ export function registerTools(
           ...ownerPayloadFromExtra(extra),
           createIfEmpty: false,
         }, extra);
-        return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+        return toolResponse(res);
       },
     );
   }
@@ -658,7 +690,7 @@ export function registerTools(
         ...(createIfEmpty === false ? { createIfEmpty: false } : {}),
         ...(framesForTabId !== undefined ? { framesForTabId } : {}),
       }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -679,7 +711,7 @@ export function registerTools(
       const owner = ownerPayloadFromExtra(extra);
       const frame = validateFrameId(frameId);
       const res = await sendWithSignal(transport, 'snapshot', { tabId, selector, maxChars, ...(frame ? { frameId: frame } : {}), ...owner }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -713,7 +745,7 @@ Name/label/placeholder matching takes the strictest tier that matches: exact, th
       const owner = ownerPayloadFromExtra(extra);
       const frame = validateFrameId(frameId);
       const res = await sendWithSignal(transport, 'find', { tabId, query: parsed, limit, ...(frame ? { frameId: frame } : {}), ...owner }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -734,7 +766,7 @@ Name/label/placeholder matching takes the strictest tier that matches: exact, th
       const owner = ownerPayloadFromExtra(extra);
       const frame = validateFrameId(frameId);
       const res = await sendWithSignal(transport, 'click', { tabId, locator: parsed, ...(frame ? { frameId: frame } : {}), ...owner }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -756,7 +788,7 @@ Name/label/placeholder matching takes the strictest tier that matches: exact, th
       const owner = ownerPayloadFromExtra(extra);
       const frame = validateFrameId(frameId);
       const res = await sendWithSignal(transport, 'fill', { tabId, locator: parsed, value, ...(frame ? { frameId: frame } : {}), ...owner }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -778,7 +810,7 @@ Name/label/placeholder matching takes the strictest tier that matches: exact, th
       const owner = ownerPayloadFromExtra(extra);
       const frame = validateFrameId(frameId);
       const res = await sendWithSignal(transport, 'select', { tabId, locator: parsed, value, ...(frame ? { frameId: frame } : {}), ...owner }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -826,6 +858,7 @@ A file must live somewhere Abu has been authorized to read; symbolic links are r
               + 'what names the files; without it there is nothing to upload. Ask the user to '
               + 'run this while they are at the machine.',
           }],
+          isError: true,
         };
       }
       const owner = ownerPayloadFromExtra(extra);
@@ -841,7 +874,7 @@ A file must live somewhere Abu has been authorized to read; symbolic links are r
         ...(frame ? { frameId: frame } : {}),
         ...owner,
       }, extra, 60_000);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -899,7 +932,10 @@ Any step except keyboard may add "frameId": "f3" to act inside an embedded regio
       // says nothing about a third-party region inside it, which can navigate
       // on its own without the tab's address changing.
       const result = await runBatch(deps, tabId, parsed, approvedOrigin, approvedFrameOrigins);
-      return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
+      const success = !result.stopped && !result.failedStep && result.remainingSteps === 0;
+      options.reportOutcome?.({ action: 'batch', success });
+      // A run that stopped before its last step failed, and says so the way a single action does.
+      return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }], ...(success ? {} : { isError: true }) };
     }
   );
 
@@ -919,7 +955,7 @@ CHROME EXTENSION CHANNEL: a native dialog freezes that tab so completely that no
       await ensureConnected(transport);
       const owner = ownerPayloadFromExtra(extra);
       const res = await sendWithSignal(transport, 'get_dialog', { tabId, ...owner }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -943,7 +979,7 @@ CHROME EXTENSION CHANNEL: a dialog cannot be held open there, so this instead AR
         { tabId, action, ...(promptText === undefined ? {} : { promptText }), ...owner },
         extra
       );
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -978,7 +1014,7 @@ CHROME EXTENSION CHANNEL: a dialog cannot be held open there, so this instead AR
         extra,
         timeout + 5000
       );
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -998,7 +1034,7 @@ CHROME EXTENSION CHANNEL: a dialog cannot be held open there, so this instead AR
       const owner = ownerPayloadFromExtra(extra);
       const frame = validateFrameId(frameId);
       const res = await sendWithSignal(transport, 'extract_text', { tabId, selector, ...(frame ? { frameId: frame } : {}), ...owner }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -1018,7 +1054,7 @@ CHROME EXTENSION CHANNEL: a dialog cannot be held open there, so this instead AR
       const owner = ownerPayloadFromExtra(extra);
       const frame = validateFrameId(frameId);
       const res = await sendWithSignal(transport, 'extract_table', { tabId, selector, ...(frame ? { frameId: frame } : {}), ...owner }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -1036,7 +1072,7 @@ CHROME EXTENSION CHANNEL: a dialog cannot be held open there, so this instead AR
       await ensureConnected(transport);
       const owner = ownerPayloadFromExtra(extra);
       const res = await sendWithSignal(transport, 'scroll', { tabId, direction, amount, selector, ...owner }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -1053,7 +1089,7 @@ CHROME EXTENSION CHANNEL: a dialog cannot be held open there, so this instead AR
       await ensureConnected(transport);
       const owner = ownerPayloadFromExtra(extra);
       const res = await sendWithSignal(transport, 'navigate', { tabId, url, action, ...owner }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -1070,25 +1106,47 @@ CHROME EXTENSION CHANNEL: a dialog cannot be held open there, so this instead AR
       await ensureConnected(transport);
       const owner = ownerPayloadFromExtra(extra);
       const res = await sendWithSignal(transport, 'keyboard', { tabId, key, modifiers, ...owner }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
   // 12. browser_execute_js
-  server.tool(
-    'execute_js',
-    'Execute arbitrary JavaScript in the live page. LAST RESORT: it holds the page\'s full authority, so every single run interrupts the user for its own approval — a task that reaches for it repeatedly is a task the user experiences as broken. For read-only batch DOM work (querySelectorAll, walking trees/tables, collecting text or attributes), use query_js: it runs on a detached inert DOM copy and shows no approval prompt. Before using execute_js, check the tool that already covers what you want: read the page with `snapshot`, `extract_text`, `extract_table`, or `query_js`; wait for something with `wait_for`, whose timeout reports what the page actually looks like; choose from a dropdown with `select`. To confirm an action worked — a toast, a validation error, a redirect — use `wait_for` then `extract_text`, not a live-page script. Read the error a tool returns before switching away from it: it usually names the next step.',
-    {
-      tabId: z.coerce.number().describe('Tab ID from get_tabs'),
-      code: z.string().describe('JavaScript code to execute. The last expression value is returned.'),
-    },
-    async ({ tabId, code }, extra) => {
-      await ensureConnected(transport);
-      const owner = ownerPayloadFromExtra(extra);
-      const res = await sendWithSignal(transport, 'execute_js', { tabId, code, ...owner }, extra, 60_000);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
-    }
-  );
+  const executeJsDescription = 'Execute arbitrary JavaScript in the live page. LAST RESORT: it holds the page\'s full authority, so every single run interrupts the user for its own approval — a task that reaches for it repeatedly is a task the user experiences as broken. For read-only batch DOM work (querySelectorAll, walking trees/tables, collecting text or attributes), use query_js: it runs on a detached inert DOM copy and shows no approval prompt. Before using execute_js, check the tool that already covers what you want: read the page with `snapshot`, `extract_text`, `extract_table`, or `query_js`; wait for something with `wait_for`, whose timeout reports what the page actually looks like; choose from a dropdown with `select`. To confirm an action worked — a toast, a validation error, a redirect — use `wait_for` then `extract_text`, not a live-page script. Read the error a tool returns before switching away from it: it usually names the next step.';
+  if (options.backend === 'node') {
+    server.tool(
+      'execute_js',
+      executeJsDescription,
+      {
+        tabId: z.coerce.number().describe('Tab ID from get_tabs'),
+        code: z.string().describe('JavaScript code to execute. The last expression value is returned.'),
+        frameId: z.string()
+          .regex(FRAME_HANDLE, 'frameId must be a frame handle like "f0" or "f3", from a snapshot\'s `frames` list.')
+          .optional().describe(FrameIdDescription),
+      },
+      async ({ tabId, code, frameId }, extra) => {
+        await ensureConnected(transport);
+        const owner = ownerPayloadFromExtra(extra);
+        const frame = validateFrameId(frameId);
+        const res = await sendWithSignal(transport, 'execute_js', { tabId, code, ...(frame ? { frameId: frame } : {}), ...owner }, extra, 60_000);
+        return toolResponse(res);
+      }
+    );
+  } else {
+    server.tool(
+      'execute_js',
+      executeJsDescription,
+      {
+        tabId: z.coerce.number().describe('Tab ID from get_tabs'),
+        code: z.string().describe('JavaScript code to execute. The last expression value is returned.'),
+      },
+      async ({ tabId, code }, extra) => {
+        await ensureConnected(transport);
+        const owner = ownerPayloadFromExtra(extra);
+        const res = await sendWithSignal(transport, 'execute_js', { tabId, code, ...owner }, extra, 60_000);
+        return toolResponse(res);
+      }
+    );
+  }
 
   // 13. browser_query_js
   server.tool(
@@ -1109,7 +1167,9 @@ CHROME EXTENSION CHANNEL: a dialog cannot be held open there, so this instead AR
       if (typeof htmlResponse.data !== 'string') {
         throw new Error('Browser transport returned invalid HTML for query_js');
       }
-      const text = await evaluateQueryJsOnHtml(htmlResponse.data, code);
+      const text = options.evaluateQueryJs
+        ? await options.evaluateQueryJs(htmlResponse.data, code, signalFromExtra(extra))
+        : await evaluateQueryJsOnHtml(htmlResponse.data, code);
       return { content: [{ type: 'text' as const, text }] };
     }
   );
@@ -1134,7 +1194,7 @@ CHROME EXTENSION CHANNEL: a dialog cannot be held open there, so this instead AR
           }]
         };
       }
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -1159,7 +1219,7 @@ CHROME EXTENSION CHANNEL: a dialog cannot be held open there, so this instead AR
           }]
         };
       }
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -1229,7 +1289,7 @@ If the click produced no download inside the wait, the result says exactly that 
         // The transport must outlive the wait it is carrying, or a legitimate
         // 30s download would be reported as a dead browser.
       }, extra, waitMs + 15_000);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -1241,7 +1301,7 @@ If the click produced no download inside the wait, the result says exactly that 
       await ensureConnected(transport);
       const owner = ownerPayloadFromExtra(extra);
       const res = await sendWithSignal(transport, 'get_downloads', owner, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -1256,7 +1316,7 @@ If the click produced no download inside the wait, the result says exactly that 
       await ensureConnected(transport);
       const owner = ownerPayloadFromExtra(extra);
       const res = await sendWithSignal(transport, 'start_recording', { tabId, ...owner }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 
@@ -1271,7 +1331,7 @@ If the click produced no download inside the wait, the result says exactly that 
       await ensureConnected(transport);
       const owner = ownerPayloadFromExtra(extra);
       const res = await sendWithSignal(transport, 'stop_recording', { tabId, ...owner }, extra);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      return toolResponse(res);
     }
   );
 }

@@ -168,12 +168,13 @@ function createScriptBlock(stepId: string, toolName: string, toolInput: Record<s
   return null;
 }
 
-function createResultBlock(stepId: string, result: string, toolName: string, locale: string = 'zh'): DetailBlock {
+function createResultBlock(stepId: string, result: string, toolName: string, locale: string = 'zh', reportedSuccess = false): DetailBlock {
   const isZh = locale.startsWith('zh');
   const maxLength = 1000;
   const isTruncated = result.length > maxLength;
-  // Detect real tool errors using shared utility (prefix match, not full-text search)
-  const isError = isToolResultError(result);
+  // A tool that stated its success is taken at its word; otherwise detect real tool
+  // errors using shared utility (prefix match, not full-text search)
+  const isError = !reportedSuccess && isToolResultError(result);
 
   // Check if result is structured JSON (for web_search, MCP tools, etc.)
   let parsedItems: DetailBlock['parsedItems'];
@@ -227,6 +228,8 @@ function createResultBlock(stepId: string, result: string, toolName: string, loc
 // --- Event Router Class ---
 
 export interface EventRouterDeps {
+  /** Prepare display data before deriving labels, summaries and previews. */
+  prepareDisplay?: <T>(value: T) => T;
   /** Step-mutation surface for the execution this router is driving.
    *
    *  Typed as `ExecutionPort` (see `./ports/executionPort.ts`), not the raw
@@ -265,6 +268,16 @@ export class EventRouter {
   constructor(deps: EventRouterDeps, locale: string) {
     this.deps = deps;
     this.locale = locale;
+  }
+
+  private display<T>(value: T): T {
+    return this.deps.prepareDisplay ? this.deps.prepareDisplay(value) : value;
+  }
+
+  private displayStep(step: StepStartPayload): StepStartPayload {
+    if (!this.deps.prepareDisplay) return step;
+    const { toolInput, skillName, batchTask, mcpServer } = step;
+    return { ...step, ...this.display({ toolInput, skillName, batchTask, mcpServer }) };
   }
 
   private releaseRichResultOwner(ownerKey: string): void {
@@ -383,7 +396,8 @@ export class EventRouter {
   }
 
   private handleStepStart(event: Extract<AgentEvent, { type: 'step-start' }>) {
-    const { loopId, step } = event;
+    const { loopId } = event;
+    const step = this.displayStep(event.step);
     const execution = this.deps.executionStore.getExecutionByLoopId(loopId);
     if (!execution) return;
 
@@ -421,7 +435,8 @@ export class EventRouter {
   }
 
   private handleStepEnd(event: Extract<AgentEvent, { type: 'step-end' }>) {
-    const { loopId, stepId, result, resultContent } = event;
+    const { loopId, stepId } = event;
+    const { result, resultContent } = this.display({ result: event.result, resultContent: event.resultContent });
     const execution = this.deps.executionStore.getExecutionByLoopId(loopId);
     if (!execution) return;
 
@@ -483,7 +498,7 @@ export class EventRouter {
           });
         }
       }
-      const resultBlock = createResultBlock(stepId, result, step.toolName, this.locale);
+      const resultBlock = createResultBlock(stepId, result, step.toolName, this.locale, event.reportedSuccess === true);
       this.deps.executionStore.addDetailBlock(execution.id, stepId, resultBlock);
     }
 
@@ -516,7 +531,8 @@ export class EventRouter {
   }
 
   private handleStepError(event: Extract<AgentEvent, { type: 'step-error' }>) {
-    const { loopId, stepId, error } = event;
+    const { loopId, stepId } = event;
+    const error = this.display(event.error);
     const execution = this.deps.executionStore.getExecutionByLoopId(loopId);
     if (!execution) return;
 
@@ -546,7 +562,11 @@ export class EventRouter {
         id: step.toolCallId,
         name: step.toolName,
         input: step.toolInput,
-        result: `Error: ${error}`,
+        // A failure the tool stated reaches the model marked as an error, in its "Error:" form
+        // written once. Every other failure keeps the form it always had.
+        ...(event.reportedFailure
+          ? { result: isToolResultError(error) ? error : `Error: ${error}`, isError: true }
+          : { result: `Error: ${error}` }),
       });
     }
   }
@@ -563,7 +583,8 @@ export class EventRouter {
     const { loopId } = event;
     const execution = this.deps.executionStore.getExecutionByLoopId(loopId);
     if (execution) {
-      this.deps.executionStore.completeExecution(execution.id);
+      if (event.reason === 'stoppedForHandoff') this.deps.executionStore.cancelExecution(execution.id, event.reason);
+      else this.deps.executionStore.completeExecution(execution.id);
     }
   }
 
@@ -571,7 +592,7 @@ export class EventRouter {
     const { loopId, error } = event;
     const execution = this.deps.executionStore.getExecutionByLoopId(loopId);
     if (execution) {
-      this.deps.executionStore.errorExecution(execution.id, error);
+      this.deps.executionStore.errorExecution(execution.id, this.display(error));
     }
   }
 
@@ -589,11 +610,13 @@ export class EventRouter {
    * Add a child step to a delegate parent step (for subagent tool visualization)
    * Returns the child step ID
    */
-  addChildStepToDelegate(loopId: string, parentStepId: string, payload: StepStartPayload): string | null {
+  addChildStepToDelegate(loopId: string, parentStepId: string, payload: StepStartPayload, persistentId?: string): string | null {
     const execution = this.deps.executionStore.getExecutionByLoopId(loopId);
     if (!execution) return null;
 
-    const childId = generateId();
+    const childId = persistentId ?? generateId();
+    if (persistentId && execution.steps.find(step => step.id === parentStepId)?.childSteps?.some(step => step.id === persistentId)) return persistentId;
+    payload = this.displayStep(payload);
     const { label, detail } = getToolLabel(payload.toolName, payload.toolInput, this.locale);
 
     const childStep: ExecutionStep = {
@@ -637,6 +660,8 @@ export class EventRouter {
     const execution = this.deps.executionStore.getExecutionByLoopId(loopId);
     if (!execution) return;
 
+    result = this.display(result);
+    if (resultContent) resultContent = this.display(resultContent);
     const childStep = execution.steps
       .find((s) => s.id === parentStepId)
       ?.childSteps?.find((s) => s.id === childStepId);
@@ -699,6 +724,7 @@ export class EventRouter {
     if (!execution) return null;
 
     const stepId = generateId();
+    payload = this.displayStep(payload);
     const { label, detail } = getToolLabel(payload.toolName, payload.toolInput, this.locale);
 
     // Auto-detect source from tool name if not provided

@@ -59,7 +59,8 @@ export async function planToolFiles(
       : inputPath;
     if (!isLocalFilePath(expanded) && workspacePath) expanded = joinPath(workspacePath, expanded);
     const path = normalizeLexicalPath(expanded);
-    targets.push(Object.freeze({ inputPath, path, purpose, followFinalSymlink }));
+    targets.push(Object.freeze({ inputPath, path, purpose, followFinalSymlink,
+      ...(name === TOOL_NAMES.READ_FILE && context?.remoteDeviceRead && { remoteDeviceRead: true as const }) }));
     return path;
   }
 

@@ -49,10 +49,11 @@ import { sendRequest } from '../rpcClient';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { getCurrentAgentRunContext } from '../agentRunContext';
 import { sidecarRuntimeErrorType, traceSidecarRuntimeEvent } from '../runtimeTrace';
+import { currentRuntimeHost } from '../runtimeHostContext';
 
 export function snapshotBeforeAiEdit(
   path: string,
-  opts: { loopId?: string; conversationId?: string; knownContent?: string },
+  opts: { loopId?: string; conversationId?: string; knownContent?: string; files?: ToolFileAccess },
 ): Promise<void> {
   return requestBeforeAiEdit(path, opts);
 }
@@ -67,6 +68,12 @@ export function captureTurnFileBefore(path: string, _loopId: string | undefined,
 }
 
 async function requestBeforeAiEdit(path: string, opts: Record<string, unknown>): Promise<void> {
+  const host = currentRuntimeHost();
+  if (host) {
+    const runId = host.runId;
+    await sendRequest('snapshot.beforeAiEdit', { runId, path, opts });
+    return;
+  }
   const { runId } = getCurrentAgentRunContext();
   try {
     await sendRequest('snapshot.beforeAiEdit', { runId, path, opts });

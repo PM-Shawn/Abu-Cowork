@@ -2,24 +2,63 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const sharp = require('sharp');
 const { createMediaJobHost } = require('./mediaJobHost.cjs');
-const { imageEditCapabilities, imageEditRequestSchema, imageEditSubmissionSchema, imageLayerSvg } = require('./generated/mediaRuntime.cjs');
+const {
+  buildImageEditRequest, imageEditCapabilities, imageEditFileName, imageEditPrompt, imageEditRequestSchema, imageEditSubmissionSchema,
+  imageLayerSvg, MAX_IMAGE_EDIT_PROMPT_CHARS,
+} = require('./generated/mediaRuntime.cjs');
 const { MAX_SOURCE_PIXELS, MAX_SOURCE_BYTES } = require('./mediaCaptureStore.cjs');
 const { writeImageAtomically } = require('./imageSaveHost.cjs');
 const MAX_RESPONSE_BYTES = 70 * 1024 * 1024;
 const MAX_EDIT_DATA_BYTES = 4 * 1024 * 1024;
 
-function editPrompt(request, hasReference, referenceSelection = false) {
-  return [request.prompt,
-    ...request.comments.flatMap((comment, index) => comment.text.trim()
-      ? [`Comment ${index + 1} at (${comment.point.x}, ${comment.point.y}) in normalized source coordinates: ${comment.text}`] : []),
-    'Apply the requested edit to the first image. Annotation marks only describe edit instructions; exclude them from the finished image.',
-    ...(hasReference ? ['The second image is an annotated reference of the first image. Use it to understand the requested changes.'] : []),
-    ...(referenceSelection ? ['The blue highlighted area in the second image selects where to apply the edit. Preserve the rest of the first image. Remove the blue selection tint and all annotation marks from the finished image.'] : []),
-  ].join('\n');
+/** An edit the person submits and what the chosen image service can do, once both are checked. */
+function checkSubmission(input, backend) {
+  if (Buffer.byteLength(JSON.stringify(input), 'utf8') > MAX_EDIT_DATA_BYTES) throw new Error('Image editing data exceeds the supported memory budget');
+  const submission = imageEditSubmissionSchema.parse(input);
+  if (!backend || typeof backend.id !== 'string' || typeof backend.apiKey !== 'string' || !backend.apiKey.trim()) throw new Error('Image service credentials are unavailable');
+  if (!/^[\x21-\x7e]+$/.test(backend.apiKey)) throw new Error('Image service credentials contain unsupported characters');
+  const capability = imageEditCapabilities(backend);
+  if (!capability.whole || !backend.apiKey) throw new Error('Image editing requires a configured supported service');
+  if ((submission.comments.length && !capability.comments) || (submission.markup.length && !capability.markup)) throw new Error('The image service does not support these editing instructions');
+  const { source } = submission;
+  if (source.kind !== 'source' || submission.sourceCaptureId !== source.fileRef.captureId || submission.sourceDigest !== source.fileRef.contentDigest) throw new Error('Image source does not match its capture');
+  return { submission, capability };
+}
+
+/** The pictures an edit adds to its source image: the marks or the annotated reference, and the selection. */
+async function renderLayers(submission, source, backend, capability) {
+  const { width, height } = source.attachment;
+  if (source.bytes.length > capability.maxBytes) throw new Error('Image attachment exceeds the service limit');
+  if (width * height > capability.maxPixels) throw new Error('Image dimensions exceed the service limit');
+  if (backend.vendor === 'volcengine' && (width <= 14 || height <= 14 || width / height < 1 / 16 || width / height > 16)) {
+    throw new Error('Image dimensions are outside the service limits');
+  }
+  const base = { ...submission, source: source.attachment };
+  const byReference = capability.markupTransport === 'reference';
+  let mask;
+  if (submission.region.length > 0) {
+    const bytes = await sharp(Buffer.from(imageLayerSvg(base, 'mask'))).png().toBuffer();
+    const stats = await sharp(bytes).ensureAlpha().stats();
+    if (stats.channels[3].min < 255) mask = bytes;
+  }
+  if (mask && !capability.region) throw new Error('The image service does not support these editing instructions');
+  const hasMarks = submission.markup.length > 0 || submission.comments.length > 0 || (Boolean(mask) && byReference);
+  const useReference = hasMarks && (Boolean(mask) || byReference);
+  if (imageEditPrompt(submission, useReference, byReference && Boolean(mask)).length > MAX_IMAGE_EDIT_PROMPT_CHARS) throw new Error('Image instructions exceed the service limit');
+  const layers = [];
+  if (hasMarks) {
+    const overlay = await sharp(Buffer.from(imageLayerSvg(base, byReference ? 'reference' : 'markup'))).png().toBuffer();
+    layers.push(useReference
+      ? { kind: 'reference', bytes: await sharp(source.bytes).composite([{ input: overlay }]).png().toBuffer() }
+      : { kind: 'markup', bytes: overlay });
+  }
+  if (mask) layers.push({ kind: 'mask', bytes: mask });
+  for (const layer of layers) if (layer.bytes.length > capability.maxBytes) throw new Error('Image attachment exceeds the service limit');
+  return layers;
 }
 
 async function readImageResponse(response) {
@@ -88,35 +127,19 @@ function createImageEditHost({ root, scope, captures, assertConversation, assert
     if (!backend) throw new Error('Image service must be selected again');
     const capability = imageEditCapabilities(backend);
     if (!capability.whole || capability.profileVersion !== request.capabilityVersion) throw new Error('Image editing is unavailable for this service');
-    const seedream = backend.vendor === 'volcengine';
-    const attachments = [];
+    const images = {};
     for (const attachment of request.attachmentRefs) {
-      if (seedream && attachment.kind === 'mask') continue;
+      if (backend.vendor === 'volcengine' && attachment.kind === 'mask') continue;
       const read = await captures.read(request.conversationId, attachment.fileRef);
       if (read.bytes.length > capability.maxBytes) throw new Error('Image attachment exceeds the service limit');
-      attachments.push({ kind: attachment.kind, image_url: `data:image/png;base64,${read.bytes.toString('base64')}` });
+      images[attachment.kind] = `data:image/png;base64,${read.bytes.toString('base64')}`;
     }
-    const source = attachments.find(item => item.kind === 'source');
-    const reference = attachments.find(item => item.kind === 'reference');
-    const mask = attachments.find(item => item.kind === 'mask');
-    const markup = attachments.find(item => item.kind === 'markup');
-    const prompt = editPrompt(request, Boolean(reference), seedream && request.attachmentRefs.some(attachment => attachment.kind === 'mask'));
-    if (prompt.length > 32000) throw new Error('Image instructions exceed the service limit');
+    const { url, body } = buildImageEditRequest(backend, request, images);
     assertConversation(request.conversationId);
-    const body = seedream ? {
-      model: backend.model, prompt, image: [source, ...(reference ? [reference] : [])].map(item => item.image_url),
-      output_format: 'png', response_format: 'b64_json', size: '2K',
-      ...(backend.model.includes('-lite') ? { sequential_image_generation: 'disabled' } : {}),
-    } : {
-      model: backend.model, prompt, images: [source, ...(reference ? [reference] : [])].map(item => ({ image_url: item.image_url })),
-      n: 1, output_format: 'png', size: 'auto',
-      ...(mask ? { mask: { image_url: mask.image_url } } : {}),
-      ...(markup ? { markup: { image_url: markup.image_url } } : {}),
-    };
     const unknown = error => { error.submissionUnknown = true; throw error; };
     const reservation = assertCapacity?.reserve(request.conversationId, MAX_RESPONSE_BYTES + MAX_SOURCE_BYTES);
     try {
-    const response = await fetch(seedream ? backend.baseUrl : 'https://api.openai.com/v1/images/edits', {
+    const response = await fetch(url, {
       method: 'POST', redirect: 'error', headers: { Authorization: `Bearer ${backend.apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(body), signal: AbortSignal.any([progress.signal, AbortSignal.timeout(10 * 60 * 1000)]),
     }).then(value => value, unknown);
@@ -138,15 +161,86 @@ function createImageEditHost({ root, scope, captures, assertConversation, assert
     } finally { reservation?.release(); }
   }
 
-  async function prepare(input, backend) {
-      if (Buffer.byteLength(JSON.stringify(input), 'utf8') > MAX_EDIT_DATA_BYTES) throw new Error('Image editing data exceeds the supported memory budget');
-      input = imageEditSubmissionSchema.parse(input);
-      if (!backend || typeof backend.id !== 'string' || typeof backend.apiKey !== 'string' || !backend.apiKey.trim()) throw new Error('Image service credentials are unavailable');
-      if (!/^[\x21-\x7e]+$/.test(backend.apiKey)) throw new Error('Image service credentials contain unsupported characters');
-      const capability = imageEditCapabilities(backend);
-      if (!capability.whole || !backend.apiKey) throw new Error('Image editing requires a configured supported service');
-      if ((input.comments.length && !capability.comments) || (input.markup.length && !capability.markup)) throw new Error('The image service does not support these editing instructions');
-      if (input.source.kind !== 'source' || input.sourceCaptureId !== input.source.fileRef.captureId || input.sourceDigest !== input.source.fileRef.contentDigest) throw new Error('Image source does not match its capture');
+  function requestOf(input, source, attachmentRefs, backend, capability) {
+    return imageEditRequestSchema.parse({
+      schemaVersion: 1, id: input.id, scope, conversationId: input.conversationId, messageId: input.messageId,
+      sourceArtifactId: input.sourceArtifactId, sourceCaptureId: source.attachment.fileRef.captureId,
+      sourceDigest: source.attachment.fileRef.contentDigest, prompt: input.prompt, comments: input.comments,
+      markup: input.markup, region: input.region, attachmentRefs,
+      backendId: backend.id, capabilityVersion: capability.profileVersion,
+    });
+  }
+
+  /**
+   * The edit of a message for a cloud task. Its pictures are written into `directory`, where they
+   * wait for their upload, also over a restart; the server sends the edit, so this computer keeps
+   * no job of it.
+   */
+  async function prepareCloud(draft, backend, directory) {
+    const { submission, capability } = checkSubmission(draft, backend);
+    const { conversationId } = submission;
+    const source = await captures.read(conversationId, submission.source.fileRef);
+    const layers = await renderLayers(submission, source, backend, capability);
+    const pictures = [{ kind: 'source', bytes: source.bytes }, ...layers];
+    assertConversation(conversationId);
+    assertCapacity?.(conversationId, pictures.reduce((total, { bytes }) => total + bytes.length, 0));
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    if (fs.realpathSync(directory) !== path.resolve(directory)) throw new Error('Image edit directory changed');
+    const { width, height } = source.attachment;
+    let written = false;
+    try {
+      const attachments = pictures.map(({ kind, bytes }) => {
+        const originalPath = path.join(directory, imageEditFileName(kind));
+        writeImageAtomically(originalPath, bytes);
+        return {
+          kind, mimeType: 'image/png', width, height, byteLength: bytes.length,
+          fileRef: {
+            originalPath, contentDigest: createHash('sha256').update(bytes).digest('hex'),
+            ...(kind === 'source' ? { captureId: source.attachment.fileRef.captureId } : {}),
+          },
+        };
+      });
+      const request = requestOf(submission, source, attachments, backend, capability);
+      written = true;
+      return { request, files: attachments.map(({ fileRef }) => fileRef.originalPath) };
+    } finally {
+      if (!written) fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Prepares the edit `cloud`, made for a cloud task, to be carried out here: a request with an id
+   * of its own and the same instructions. `readPicture` reads one of its pictures, which stay as they are.
+   */
+  async function adoptCloud(cloud, backend, readPicture) {
+    const { conversationId } = cloud;
+    const capability = imageEditCapabilities(backend);
+    if (!backend?.apiKey || !capability.whole || backend.id !== cloud.backendId || capability.profileVersion !== cloud.capabilityVersion) {
+      throw new Error('The image service this edit was made for is not available on this computer');
+    }
+    const attachments = [];
+    let prepared = false;
+    try {
+      for (const { kind, width, height, fileRef } of cloud.attachmentRefs) {
+        const bytes = await readPicture(fileRef);
+        if (createHash('sha256').update(bytes).digest('hex') !== fileRef.contentDigest) throw new Error(`The ${kind} image of this edit has changed`);
+        attachments.push(captures.store(conversationId, fileRef.originalPath, kind, bytes, width, height));
+      }
+      const source = attachments.find(({ kind }) => kind === 'source');
+      const request = requestOf({ ...cloud, id: randomUUID() }, { attachment: source }, attachments, backend, capability);
+      assertConversation(conversationId);
+      const record = jobs.prepare(request);
+      prepared = true;
+      backends.set(requestKey(request), { ...backend });
+      for (const attachment of attachments) captures.retain(conversationId, attachment.fileRef);
+      return record;
+    } finally {
+      if (!prepared) for (const attachment of attachments) captures.release(conversationId, attachment.fileRef);
+    }
+  }
+
+  async function prepare(draft, backend) {
+      const { submission: input, capability } = checkSubmission(draft, backend);
       const existing = jobs.find(input.conversationId, input.id);
       if (existing) {
         const request = existing.request;
@@ -162,41 +256,15 @@ function createImageEditHost({ root, scope, captures, assertConversation, assert
         return existing;
       }
       const source = await captures.read(input.conversationId, input.source.fileRef);
-      if (source.bytes.length > capability.maxBytes) throw new Error('Image attachment exceeds the service limit');
-      const base = { ...input, source: source.attachment };
+      const layers = await renderLayers(input, source, backend, capability);
       const attachments = [source.attachment];
       const { width, height } = source.attachment;
-      if (width * height > capability.maxPixels) throw new Error('Image dimensions exceed the service limit');
-      if (backend.vendor === 'volcengine' && (width <= 14 || height <= 14 || width / height < 1 / 16 || width / height > 16)) {
-        throw new Error('Image dimensions are outside the service limits');
-      }
       let prepared = false;
       try {
-      let mask;
-      if (input.region.length > 0) {
-        const bytes = await sharp(Buffer.from(imageLayerSvg(base, 'mask'))).png().toBuffer();
-        const stats = await sharp(bytes).ensureAlpha().stats();
-        if (stats.channels[3].min < 255) mask = bytes;
+      for (const { kind, bytes } of layers) {
+        attachments.push(captures.store(input.conversationId, input.source.fileRef.originalPath, kind, bytes, width, height));
       }
-      if (mask && !capability.region) throw new Error('The image service does not support these editing instructions');
-      const hasMarks = input.markup.length > 0 || input.comments.length > 0
-        || (Boolean(mask) && capability.markupTransport === 'reference');
-      if (editPrompt(input, hasMarks && Boolean(mask || capability.markupTransport === 'reference'), capability.markupTransport === 'reference' && Boolean(mask)).length > 32000) throw new Error('Image instructions exceed the service limit');
-      if (hasMarks) {
-        const overlay = await sharp(Buffer.from(imageLayerSvg(base, capability.markupTransport === 'reference' ? 'reference' : 'markup'))).png().toBuffer();
-        const useReference = mask || capability.markupTransport === 'reference';
-        const bytes = useReference ? await sharp(source.bytes).composite([{ input: overlay }]).png().toBuffer() : overlay;
-        attachments.push(captures.store(input.conversationId, input.source.fileRef.originalPath, useReference ? 'reference' : 'markup', bytes, width, height));
-      }
-      if (mask) attachments.push(captures.store(input.conversationId, input.source.fileRef.originalPath, 'mask', mask, width, height));
-      for (const attachment of attachments) if (attachment.byteLength > capability.maxBytes) throw new Error('Image attachment exceeds the service limit');
-      const request = imageEditRequestSchema.parse({
-        schemaVersion: 1, id: input.id, scope, conversationId: input.conversationId, messageId: input.messageId,
-        sourceArtifactId: input.sourceArtifactId, sourceCaptureId: source.attachment.fileRef.captureId,
-        sourceDigest: source.attachment.fileRef.contentDigest, prompt: input.prompt, comments: input.comments,
-        markup: input.markup, region: input.region, attachmentRefs: attachments,
-        backendId: backend.id, capabilityVersion: capability.profileVersion,
-      });
+      const request = requestOf(input, source, attachments, backend, capability);
       assertConversation(input.conversationId);
       backends.set(requestKey(request), { ...backend });
       const record = jobs.prepare(request);
@@ -210,6 +278,8 @@ function createImageEditHost({ root, scope, captures, assertConversation, assert
 
   return {
     jobs,
+    prepareCloud,
+    adoptCloud,
     discardPrepared(conversationId, requestId) {
       jobs.discardPrepared(conversationId, requestId);
       backends.delete(requestKey({ conversationId, id: requestId }));

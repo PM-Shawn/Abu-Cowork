@@ -6,6 +6,13 @@ import { installWindowMaterial } from './styles/windowMaterial'
 import { followPageLanguage } from './i18n/pageLanguage'
 import App from './App.tsx'
 import { initializeAccountProtocol } from './core/account/runtime'
+import { installDesktopGoalPorts } from '@/core/goal/desktopPorts'
+import { installDesktopRunPorts } from '@/core/ports/desktopPorts'
+import { installSchedulerDesktopPorts } from '@/core/scheduler/desktopPorts'
+import { installDesktopTriggerPorts } from '@/core/trigger/desktopPorts'
+import { ensureHandlersRegistered } from './core/agent/agentLoopRunner'
+import { startProjectMigration } from './core/memdir/projectStartup'
+import { hasElectronRawBodyInvoke } from './utils/electronHost'
 
 // Dev-only: registers window.__abuLangfuseSpike() for the Phase A transport test.
 if (import.meta.env.DEV) void import('./core/observability/langfuse')
@@ -15,6 +22,10 @@ installAppearanceAttributes()
 installWindowMaterial()
 // <html lang> carries the interface language before React renders, and follows the setting.
 followPageLanguage()
+installDesktopGoalPorts()
+installDesktopRunPorts()
+installSchedulerDesktopPorts()
+installDesktopTriggerPorts()
 
 // Developer design preview (Cmd/Ctrl+Option/Alt+Shift+D). Compiled out unless the
 // renderer was built with VITE_ABU_DESIGN_PREVIEW=1, which only electron:dev does.
@@ -22,6 +33,11 @@ if (import.meta.env.VITE_ABU_DESIGN_PREVIEW === '1') {
   void import('./components/design-preview/installDesignPreview').then((m) => { m.installDesignPreview(); });
 }
 
+if (hasElectronRawBodyInvoke()) {
+  // A subagent can request project memory before the first main loop.
+  ensureHandlersRegistered()
+  void startProjectMigration()
+}
 void initializeAccountProtocol()
 
 // Overlay scrollbar: show the thumb only while an element is actively scrolling,

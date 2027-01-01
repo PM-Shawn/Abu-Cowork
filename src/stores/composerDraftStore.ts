@@ -14,6 +14,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type { ImageAttachment } from '@/types';
 import type { ChatReference } from '@/types/chatReference';
+import type { LocalOffer } from '@/core/cloud/operations';
 import type { EnterpriseMode } from '@/core/enterprise/types';
 import { useImageEditStore } from './imageEditStore';
 import { useToastStore } from './toastStore';
@@ -59,6 +60,8 @@ export interface ComposerDraft {
   references: ChatReference[];
   selectedSkill: ComposerSuggestion | null;
   selectedAgent: ComposerSuggestion | null;
+  /** The message that waits on this computer and is being edited here. The main process keeps it, files included. */
+  editing?: LocalOffer;
 }
 
 export interface ComposerDraftResource {
@@ -92,6 +95,8 @@ export type ComposerDraftScope =
 const sessionDrafts = new Map<string, ComposerDraft>();
 const draftSubscribers = new Map<string, Set<() => void>>();
 const runtimeSubscribers = new Map<string, Set<() => void>>();
+type DraftWriteListener = (key: string, draft: ComposerDraft, previous: ComposerDraft | undefined) => void;
+const writeListeners = new Set<DraftWriteListener>();
 const draftRuntimeStates = new Map<string, ComposerDraftRuntimeState>();
 const resourceDisposers = new Set<(resource: ComposerDraftResource) => void>();
 // Deleting an active conversation and switching the composer happen in the
@@ -170,7 +175,8 @@ function hasSessionContent(draft: ComposerDraft): boolean {
     || draft.files.length > 0
     || draft.references.length > 0
     || draft.selectedSkill !== null
-    || draft.selectedAgent !== null;
+    || draft.selectedAgent !== null
+    || draft.editing !== undefined;
 }
 
 function pruneOldest(
@@ -289,6 +295,16 @@ export function subscribeComposerDraft(key: string, listener: () => void): () =>
   return subscribeKeyed(draftSubscribers, key, listener);
 }
 
+/** Hears of every write of a draft, each change while the user types included. */
+export function subscribeComposerDraftWrites(listener: DraftWriteListener): () => void {
+  writeListeners.add(listener);
+  return () => { writeListeners.delete(listener); };
+}
+
+function written(key: string, draft: ComposerDraft, previous: ComposerDraft | undefined): void {
+  for (const listener of writeListeners) listener(key, draft, previous);
+}
+
 export function subscribeComposerDraftRuntime(key: string, listener: () => void): () => void {
   return subscribeKeyed(runtimeSubscribers, key, listener);
 }
@@ -370,9 +386,11 @@ export function writeComposerDraft(key: string, draft: ComposerDraft): void {
     disposeComposerDraftResources(draft);
     return;
   }
+  const previous = sessionDrafts.get(key);
   if (hasSessionContent(draft)) sessionDrafts.set(key, cloneDraft(draft));
   else sessionDrafts.delete(key);
   useComposerDraftStore.getState().setText(key, draft.text);
+  written(key, draft, previous);
   notifyDraftSubscribers(key);
 }
 
@@ -382,8 +400,10 @@ export function writeSessionComposerDraft(key: string, draft: ComposerDraft): vo
     disposeComposerDraftResources(draft);
     return;
   }
+  const previous = sessionDrafts.get(key);
   // An empty live draft must also take precedence over older persisted text.
   sessionDrafts.set(key, cloneDraft(draft));
+  written(key, draft, previous);
 }
 
 export function updateComposerDraft(
@@ -391,6 +411,11 @@ export function updateComposerDraft(
   update: (draft: ComposerDraft) => ComposerDraft,
 ): void {
   writeComposerDraft(key, update(readComposerDraft(key)));
+}
+
+/** The draft without the message it edits, which waits in its conversation again. */
+export function leaveEditedMessage(draft: ComposerDraft): ComposerDraft {
+  return draft.editing ? emptyDraft() : draft;
 }
 
 /** Append a line to the draft (newline-joined, like ChatInput's mergeComposerAppend). */
@@ -403,6 +428,17 @@ export function writePersistedComposerText(key: string, text: string): void {
   if (discardedDraftKeys.has(key)) return;
   useComposerDraftStore.getState().setText(key, text);
 }
+
+/** Saves the text of every draft at once, before the application leaves. */
+export function persistComposerDrafts(): void {
+  const { drafts, setText } = useComposerDraftStore.getState();
+  for (const [key, { text }] of sessionDrafts) {
+    if (text !== (drafts[key]?.text ?? '')) setText(key, text);
+  }
+}
+
+/** The message fields that hold a message which waits on this computer. */
+export const editedDraftKeys = (): string[] => [...sessionDrafts].flatMap(([key, { editing }]) => (editing ? [key] : []));
 
 export function clearComposerDraft(
   key: string,

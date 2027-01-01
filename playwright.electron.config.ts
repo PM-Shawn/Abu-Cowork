@@ -17,7 +17,15 @@ export default defineConfig({
   // Playwright's default testMatch (`**/*.@(spec|test).*`) would otherwise
   // load — and thereby execute — during collection.
   testMatch: '**/*.spec.ts',
-  testIgnore: process.env.ABU_BUILD_TARGET === 'enterprise' ? [] : ['**/app-enterprise.spec.ts'],
+  projects: [
+    {
+      name: 'electron',
+      testIgnore: ['cloud/**', ...(process.env.ABU_BUILD_TARGET === 'enterprise' ? [] : ['**/app-enterprise.spec.ts'])],
+    },
+    // The specs that run a real server (`abu` daemon on the local Docker, tests/e2e/cloud/cloudHelpers.ts).
+    // `npm run test:e2e:cloud` runs them on a computer with Docker; the e2e-electron CI runners have none.
+    { name: 'cloud', testDir: './tests/e2e/cloud' },
+  ],
   fullyParallel: false,
   forbidOnly: !!process.env.CI,
   retries: 0,

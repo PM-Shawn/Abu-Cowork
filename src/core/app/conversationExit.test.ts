@@ -4,7 +4,11 @@ import { exists, readTextFile } from '@tauri-apps/plugin-fs';
 import { prepareConversationExit } from '@/core/app/conversationExit';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { acknowledgeConversationPersistence, getConversationPersistenceRevision, useChatStore, waitForConversationPersistence } from '@/stores/chatStore';
+import { clearAllComposerDrafts, getComposerDraftKey, useComposerDraftStore, writeSessionComposerDraft } from '@/stores/composerDraftStore';
+import type { LocalOffer } from '@/core/cloud/operations';
 import { loadMessages, updateIndexEntry } from '@/core/session/conversationStorage';
+import { LINE, uuid } from '@/test/cloudOperations';
+import { operationDesk } from '@/test/operationDesk';
 
 describe('conversation exit', () => {
   beforeEach(() => {
@@ -21,6 +25,38 @@ describe('conversation exit', () => {
     await expect(runAgentLoopDispatched('exit-conversation', 'request')).rejects.toThrow('application exit');
     cancel();
     release();
+  });
+
+  it('saves the last words typed in a message field', async () => {
+    const key = getComposerDraftKey('exit-draft');
+    writeSessionComposerDraft(key, { text: 'Half a thought', images: [], files: [], references: [], selectedSkill: null, selectedAgent: null });
+    expect(useComposerDraftStore.getState().drafts[key]).toBeUndefined();
+    const release = await prepareConversationExit(() => {});
+    release();
+    expect(useComposerDraftStore.getState().drafts[key].text).toBe('Half a thought');
+    clearAllComposerDrafts();
+  });
+
+  it('saves a message that is edited in a message field, and again when the first try failed', async () => {
+    const desk = operationDesk(LINE);
+    const conversationId = useChatStore.getState().createConversation();
+    const task = { conversationId, content: 'Sort them', timestamp: 1, text: 'Sort them', imagePaths: [], filePaths: [], folderPath: null };
+    desk.act('operations.keepOffer', { offer: { opId: uuid(1), messageId: uuid(2), aside: true, task } });
+    const editing = desk.act<LocalOffer>('operations.editOffer', { opId: uuid(1), messageId: uuid(3) });
+    writeSessionComposerDraft(getComposerDraftKey(conversationId), {
+      text: 'Sort them by date', images: [], files: [], references: [], selectedSkill: null, selectedAgent: null, editing,
+    });
+    const shell = (globalThis as unknown as { __ABU_SHELL__: { cloud: (action: string, request: object) => Promise<unknown> } }).__ABU_SHELL__;
+    const { cloud } = shell;
+    shell.cloud = async () => { throw new Error('disk full'); };
+    let cancel!: () => void;
+    await expect(prepareConversationExit(callback => { cancel = callback; })).rejects.toThrow('disk full');
+    cancel();
+    shell.cloud = cloud;
+    const release = await prepareConversationExit(() => {});
+    release();
+    expect(desk.act<LocalOffer[]>('operations.offers')).toMatchObject([{ opId: uuid(1), editing: true, task: { text: 'Sort them by date' } }]);
+    clearAllComposerDrafts();
   });
 
   it('rejects an exit cancelled before saving', async () => {

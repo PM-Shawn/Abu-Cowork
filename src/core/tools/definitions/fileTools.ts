@@ -1,6 +1,7 @@
 import { readTextFile, readFile as readBinFile, writeTextFile, readDir, exists, stat } from '../fsBridge';
 import { invoke } from '@tauri-apps/api/core';
-import type { ToolDefinition, ToolExecutionContext, ToolResultContent } from '../../../types';
+import type { ToolDefinition, ToolResult, ToolResultContent } from '../../../types';
+import { DEVICE_READ_MAX_BYTES, type ReadFileContext } from '@/core/tools/fileOperationHost';
 import { isWindows } from '../../../utils/platform';
 import { ensureParentDir, normalizeSeparators } from '../../../utils/pathUtils';
 import { isSandboxEnabled, isNetworkIsolationEnabled } from '../../sandbox/config';
@@ -18,7 +19,7 @@ import {
   type CommandOutput,
 } from '../helpers/toolHelpers';
 import { invokeTaskCommand } from '../helpers/scopedCommand';
-import { withDocumentReading } from '../fileRead';
+import { withDocumentReading, type BaseReadFileTool } from '../fileRead';
 import { admissionRawBytes, planImageFit } from '@/core/llm/imageFit';
 import { imageHeaderSize } from '@/utils/imageHeaderSize';
 import { fitPictureWithPython } from '../helpers/pictureFitPython';
@@ -116,7 +117,7 @@ async function fitToAdmissionLimit(
   path: string,
   bytes: Uint8Array,
   mediaType: string,
-  context?: ToolExecutionContext,
+  context?: ReadFileContext,
 ): Promise<{ bytes: Uint8Array; mediaType: string; longSide: number | null } | null> {
   const size = imageHeaderSize(bytes);
   if (!size) return null;
@@ -151,7 +152,7 @@ async function fitToAdmissionLimit(
  * `run_argv_command`) and a plan with steps. The sidecar, which cannot start a
  * process, hands such a read to the shell before it does any work.
  */
-export async function readFileNeedsPictureFit(path: string, context?: ToolExecutionContext): Promise<boolean> {
+export async function readFileNeedsPictureFit(path: string, context?: ReadFileContext): Promise<boolean> {
   const ext = getFileExtension(path);
   if (context?.files || context?.supportsVision === false || !IMAGE_EXTENSIONS.has(ext) || ext === '.svg') return false;
   // A missing file is reported and recorded by read_file's own code; any other failure to read it is thrown.
@@ -161,12 +162,14 @@ export async function readFileNeedsPictureFit(path: string, context?: ToolExecut
   return size !== null && planImageFit({ width: size.w, height: size.h, byteLength: bytes.length, mediaType: IMAGE_MEDIA_TYPES[ext] ?? 'image/png' }).length > 0;
 }
 
-// fileRead/ wraps this definition: it reads the kinds of file it knows (its index.ts
-// lists them; a PDF is one, so there is no PDF branch below), sets the description
-// and adds its own parameters.
-export const readFileTool: ToolDefinition = withDocumentReading({
+/**
+ * read_file's own code: text files, whole pictures and archives. `fileRead/` wraps it: it
+ * reads the kinds of file it knows (its index.ts lists them), sets the description the
+ * model gets and adds its own parameters.
+ */
+const baseReadFileTool: BaseReadFileTool = {
   name: TOOL_NAMES.READ_FILE,
-  description: 'Read file contents. Supports text files, images (png/jpg/gif/webp — returns visual content), PDFs (text extraction), Office documents (.docx/.xlsx/.pptx — text extraction), and archives (.zip/.tar.gz — lists contents). Text files support offset (start line) and limit (line count) parameters for paginated reading.',
+  description: 'Read file contents. Supports text files, images (png/jpg/gif/webp — returns visual content), and archives (.zip/.tar.gz — lists contents). Text files support offset (start line) and limit (line count) parameters for paginated reading.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -176,8 +179,15 @@ export const readFileTool: ToolDefinition = withDocumentReading({
     },
     required: ['path'],
   },
-  execute: async (input, context) => {
-    const io = context?.files ?? { readFile: readBinFile, readTextFile, stat, exists };
+  execute: readFileContent,
+  isConcurrencySafe: true,
+};
+
+export const readFileTool: ToolDefinition = withDocumentReading(baseReadFileTool);
+
+async function readFileContent(input: Record<string, unknown>, context?: ReadFileContext): Promise<ToolResult> {
+    const files = context?.files;
+    const io = files ?? { readFile: readBinFile, readTextFile, stat, exists };
     const filePath = input.path as string;
     const ext = getFileExtension(filePath);
     const offset = typeof input.offset === 'number' ? Math.max(0, Math.floor(input.offset)) : undefined;
@@ -206,6 +216,10 @@ export const readFileTool: ToolDefinition = withDocumentReading({
       if (!(await io.exists(filePath))) {
         await recordFileVersion(filePath, null, context);
         return `Error reading file: File not found: ${filePath}`;
+      }
+
+      if (context?.remoteDeviceRead && (await io.stat(filePath)).size > DEVICE_READ_MAX_BYTES) {
+        return `Error: ${getI18n().cloudRun.deviceFileTooLarge}`;
       }
 
       // --- Image files: return as vision content ---
@@ -289,9 +303,7 @@ export const readFileTool: ToolDefinition = withDocumentReading({
     } catch (err) {
       return `Error reading file: ${err instanceof Error ? err.message : String(err)}`;
     }
-  },
-  isConcurrencySafe: true,
-});
+}
 
 /**
  * Ensure an HTML document declares UTF-8 so browsers/webviews don't fall back to a

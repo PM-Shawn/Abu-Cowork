@@ -1,8 +1,10 @@
-import type { ToolDefinition, ToolExecutionContext, ToolParameter, ToolResult } from '@/types';
+import type { ToolDefinition, ToolParameter, ToolResult } from '@/types';
+import { getI18n } from '@/i18n';
+import { DEVICE_READ_MAX_BYTES, withDeviceReadAccess, type ReadFileContext } from '@/core/tools/fileOperationHost';
 import { isToolResultError } from '@/core/agent/toolResultErrors';
 import { recordFileVersion } from '@/core/tools/fileReadRecords';
 import { sha256Hex } from '@/core/session/turnUndoRecord';
-import { exists, readFile as readBinFile } from '../fsBridge';
+import { exists, readFile as readBinFile, stat } from '../fsBridge';
 import { getFileExtension } from '../helpers/toolHelpers';
 import { readImageView } from './imageView';
 import { readOffice } from './officeRead';
@@ -25,6 +27,11 @@ import { asksForView, parseDocumentReadParams } from './readParams';
 const RASTER_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']);
 const OFFICE_EXTENSIONS = new Set(['.docx', '.xlsx', '.pptx']);
 const DOCUMENT_PARAMETERS = ['pages', 'text_offset', 'region', 'rotate', 'image_index'] as const;
+
+/** The document parameters a read_file call carries. */
+function documentParametersOf(input: Record<string, unknown>): string[] {
+  return DOCUMENT_PARAMETERS.filter((name) => given(input[name]));
+}
 
 type FileKind = 'pdf' | 'office' | 'image';
 
@@ -81,15 +88,15 @@ type Handling =
 
 const VIEW_APPLIES_TO = 'region and rotate work on PDF pages, raster pictures (png, jpg, gif, webp, bmp) and pictures inside Word, Excel or PowerPoint files';
 
-async function versionOf(path: string, context?: ToolExecutionContext): Promise<string> {
+async function versionOf(path: string, context?: ReadFileContext): Promise<string> {
   return sha256Hex(new Uint8Array(await (context?.files ? context.files.readFile(path) : readBinFile(path))));
 }
 
-async function handle(input: Record<string, unknown>, context?: ToolExecutionContext): Promise<Handling> {
+async function handle(input: Record<string, unknown>, context?: ReadFileContext): Promise<Handling> {
   const filePath = typeof input.path === 'string' ? input.path : '';
   const kind = fileKind(filePath);
   if (!kind) {
-    const asked = DOCUMENT_PARAMETERS.filter((name) => given(input[name]));
+    const asked = documentParametersOf(input);
     if (!asked.length) return { kind: 'upstream' };
     return { kind: 'done', result: `Error: ${asked.join(', ')} ${asked.length === 1 ? 'does' : 'do'} not apply to this file. pages and text_offset are for PDFs, image_index for Word, Excel and PowerPoint files; ${VIEW_APPLIES_TO}.` };
   }
@@ -107,6 +114,9 @@ async function handle(input: Record<string, unknown>, context?: ToolExecutionCon
   }
   // A missing file is reported and recorded by read_file's own code.
   if (!(await (context?.files ? context.files.exists(filePath) : exists(filePath)))) return { kind: 'upstream' };
+  if (context?.remoteDeviceRead && (await (context.files ? context.files.stat(filePath) : stat(filePath))).size > DEVICE_READ_MAX_BYTES) {
+    return { kind: 'done', result: `Error: ${getI18n().cloudRun.deviceFileTooLarge}` };
+  }
 
   const versionBefore = await versionOf(filePath, context);
   const outcome: DocumentReadOutcome = kind === 'pdf'
@@ -127,8 +137,24 @@ async function handle(input: Record<string, unknown>, context?: ToolExecutionCon
   return { kind: 'done', result };
 }
 
+/** read_file's own definition, able to read with the file access of a device read. */
+export type BaseReadFileTool = Omit<ToolDefinition, 'execute'> & {
+  execute(input: Record<string, unknown>, context?: ReadFileContext): Promise<ToolResult>;
+};
+
 /** read_file with documents and picture views read by this module. */
-export function withDocumentReading(base: ToolDefinition): ToolDefinition {
+export function withDocumentReading(base: BaseReadFileTool): ToolDefinition {
+  async function read(input: Record<string, unknown>, context?: ReadFileContext): Promise<ToolResult> {
+    let handling: Handling;
+    try {
+      handling = await handle(input, context);
+    } catch (err) {
+      // The tool's boundary: any error of the read, a reader that could not run among them,
+      // becomes the tool's error text with the error's own message, as in read_file's own code.
+      return `Error reading file: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    return handling.kind === 'done' ? handling.result : base.execute(input, context);
+  }
   return {
     ...base,
     description: READ_FILE_DESCRIPTION,
@@ -136,17 +162,11 @@ export function withDocumentReading(base: ToolDefinition): ToolDefinition {
       ...base.inputSchema,
       properties: { ...base.inputSchema.properties, ...DOCUMENT_READ_PROPERTIES },
     },
-    execute: async (input, context) => {
-      let handling: Handling;
-      try {
-        handling = await handle(input, context);
-      } catch (err) {
-        // The tool's boundary: any error of the read, a reader that could not run among them,
-        // becomes the tool's error text with the error's own message, as in read_file's own code.
-        return `Error reading file: ${err instanceof Error ? err.message : String(err)}`;
-      }
-      return handling.kind === 'done' ? handling.result : base.execute(input, context);
-    },
+    // A read the cloud asked for holds one native reference to the file, so the path check, the
+    // size limit and every reader, the document reader among them, see the same file.
+    execute: (input, context) => context?.remoteDeviceRead && !context.files
+      ? withDeviceReadAccess(input.path as string, context.abortSignal, files => read(input, { ...context, files }))
+      : read(input, context),
   };
 }
 

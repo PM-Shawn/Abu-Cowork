@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"worker.goal","params":{"runId":"run-1","goalState":{"id":"goal-1","revision":2,"objective":"Updated objective","phase":"active","maxRounds":256,"roundsStarted":1,"consecutiveIdleRounds":0,"elapsedMs":0,"createdAt":1765324800000,"updatedAt":1765324801000}}}

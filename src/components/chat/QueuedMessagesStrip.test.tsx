@@ -5,27 +5,43 @@
  * edge, each cancellable. They are not transcript turns until the current
  * task has reached a terminal state.
  */
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render as renderBare, screen, cleanup, act } from '@testing-library/react';
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
+import { render as renderBare, screen, cleanup, act, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps, ReactElement, ReactNode } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { TextArea } from '@/components/ds/text-area';
 import QueuedMessagesStrip from './QueuedMessagesStrip';
 import { AgentLoopDispatchError } from '@/core/agent/agentLoopDispatchError';
 import type { ImageEditRequest } from '@/types/media';
+import { setQueueOriginReader } from '@/core/agent/queuedInputOrigin';
 import {
   enqueueUserInput,
   clearInputQueue,
   getQueuedInputs,
   isSteeringInput,
   pauseUserInputQueue,
+  restoreDequeuedUserInput,
   takeSteeringInputsNow,
   beginSteeringRun,
   endSteeringRun,
   isUserInputQueuePaused,
   requeueUserInput,
+  updateQueuedInput,
 } from '@/core/agent/userInputQueue';
 import { useChatStore } from '@/stores/chatStore';
+import {
+  clearAllComposerDrafts, getComposerDraftKey, getComposerDraftScopeForEnterpriseMode, readComposerDraft, updateComposerDraft,
+} from '@/stores/composerDraftStore';
+import { useEnterpriseStore } from '@/stores/enterpriseStore';
+import type { WaitingRow } from '@/core/cloud/copyMerge';
+import { savePausedInputs } from '@/core/cloud/opRunner';
+import type { CloudCopy } from '@/stores/cloudTaskStore';
+import zhCN from '@/i18n/locales/zh-CN';
+import { LINE } from '@/test/cloudOperations';
+import { operationDesk } from '@/test/operationDesk';
+
+const zhCNStrip = zhCN.queueStrip;
 
 const runAgentLoopDispatchedMock = vi.fn().mockResolvedValue({ reason: 'completed' });
 
@@ -36,7 +52,8 @@ vi.mock('@/core/agent/agentLoopRunner', () => ({
 // The strip's real zh-CN strings, so a label or title asserted below is the one the user sees.
 vi.mock('@/i18n', async () => {
   const { default: zhCN } = await vi.importActual<typeof import('@/i18n/locales/zh-CN')>('@/i18n/locales/zh-CN');
-  return { useI18n: () => ({ t: { queueStrip: zhCN.queueStrip } }) };
+  const { format } = await vi.importActual<typeof import('@/i18n')>('@/i18n');
+  return { format, getI18n: () => zhCN, useI18n: () => ({ t: zhCN, locale: 'zh-CN' }) };
 });
 
 const iconButtonRenders = vi.hoisted(() => vi.fn());
@@ -77,12 +94,325 @@ describe('QueuedMessagesStrip', () => {
     expect(container).toBeEmptyDOMElement();
   });
 
+  it('keeps paused cloud messages offline and resumes in order without local dispatch', async () => {
+    const user = userEvent.setup();
+    const rows = ['first', 'second'].map((id): WaitingRow => ({ id, text: id, timestamp: 1, paused: true, actions: [] }));
+    const resume = vi.fn().mockResolvedValue(undefined);
+    const view = render(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} remote={rows} offline />);
+    expect(screen.getByText('继续队列')).toHaveAttribute('aria-disabled', 'true');
+    view.rerender(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} remote={rows} />);
+    await user.click(screen.getByText('继续队列'));
+    expect(resume).toHaveBeenCalledWith(rows);
+    expect(runAgentLoopDispatchedMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['deviceId', 'serverId', 'conversationId', 'dataEpoch'])('isolates stopped inputs across a change of %s', key => {
+    const cloudOrigin = { deviceId: 'd', serverId: 's', conversationId: 'r', dataEpoch: 'e' };
+    restoreDequeuedUserInput(CONV, { id: 'first', text: 'private', timestamp: 1, cloudOrigin });
+    const view = render(<QueuedMessagesStrip conversationId={CONV} cloudOrigin={{ ...cloudOrigin, [key]: 'other' }}
+      localReadOnly onResumeCloud={vi.fn()} />);
+    expect(screen.queryByText('private')).toBeNull();
+    expect(screen.queryByText('继续队列')).toBeNull();
+    view.rerender(<QueuedMessagesStrip conversationId={CONV} />);
+    expect(screen.getByText('private')).toBeVisible();
+    expect(screen.queryByText('继续队列')).toBeNull();
+    expect(screen.getByRole('button', { name: '取消排队' })).toBeEnabled();
+  });
+
+  it.each([{ teamConfirmationRetryId: 'retry' }, { continuesTeamTask: true }, { imageEditRequest: { id: 'edit' } as ImageEditRequest }])(
+    'retains a desktop-only input on cloud resume (%o)', async extra => {
+      const item = { id: 'first', text: 'private', timestamp: 1, ...extra };
+      restoreDequeuedUserInput(CONV, item);
+      const resume = vi.fn().mockResolvedValue(true);
+      render(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} />);
+      const button = screen.queryByText('继续队列');
+      if (button) await act(async () => button.click());
+      expect(resume).not.toHaveBeenCalled();
+      expect(getQueuedInputs(CONV)).toEqual([item]);
+    });
+
+  it('asks before resuming an uncertain server input', async () => {
+    const item: WaitingRow = { id: 'q', text: 'private', timestamp: 1, paused: true, mayHaveRun: true, actions: [] };
+    const resume = vi.fn().mockResolvedValue(true);
+    render(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} remote={[item]} />);
+    expect(screen.getByText('这条可能已经执行过，结果没有写进对话。')).toBeVisible();
+    await act(async () => screen.getByText('继续队列').click());
+    expect(resume).not.toHaveBeenCalled();
+    await act(async () => screen.getByRole('button', { name: '再做一次' }).click());
+    expect(resume).toHaveBeenCalledWith([item]);
+  });
+
+  it('says that the cloud did not run the first waiting message, and why', () => {
+    const item: WaitingRow = { id: 'q', text: 'private', timestamp: 1, paused: true, actions: [] };
+    const { rerender } = render(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={vi.fn()} remote={[item]} failed failureReason="磁盘空间不足" />);
+    expect(screen.getByText('云端没有执行这条消息，队列已暂停')).toBeVisible();
+    expect(screen.getByText('磁盘空间不足')).toBeVisible();
+    rerender(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={vi.fn()} remote={[item]} />);
+    expect(screen.getByText(zhCNStrip.paused)).toBeVisible();
+    expect(screen.queryByText('磁盘空间不足')).toBeNull();
+  });
+
   it('renders a pill per queued message', () => {
     enqueueUserInput(CONV, '数完说你好');
     enqueueUserInput(CONV, '再说声晚安');
     render(<QueuedMessagesStrip conversationId={CONV} />);
     expect(screen.getByText('数完说你好')).toBeInTheDocument();
     expect(screen.getByText('再说声晚安')).toBeInTheDocument();
+  });
+
+  it('names the files of a waiting message, in the cloud as well', () => {
+    enqueueUserInput(CONV, '[Attachment: `/work/数字.pdf`]\n\n核对数字');
+    const { rerender } = render(<QueuedMessagesStrip conversationId={CONV} />);
+    expect(screen.getByText('数字.pdf 核对数字')).toBeInTheDocument();
+    clearInputQueue(CONV);
+    const item: WaitingRow = { id: 'q', text: '[Attachment: `/workspace/.abu-attachments/q/报表.xlsx`]\n\n看看', timestamp: 1, paused: true, actions: [] };
+    rerender(<QueuedMessagesStrip conversationId={CONV} localReadOnly remote={[item]} />);
+    expect(screen.getByText('报表.xlsx 看看')).toBeInTheDocument();
+  });
+
+  describe('a message of this computer put back', () => {
+    const key = getComposerDraftKey(CONV, getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode));
+    beforeEach(() => {
+      enqueueUserInput(CONV, '[Attachment: `/work/数字.pdf`]\n\n核对数字\n再写结论');
+      enqueueUserInput(CONV, '第二条');
+      pauseUserInputQueue(CONV);
+    });
+    afterEach(() => { clearAllComposerDrafts(); });
+
+    it('goes into an empty message field with its files', async () => {
+      render(<QueuedMessagesStrip conversationId={CONV} />);
+      await userEvent.setup().click(screen.getAllByRole('button', { name: '放回输入框' })[0]);
+      expect(readComposerDraft(key)).toMatchObject({ text: '核对数字\n再写结论', files: [{ path: '/work/数字.pdf', name: '数字.pdf' }] });
+      expect(getQueuedInputs(CONV).map(({ text }) => text)).toEqual(['第二条']);
+      expect(screen.getByText('继续队列')).toBeVisible();
+    });
+
+    it('waits in the conversation while the message field holds other words', async () => {
+      const desk = operationDesk(LINE);
+      updateComposerDraft(key, draft => ({ ...draft, text: '写到一半' }));
+      render(<QueuedMessagesStrip conversationId={CONV} />);
+      await userEvent.setup().click(screen.getAllByRole('button', { name: '放回输入框' })[0]);
+      await waitFor(() => expect(getQueuedInputs(CONV).map(({ text }) => text)).toEqual(['第二条']));
+      expect(readComposerDraft(key).text).toBe('写到一半');
+      expect(desk.act('operations.offers')).toMatchObject([{
+        aside: true, task: { conversationId: CONV, text: '核对数字\n再写结论', filePaths: ['/work/数字.pdf'] },
+      }]);
+    });
+  });
+
+  it('puts a message that came back from the cloud into the message field, and gives it no buttons in a read-only copy', async () => {
+    const desk = operationDesk(LINE);
+    await savePausedInputs(CONV, { ...LINE, conversationId: 'cloud-1' }, [{ id: 'M', text: '核对数字', timestamp: 7 }], 'move');
+    const view = render(<QueuedMessagesStrip conversationId={CONV} localReadOnly />);
+    expect(screen.queryByRole('button', { name: '放回输入框' })).toBeNull();
+    view.rerender(<QueuedMessagesStrip conversationId={CONV} />);
+    await userEvent.setup().click(screen.getByRole('button', { name: '放回输入框' }));
+    const key = getComposerDraftKey(CONV, getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode));
+    await waitFor(() => expect(readComposerDraft(key).text).toBe('核对数字'));
+    expect(getQueuedInputs(CONV)).toEqual([]);
+    expect(desk.act('operations.offers')).toMatchObject([{ editing: true, task: { record: { messageId: 'M' } } }]);
+    clearAllComposerDrafts();
+  });
+
+  it('offers no way to take a message out while the server does not know that it arrived', () => {
+    const item = { id: 'M', text: '核对数字', timestamp: 7, cloudOrigin: { ...LINE, conversationId: 'cloud-1' } };
+    restoreDequeuedUserInput(CONV, { ...item, unconfirmed: true });
+    render(<QueuedMessagesStrip conversationId={CONV} />);
+    expect(screen.getByText('核对数字')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '放回输入框' })).toBeNull();
+    expect(screen.queryByRole('button', { name: zhCNStrip.cancel })).toBeNull();
+    act(() => updateQueuedInput(CONV, item));
+    expect(screen.getByRole('button', { name: '放回输入框' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: zhCNStrip.cancel })).toBeTruthy();
+  });
+
+  it('starts nothing, and stays resumed, while the files of the first message are on their way', async () => {
+    const cloudOrigin = { ...LINE, conversationId: 'cloud-1' };
+    setQueueOriginReader(() => cloudOrigin);
+    onTestFinished(() => setQueueOriginReader(() => undefined));
+    restoreDequeuedUserInput(CONV, { id: 'M', text: '读一下附件', timestamp: 7, cloudOrigin, missingFiles: true });
+    render(<QueuedMessagesStrip conversationId={CONV} />);
+    await userEvent.setup().click(screen.getByRole('button', { name: '继续队列' }));
+    await waitFor(() => expect(isUserInputQueuePaused(CONV)).toBe(false));
+    expect(runAgentLoopDispatchedMock).not.toHaveBeenCalled();
+    expect(getQueuedInputs(CONV)).toMatchObject([{ id: 'M' }]);
+  });
+
+  it('starts a message from the cloud under its own id, with its picture', async () => {
+    operationDesk(LINE);
+    const origin = { ...LINE, conversationId: 'cloud-1' };
+    setQueueOriginReader(() => origin);
+    onTestFinished(() => setQueueOriginReader(() => undefined));
+    await savePausedInputs(CONV, origin, [{ id: 'M', text: '看看这张图', timestamp: 7 }], 'move');
+    const images = [{ id: 'M-0', data: '', mediaType: 'image/png' as const, filePath: '/copies/photo.png' }];
+    updateQueuedInput(CONV, { ...getQueuedInputs(CONV)[0], images });
+    render(<QueuedMessagesStrip conversationId={CONV} />);
+    await userEvent.setup().click(screen.getByRole('button', { name: '继续队列' }));
+    await waitFor(() => expect(runAgentLoopDispatchedMock).toHaveBeenCalledExactlyOnceWith(
+      CONV, '看看这张图', expect.objectContaining({ handoffMessageId: 'M', images })));
+  });
+
+  it('puts nothing back that the running task has taken meanwhile', async () => {
+    enqueueUserInput(CONV, '第一条');
+    render(<QueuedMessagesStrip conversationId={CONV} />);
+    const button = screen.getByRole('button', { name: '放回输入框' });
+    await act(async () => { clearInputQueue(CONV); button.click(); });
+    expect(readComposerDraft(getComposerDraftKey(CONV, getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode))).text).toBe('');
+  });
+
+  it('confirms each uncertain input independently before resuming the queue', async () => {
+    const remote = ['first', 'second'].map((text, timestamp): WaitingRow => ({ id: text, text, timestamp, paused: true, mayHaveRun: true, actions: [] }));
+    const resume = vi.fn().mockResolvedValue(true);
+    render(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} remote={remote} />);
+    await act(async () => screen.getByText('继续队列').click());
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('first');
+    await act(async () => screen.getByRole('button', { name: '再做一次' }).click());
+    expect(resume).not.toHaveBeenCalled();
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('second');
+    await act(async () => screen.getByRole('button', { name: '再做一次' }).click());
+    expect(resume).toHaveBeenCalledExactlyOnceWith(remote);
+  });
+
+  it('keeps sent messages visible and disables withdrawal while awaiting the cloud receipt', () => {
+    enqueueUserInput(CONV, 'Check the report');
+    pauseUserInputQueue(CONV);
+    render(<QueuedMessagesStrip conversationId={CONV} locked />);
+    expect(screen.getByText('Check the report')).toBeVisible();
+    expect(screen.getByLabelText('取消排队')).toBeDisabled();
+    expect(screen.queryByText('继续队列')).toBeNull();
+  });
+
+  describe('messages that wait in the cloud', () => {
+    const waiting = (id: string, actions: WaitingRow['actions'], more: Partial<WaitingRow> = {}): WaitingRow =>
+      ({ id, text: id, timestamp: 1, paused: true, actions, ...more });
+    const copyOf = (more: Partial<CloudCopy>): CloudCopy => ({ hold: 'none', preparation: {}, records: [], positions: [], ...more } as CloudCopy);
+    const strip = (props: Partial<ComponentProps<typeof QueuedMessagesStrip>>) => (
+      <QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={vi.fn()} onRetryNow={vi.fn()} {...props} />
+    );
+    const buttons = () => screen.getAllByRole('button').map(button => button.getAttribute('aria-label') ?? button.textContent);
+
+    it('gives each the buttons the server allows for it', () => {
+      const view = render(strip({ remote: [waiting('a', ['send', 'return', 'drop'])] }));
+      expect(buttons()).toEqual(['发送', '放回输入框', '取消排队', '继续队列']);
+      view.rerender(strip({ remote: [waiting('a', ['resend', 'return', 'drop'], { mayHaveRun: true })] }));
+      expect(buttons()).toEqual(['重新发送', '放回输入框', '取消排队', '继续队列']);
+      view.rerender(strip({ remote: [waiting('a', ['drop'])] }));
+      expect(buttons()).toEqual(['取消排队', '继续队列']);
+    });
+
+    it('sends one that may have run only after the person has confirmed it', async () => {
+      const row = waiting('a', ['resend', 'return', 'drop'], { mayHaveRun: true });
+      const change = vi.fn(async () => true);
+      render(strip({ remote: [row], onChangeCloud: change }));
+      await act(async () => screen.getByRole('button', { name: '重新发送' }).click());
+      expect(change).not.toHaveBeenCalled();
+      await act(async () => screen.getByRole('button', { name: '再做一次' }).click());
+      expect(change.mock.calls).toEqual([[row, 'send']]);
+    });
+
+    it('gives the focus to the message field once a message is on its way back into it', async () => {
+      const change = vi.fn(async () => false);
+      render(<>{strip({ remote: [waiting('a', ['send', 'return', 'drop'])], onChangeCloud: change })}<TextArea data-chat-composer="" /></>);
+      const button = screen.getByRole('button', { name: '放回输入框' });
+      const user = userEvent.setup();
+      await user.click(button);
+      expect(button).toHaveFocus();
+      change.mockResolvedValue(true);
+      await user.click(button);
+      expect(screen.getByRole('textbox')).toHaveFocus();
+    });
+
+    it('is busy with one message until its decision is on its way', async () => {
+      const change = vi.fn(() => new Promise<boolean>(resolve => { finish = () => resolve(true); }));
+      let finish = () => {};
+      render(strip({ remote: [waiting('a', ['send', 'return', 'drop']), waiting('b', ['send', 'return', 'drop'])], onChangeCloud: change }));
+      const returns = () => screen.getAllByRole('button', { name: '放回输入框' });
+      await act(async () => returns()[0].click());
+      expect(returns().map(button => button.getAttribute('aria-disabled'))).toEqual(['true', null]);
+      await act(async () => returns()[0].click());
+      expect(change).toHaveBeenCalledTimes(1);
+      await act(async () => finish());
+      expect(returns()[0]).not.toHaveAttribute('aria-disabled');
+    });
+
+    it('takes no decision while the server is away', () => {
+      render(strip({ remote: [waiting('a', ['send', 'return', 'drop'])], offline: true }));
+      for (const name of ['发送', '放回输入框', '取消排队']) expect(screen.getByRole('button', { name })).toBeDisabled();
+    });
+
+    it.each<[string, Partial<CloudCopy>, Partial<WaitingRow>[], string | null]>([
+      ['a decision about an earlier one', { hold: 'undecided' }, [{ mayHaveRun: true }, {}], zhCNStrip.waitsForDecision],
+      ['nothing behind the one to decide about', { hold: 'undecided' }, [{ mayHaveRun: true }], null],
+      ['the person after a stop', { hold: 'user' }, [{}], zhCNStrip.paused],
+      ['the person, about one message only', { hold: 'none' }, [{}], null],
+    ])('says what the queue waits for: %s', (_name, copy, rows, text) => {
+      render(strip({ copy: copyOf(copy), remote: rows.map((more, index) => waiting(String(index), ['drop'], more)) }));
+      for (const line of [zhCNStrip.waitsForDecision, zhCNStrip.paused]) {
+        expect(screen.queryByText(line) !== null).toBe(line === text);
+      }
+      expect(screen.getByText('继续队列')).toBeVisible();
+    });
+
+    it('says why a message has not started, when it is tried again, and ends that wait', async () => {
+      const retryAt = new Date(2026, 11, 25, 9, 5).getTime();
+      const retry = vi.fn(async () => {});
+      const row = waiting('a', ['return', 'drop'], { paused: undefined, startsAgain: true });
+      const copy = copyOf({ preparation: { message: { messageId: 'a', attempt: 2, retryAt, reason: 'lowSpace' } } });
+      const view = render(strip({ remote: [row], copy, onRetryNow: retry }));
+      expect(screen.getByTestId('cloud-wait-note')).toHaveTextContent('云端还没有准备好。服务器剩余空间不足。将在 09:05 第 2 次重试。后面的消息会继续排队。');
+      expect(screen.queryByText('继续队列')).toBeNull();
+      await act(async () => screen.getByRole('button', { name: '现在重试' }).click());
+      expect(retry).toHaveBeenCalledExactlyOnceWith({ messageId: 'a', attempt: 2 });
+      view.rerender(strip({ remote: [row], copy, onRetryNow: retry, asked: [{ opId: 'op', kind: 'retryNow', line: { serverId: 's', deviceId: 'd', dataEpoch: 'e' } }] }));
+      expect(screen.getByRole('button', { name: '现在重试' })).toHaveAttribute('aria-disabled', 'true');
+    });
+
+    it('says that a message did not run and that the conversation and its goal wait', () => {
+      render(strip({
+        remote: [waiting('a', ['send', 'return', 'drop'])],
+        copy: copyOf({ hold: 'user', goal: { goalId: 'g', phase: 'paused' }, preparation: { message: { messageId: 'a', attempt: 0, reason: 'unknown to this app' } } }),
+      }));
+      expect(screen.getByTestId('cloud-wait-note')).toHaveTextContent('云端没有执行这条消息。对话已经暂停。目标也已暂停。');
+      expect(screen.queryByText(zhCNStrip.paused)).toBeNull();
+      expect(screen.queryByRole('button', { name: '现在重试' })).toBeNull();
+    });
+
+    it('shows the wait of a goal with no message in the queue', async () => {
+      const retryAt = new Date(2026, 11, 25, 9, 5).getTime();
+      const retry = vi.fn(async () => {});
+      render(strip({ copy: copyOf({ preparation: { goal: { goalId: 'g', round: 3, attempt: 1, retryAt, reason: '' } } }), onRetryNow: retry }));
+      expect(screen.getByTestId('cloud-wait-note')).toHaveTextContent('这一轮没有准备好。将在 09:05 第 1 次重试。你可以继续发送消息。');
+      await act(async () => screen.getByRole('button', { name: '现在重试' }).click());
+      expect(retry).toHaveBeenCalledExactlyOnceWith({ goalId: 'g', round: 3, attempt: 1 });
+    });
+
+    it('leaves out a wait whose message has left the queue', () => {
+      const { container } = render(strip({ copy: copyOf({ preparation: { message: { messageId: 'a', attempt: 0, reason: 'lowSpace' } } }) }));
+      expect(container.querySelector('[data-testid="cloud-wait-note"]')).toBeNull();
+    });
+  });
+
+  it('asks the server once: a message being decided about and a queue going on take no second press', async () => {
+    const user = userEvent.setup();
+    const line = { serverId: 's', deviceId: 'd', dataEpoch: 'e' };
+    const change = vi.fn(async () => true);
+    const resume = vi.fn().mockResolvedValue(true);
+    const two: WaitingRow = { id: 'two', text: 'Two', timestamp: 2, paused: true, actions: ['drop'] };
+    const strip = (asked: ComponentProps<typeof QueuedMessagesStrip>['asked']) => (
+      <QueuedMessagesStrip conversationId={CONV} localReadOnly onChangeCloud={change} onResumeCloud={resume} asked={asked} remote={[
+        { id: 'one', text: 'One', timestamp: 1, paused: true, actions: ['drop'] }, two,
+      ]} />
+    );
+    const view = render(strip([{ opId: 'op', kind: 'decideInput', line, messageId: 'one' }]));
+    const crosses = () => screen.getAllByRole('button', { name: '取消排队' });
+    expect(crosses().map(cross => cross.getAttribute('aria-disabled'))).toEqual(['true', null]);
+    await user.click(crosses()[1]);
+    expect(change.mock.calls).toEqual([[two, 'drop']]);
+
+    view.rerender(strip([{ opId: 'op', kind: 'continue', line }]));
+    expect(crosses().map(cross => cross.getAttribute('aria-disabled'))).toEqual(['true', 'true']);
+    await user.click(screen.getByText('继续队列'));
+    expect(resume).not.toHaveBeenCalled();
   });
 
   it('hides system-injected queue items', () => {
@@ -129,7 +459,7 @@ describe('QueuedMessagesStrip', () => {
     pauseUserInputQueue(CONV);
     render(<QueuedMessagesStrip conversationId={CONV} />);
 
-    expect(screen.getByText('当前回复已停止，队列已暂停')).toBeInTheDocument();
+    expect(screen.getByText(zhCNStrip.paused)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '继续队列' }));
 
     await vi.waitFor(() => {
@@ -138,7 +468,7 @@ describe('QueuedMessagesStrip', () => {
       });
     });
     expect(getQueuedInputs(CONV).map((item) => item.text)).toEqual(['第二条']);
-    expect(screen.getByText('当前回复已停止，队列已暂停')).toBeInTheDocument();
+    expect(screen.getByText(zhCNStrip.paused)).toBeInTheDocument();
   });
 
   it('restores the oldest item at the front when resume throws before acceptance', async () => {
@@ -152,7 +482,7 @@ describe('QueuedMessagesStrip', () => {
     await user.click(screen.getByRole('button', { name: '继续队列' }));
 
     await vi.waitFor(() => {
-      expect(screen.getByText('当前回复已停止，队列已暂停')).toBeInTheDocument();
+      expect(screen.getByText(zhCNStrip.paused)).toBeInTheDocument();
     });
     expect(getQueuedInputs(CONV).map((item) => item.text)).toEqual(['第一条', '第二条']);
   });
@@ -190,7 +520,7 @@ describe('QueuedMessagesStrip', () => {
     await vi.waitFor(() => {
       expect(getQueuedInputs(CONV).map((item) => item.text)).toEqual(['第一条', '第二条']);
     });
-    expect(screen.getByText('当前回复已停止，队列已暂停')).toBeInTheDocument();
+    expect(screen.getByText(zhCNStrip.paused)).toBeInTheDocument();
   });
 
   it('does not requeue an item after dispatch accepted it and then rejected', async () => {
@@ -208,7 +538,7 @@ describe('QueuedMessagesStrip', () => {
     await vi.waitFor(() => {
       expect(getQueuedInputs(CONV).map((item) => item.text)).toEqual(['第二条']);
     });
-    expect(screen.getByText('当前回复已停止，队列已暂停')).toBeInTheDocument();
+    expect(screen.getByText(zhCNStrip.paused)).toBeInTheDocument();
   });
   it('preserves the approval selection when resuming its paused retry turn', async () => {
     const user = userEvent.setup();
@@ -345,7 +675,7 @@ describe('QueuedMessagesStrip', () => {
       expect(pill).toHaveTextContent('已暂停');
       expect(pill).not.toHaveTextContent('结束后发送');
       expect(pill).toHaveAttribute('title', '点「继续队列」后作为新的一轮发送');
-      expect(screen.getByText('当前回复已停止，队列已暂停')).toBeInTheDocument();
+      expect(screen.getByText(zhCNStrip.paused)).toBeInTheDocument();
       expect(screen.getByRole('button', { name: '继续队列' })).toBeEnabled();
     });
 
@@ -379,7 +709,7 @@ describe('QueuedMessagesStrip', () => {
 
       // The stopped reply is not what is on screen now: the line says when
       // the queue can go on, and is the button's reason.
-      expect(screen.queryByText('当前回复已停止，队列已暂停')).not.toBeInTheDocument();
+      expect(screen.queryByText(zhCNStrip.paused)).not.toBeInTheDocument();
       const resume = screen.getByRole('button', { name: '继续队列' });
       expect(resume).toHaveAccessibleDescription('队列已暂停，当前任务结束后可以继续');
       // Busy, not disabled: it keeps the focus a task started under it.

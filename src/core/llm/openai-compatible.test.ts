@@ -268,6 +268,57 @@ describe('OpenAICompatibleAdapter streaming finish_reason handling', () => {
     mockFetch.mockReset();
   });
 
+  it('refreshes the volatile tail before retrying the request with a lower max_tokens', async () => {
+    mockFetch.mockResolvedValueOnce(new Response(
+      JSON.stringify({ error: { param: 'max_tokens', message: 'max_tokens supports at most 4096' } }),
+      { status: 400 },
+    )).mockResolvedValueOnce(makeSSEResponse([]));
+    const options = makeOptions({
+      volatileContextTail: 'public before retry',
+      refreshVolatileContextTail: async () => 'only remaining context',
+    });
+    await new OpenAICompatibleAdapter().chat([userMessage], options, () => {});
+    expect(mockFetch.mock.calls[0][1].body).toContain('public before retry');
+    const { messages } = JSON.parse(mockFetch.mock.calls[1][1].body);
+    expect(messages).toEqual([
+      { role: 'user', content: userMessage.content },
+      { role: 'user', content: 'only remaining context' },
+    ]);
+  });
+
+  it('does not start a max_tokens retry when cancelled during the tail refresh', async () => {
+    mockFetch.mockResolvedValueOnce(new Response(
+      JSON.stringify({ error: { param: 'max_tokens', message: 'max_tokens supports at most 4096' } }),
+      { status: 400 },
+    )).mockResolvedValueOnce(makeSSEResponse([]));
+    const controller = new AbortController();
+    const cancellation = abortError();
+    const options = makeOptions({
+      signal: controller.signal,
+      volatileContextTail: 'initial memory',
+      refreshVolatileContextTail: async () => {
+        controller.abort(cancellation);
+        return 'remaining context';
+      },
+    });
+    const result = await Promise.allSettled([new OpenAICompatibleAdapter().chat([userMessage], options, () => {})]);
+    expect(mockFetch).toHaveBeenCalledOnce();
+    expect(result).toEqual([{ status: 'rejected', reason: cancellation }]);
+  });
+
+  it('keeps the original extraction message for the same request after max_tokens rejection', async () => {
+    mockFetch.mockResolvedValueOnce(new Response(
+      JSON.stringify({ error: { param: 'max_tokens', message: 'max_tokens supports at most 4096' } }),
+      { status: 400 },
+    )).mockResolvedValueOnce(makeSSEResponse([]));
+    const content = 'note.md: short public topic';
+    await new OpenAICompatibleAdapter().chat([{ ...userMessage, content }], makeOptions(), () => {});
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    const calls = mockFetch.mock.calls.map(([, request]) => JSON.parse(request.body));
+    expect(calls[0].messages).toEqual([{ role: 'user', content }]);
+    expect(calls[1]).toEqual({ ...calls[0], max_tokens: 4096 });
+  });
+
   describe("finish_reason='length' (max_tokens recovery path)", () => {
     it('drops broken tool calls and signals max_tokens when args are truncated', async () => {
       // Stream a tool call whose arguments are truncated mid-string,

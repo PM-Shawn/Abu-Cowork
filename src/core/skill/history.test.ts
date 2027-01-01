@@ -207,6 +207,30 @@ describe('history · revertTurn', () => {
     expect(inMemoryFs.get(`${SKILL_DIR}/SKILL.md`)).toBe('old content');
   });
 
+  it('restores the files of a skill whose folder is at another place than where the turn was recorded', async () => {
+    inMemoryFs.set(`${SKILL_DIR}/SKILL.md`, 'new content');
+    inMemoryFs.set(`${SKILL_DIR}/.SKILL.md.backup.1`, 'old content');
+    inMemoryFs.set(`${SKILL_DIR}/scripts/run.sh`, 'echo hi');
+    const tombstone = await writeTombstone(SKILL_DIR, 'scripts/run.sh', 2);
+    inMemoryFs.delete(`${SKILL_DIR}/scripts/run.sh`);
+    await appendHistoryEntry(SKILL_DIR, { turnId: 'turn-moved', op: 'patch', files: [
+      { relPath: 'SKILL.md', snapshotPath: `${SKILL_DIR}/.SKILL.md.backup.1`, action: 'modified' },
+      { relPath: 'scripts/run.sh', snapshotPath: tombstone, action: 'removed' },
+    ] });
+    const moved = '/another/computer/weekly-digest';
+    for (const [file, content] of [...inMemoryFs]) {
+      inMemoryFs.delete(file);
+      inMemoryFs.set(file.replace(SKILL_DIR, moved), content);
+    }
+
+    expect((await readHistory(moved))[0].files.map((file) => file.snapshotPath)).toEqual([
+      `${moved}/.SKILL.md.backup.1`, `${moved}/.history/tombstones/2-scripts__run.sh`,
+    ]);
+    expect(await revertTurn(moved, 'turn-moved')).toEqual({ ok: true, restored: 2, failed: [] });
+    expect(inMemoryFs.get(`${moved}/SKILL.md`)).toBe('old content');
+    expect(inMemoryFs.get(`${moved}/scripts/run.sh`)).toBe('echo hi');
+  });
+
   it("will not restore a SKILL.md that brings back a name the organization's policy blocks", async () => {
     // The skill was renamed away from a blocked name; undoing that rename is a
     // write under the blocked name.
@@ -447,6 +471,23 @@ describe('history · revertTurn refuses paths the skill does not own', () => {
     const result = await revertTurn(SKILL_DIR, 'evil-backup');
 
     expect(mockRestoreFromBackup).not.toHaveBeenCalled();
+    expect(result.restored).toBe(0);
+  });
+
+  it('follows no relative snapshot out of the skill directory', async () => {
+    const secret = '/ws/skills/other/secret.md';
+    inMemoryFs.set(secret, 'of another skill');
+    await seedRaw({
+      turnId: 'evil-relative',
+      ts: 1,
+      op: 'remove_file',
+      files: [{ relPath: 'notes.md', snapshotPath: '../other/secret.md', action: 'removed' }],
+    });
+
+    const result = await revertTurn(SKILL_DIR, 'evil-relative');
+
+    expect(inMemoryFs.get(secret)).toBe('of another skill');
+    expect(inMemoryFs.has(`${SKILL_DIR}/notes.md`)).toBe(false);
     expect(result.restored).toBe(0);
   });
 

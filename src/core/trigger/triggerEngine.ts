@@ -1,19 +1,12 @@
-import { useTriggerStore } from '../../stores/triggerStore';
-import { useChatStore } from '../../stores/chatStore';
-import { useToastStore } from '../../stores/toastStore';
-import { useSettingsStore } from '../../stores/settingsStore';
-import { runAgentLoopDispatched } from '../agent/agentLoopRunner';
+import { getNotifier } from '@/core/ports/notifier';
+import { startRun } from '@/core/ports/runLauncher';
+import { generateId } from '@/lib/utils';
 import { BROWSER_DENIAL_ABORT_CAUSE } from '../agent/browserDenialTracker';
 import { buildTriggerRunPermissionCeiling } from '../permissions/runPermissionCeiling';
-import { getBrowserSignalCursor } from '../observability/browserSignals';
 import {
   browserRunReportOutcomeFor,
   type BrowserRunReportSnapshot,
 } from '../observability/browserRunReport';
-import {
-  appendBrowserRunReportMessage,
-  buildUnattendedBrowserReport,
-} from '../observability/browserRunReportEmitter';
 import {
   deriveUnattendedRunOutcome,
   formatUnattendedOutcomeLine,
@@ -21,36 +14,18 @@ import {
   unattendedRunOutcomeMetadata,
   type UnattendedRunOutcome,
 } from '../observability/unattendedRunOutcome';
-import {
-  notifyTriggerCompleted,
-  notifyTriggerError,
-} from '../../utils/notifications';
-import { outputSender } from '../im/outputSender';
 import type { AbuMessage, MessageColor, OutputContext } from '../im/adapters/types';
-import type { Trigger, TriggerEventPayload } from '../../types/trigger';
+import type { Trigger, TriggerEventPayload, TriggerRun } from '../../types/trigger';
 import type { IMReplyContext } from '../../types/im';
 import type { NormalizedIMMessage } from '../im/inboundRouter';
 import { getI18n } from '../../i18n';
-import { useIMChannelStore } from '../../stores/imChannelStore';
-import { resolveTriggerCallbacks } from './triggerPermission';
-import { isImOutputChannelEnabled, resolveUnattendedImTarget } from '../im/approvalTarget';
-import { createAuthorizationScope, disposeAuthorizationScope } from '../tools/pathSafety';
 import { cacheTriggerContext } from '../im/triggerContextCache';
-import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { watch, type UnwatchFn } from '@tauri-apps/plugin-fs';
-import { isTauriEnv } from '../../utils/tauriEnv';
+import { getChannelReader } from './channelReaderPort';
+import { getTriggerHost } from './triggerHostPort';
+import { getTriggerStore, type TriggerStore } from './triggerStorePort';
+import { matchGlob, matchesEventFilter, withinQuietHours } from './eventFilter';
 
-const DEFAULT_PORT = 18080;
-
-/** Simple glob matching: supports * and ? */
-function matchGlob(str: string, pattern: string): boolean {
-  const regex = pattern
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*/g, '.*')
-    .replace(/\?/g, '.');
-  return new RegExp(`^${regex}$`, 'i').test(str);
-}
+export { resolveTriggerBindAddress } from './triggerHostPort';
 
 // Simple string hash for debounce deduplication
 function simpleHash(str: string): string {
@@ -82,20 +57,6 @@ function prefixesOutcomeIntoContent(output: Trigger['output']): boolean {
   return output?.target === 'im_channel' && output.extractMode !== 'custom_template';
 }
 
-/**
- * Where the trigger server listens.
- *
- * Both conditions, and `allowLanWebhook` must be exactly `true`: a store
- * written by an older build (or hand-edited) can hold any value there, and a
- * truthy string must not open the listener to the network.
- */
-export function resolveTriggerBindAddress(
-  hasHeartbeatPlugin: boolean,
-  allowLanWebhook: unknown,
-): '0.0.0.0' | '127.0.0.1' {
-  return hasHeartbeatPlugin && allowLanWebhook === true ? '0.0.0.0' : '127.0.0.1';
-}
-
 const MAX_CONCURRENT_TRIGGERS = 5;
 const MAX_RETRY_ATTEMPTS = 3;
 const MAX_DEBOUNCE_CACHE_SIZE = 10_000;
@@ -103,56 +64,24 @@ const MAX_DEBOUNCE_CACHE_SIZE = 10_000;
 class TriggerEngine {
   private runningTriggers = new Set<string>();
   private debounceCache = new Map<string, number>(); // "triggerId:hash" → timestamp
-  private unlistenHttp: UnlistenFn | null = null;
+  private unlistenHttp: (() => void) | null = null;
   private debounceCleanupInterval: ReturnType<typeof setInterval> | null = null;
   private serverPort: number | null = null;
-  private fileWatchers = new Map<string, UnwatchFn>(); // triggerId → unwatch
+  private fileWatchers = new Map<string, () => void>(); // triggerId → unwatch
   private cronTimers = new Map<string, ReturnType<typeof setInterval>>(); // triggerId → timer
   private imTriggersMap = new Map<string, Set<string>>(); // "channelId" → Set<triggerId>
   private unsubscribeStore: (() => void) | null = null;
 
   async start() {
-    if (!isTauriEnv()) return; // web / E2E: no Tauri IPC or event bus
+    const host = getTriggerHost();
+    if (!host.supportsSourceWatchers()) return;
     console.log('[Trigger] Engine starting...');
 
-    // Start HTTP server (Rust side)
-    try {
-      // LAN exposure is an explicit opt-in, never a side effect of installing
-      // a plugin. A heartbeat/callback plugin NEEDS the LAN listener, but this
-      // endpoint accepts inbound messages: widening it because a plugin is
-      // present would let an install decide, on the user's behalf, that every
-      // machine on the network may talk to Abu. Both must be true.
-      const { hasHeartbeatPlugin } = await import('../im/pluginRegistry');
-      const bindAddr = resolveTriggerBindAddress(
-        hasHeartbeatPlugin(),
-        useSettingsStore.getState().imChannel?.allowLanWebhook,
-      );
-      const port = await invoke<number>('start_trigger_server', { port: DEFAULT_PORT, bindAddr });
-      this.serverPort = port;
-      console.log(`[Trigger] HTTP server started on port ${port}`);
-    } catch (err) {
-      // May already be running from previous start
-      console.warn('[Trigger] HTTP server start:', err);
-      try {
-        const port = await invoke<number | null>('get_trigger_server_port');
-        if (port) this.serverPort = port;
-      } catch {
-        // ignore
-      }
-    }
-
-    // Listen for HTTP trigger events from Rust
-    this.unlistenHttp = await listen<{ triggerId: string; payload: TriggerEventPayload }>(
-      'trigger-http-event',
-      (event) => {
-        const { triggerId, payload } = event.payload;
-        // Ensure payload has data field
-        const normalizedPayload: TriggerEventPayload = {
-          data: payload?.data ?? payload ?? {},
-        };
-        this.handleEvent(triggerId, normalizedPayload);
-      }
+    const http = await host.startHttpSource(
+      (triggerId, payload) => { void this.handleEvent(triggerId, payload); },
     );
+    this.serverPort = http.port;
+    this.unlistenHttp = http.stop;
 
     // IM inbound events are handled by inboundDispatcher (single dispatcher pattern)
 
@@ -161,12 +90,9 @@ class TriggerEngine {
 
     // Subscribe to store changes to manage file/cron watchers dynamically
     // Only react to trigger addition/removal, status changes, and source config changes
-    this.unsubscribeStore = useTriggerStore.subscribe((state, prevState) => {
-      // Quick check: skip if triggers object reference is unchanged
-      if (state.triggers === prevState.triggers) return;
-
-      const currentIds = new Set(Object.keys(state.triggers));
-      const prevIds = new Set(Object.keys(prevState.triggers));
+    this.unsubscribeStore = host.watchTriggerChanges((triggers, previousTriggers) => {
+      const currentIds = new Set(Object.keys(triggers));
+      const prevIds = new Set(Object.keys(previousTriggers));
 
       // Removed triggers — stop their watchers
       for (const id of prevIds) {
@@ -177,8 +103,8 @@ class TriggerEngine {
 
       // Added or changed triggers — only check source/status fields
       for (const id of currentIds) {
-        const trigger = state.triggers[id];
-        const prev = prevState.triggers[id];
+        const trigger = triggers[id];
+        const prev = previousTriggers[id];
 
         if (!prev) {
           if (trigger.status === 'active') this.startSourceWatcher(trigger);
@@ -252,8 +178,8 @@ class TriggerEngine {
   // ── Event handling ──
 
   async handleEvent(triggerId: string, payload: TriggerEventPayload, options?: { skipChecks?: boolean; _retryCount?: number }) {
-    const store = useTriggerStore.getState();
-    const trigger = store.triggers[triggerId];
+    const store = getTriggerStore();
+    const trigger = store.get(triggerId);
     const skipChecks = options?.skipChecks ?? false;
     const retryCount = options?._retryCount ?? 0;
 
@@ -280,14 +206,14 @@ class TriggerEngine {
       // 2. Filter check
       if (!this.matchFilter(trigger, payload)) {
         console.log(`[Trigger] Filter not matched for ${trigger.name}`);
-        store.addSkippedRun(triggerId, 'filtered', eventSummary);
+        this.appendSkippedRun(store, triggerId, 'filtered', eventSummary);
         return;
       }
 
       // 3. Debounce check
       if (this.isDebounced(trigger, payload)) {
         console.log(`[Trigger] Debounced for ${trigger.name}`);
-        store.addSkippedRun(triggerId, 'debounced', eventSummary);
+        this.appendSkippedRun(store, triggerId, 'debounced', eventSummary);
         return;
       }
     }
@@ -320,7 +246,7 @@ class TriggerEngine {
     this.runningTriggers.add(triggerId);
 
     try {
-      await this.executeAction(trigger, payload);
+      await this.executeAction(store, trigger, payload);
     } finally {
       this.runningTriggers.delete(triggerId);
     }
@@ -328,11 +254,28 @@ class TriggerEngine {
 
   // ── Execution ──
 
-  private async executeAction(trigger: Trigger, payload: TriggerEventPayload) {
+  private appendSkippedRun(
+    store: TriggerStore,
+    triggerId: string,
+    status: 'filtered' | 'debounced',
+    eventSummary: string,
+  ) {
+    const now = Date.now();
+    store.appendRun({
+      id: generateId(),
+      triggerId,
+      conversationId: '',
+      startedAt: now,
+      completedAt: now,
+      status,
+      eventSummary,
+    });
+  }
+
+  private async executeAction(store: TriggerStore, trigger: Trigger, payload: TriggerEventPayload) {
     console.log(`[Trigger] Executing: ${trigger.name} (${trigger.id})`);
 
-    const chatStore = useChatStore.getState();
-    const triggerStore = useTriggerStore.getState();
+    const host = getTriggerHost();
 
     // Determine workspace path: explicit config > file source path > null
     let workspacePath = trigger.action.workspacePath ?? null;
@@ -340,26 +283,27 @@ class TriggerEngine {
       workspacePath = trigger.source.path;
     }
 
-    // Create a hidden conversation (same pattern as scheduler.ts)
-    const conversationId = chatStore.createConversation(
-      workspacePath,
-      { triggerId: trigger.id, projectId: trigger.projectId, skipActivate: true }
-    );
-
-    // Set conversation title
     const timeStr = new Date().toLocaleString('zh-CN', {
       month: '2-digit',
       day: '2-digit',
       hour: '2-digit',
       minute: '2-digit',
     });
-    chatStore.renameConversation(conversationId, `[Trigger] ${trigger.name} - ${timeStr}`);
+    const conversationId = await host.createConversation(trigger, workspacePath, `[Trigger] ${trigger.name} - ${timeStr}`);
 
     // Event summary for run history (truncate to 200 chars)
     const eventSummary = JSON.stringify(payload.data).slice(0, 200);
 
     // Start run tracking
-    const runId = triggerStore.startRun(trigger.id, conversationId, eventSummary);
+    const run: TriggerRun = {
+      id: generateId(),
+      triggerId: trigger.id,
+      conversationId,
+      startedAt: Date.now(),
+      status: 'running',
+      eventSummary,
+    };
+    store.appendRun(run);
 
     // Build prompt with $EVENT_DATA substitution
     let prompt = trigger.action.prompt;
@@ -382,7 +326,7 @@ class TriggerEngine {
     const actionWithWorkspace = workspacePath
       ? { ...trigger.action, workspacePath }
       : trigger.action;
-    const authorizationScopeId = createAuthorizationScope(
+    const authorizationScopeId = host.createAuthorizationScope(
       (actionWithWorkspace.capability ?? 'read_tools') === 'full'
         ? { shell: 'full' }
         : undefined,
@@ -390,7 +334,7 @@ class TriggerEngine {
 
     // U7 — same run-report window the scheduler captures, for the same reason
     // (Ruling 2): a monotonic cursor, taken before any tool can fire.
-    const browserSignalCursor = getBrowserSignalCursor();
+    const browserSignalCursor = host.getBrowserSignalCursor();
     let reportOutcome = browserRunReportOutcomeFor('error', false);
     /** F7 — built once, read by the IM summary and by the card. */
     let report: BrowserRunReportSnapshot | null | undefined;
@@ -409,15 +353,15 @@ class TriggerEngine {
       */
       const approvalTarget =
         trigger.output?.enabled === true && trigger.output.target === 'im_channel'
-          ? resolveUnattendedImTarget(trigger.output)
+          ? getChannelReader().resolveApprovalTarget(trigger.output)
           : null;
-      const callbacks = resolveTriggerCallbacks(actionWithWorkspace, {
+      const callbacks = host.resolveTriggerCallbacks(actionWithWorkspace, {
         authorizationScopeId,
         conversationId,
         ...(approvalTarget !== null ? { imTarget: approvalTarget } : {}),
         runLabel: trigger.name,
       });
-      const result = await runAgentLoopDispatched(conversationId, prompt, {
+      const result = await startRun({ conversationId, message: prompt, hidden: true, source: 'trigger' }, {
         commandConfirmCallback: callbacks.commandConfirmCallback,
         filePermissionCallback: callbacks.filePermissionCallback,
         blockedTools: callbacks.blockedTools,
@@ -437,11 +381,12 @@ class TriggerEngine {
         },
         initiatedBy: 'automation',
       });
+      if (result.reason === 'queued') return;
 
       const abortedByBrowserDenials =
         result.reason === 'aborted' && result.abortCause === BROWSER_DENIAL_ABORT_CAUSE;
       reportOutcome = browserRunReportOutcomeFor(result.reason, abortedByBrowserDenials);
-      report = buildUnattendedBrowserReport({
+      report = host.buildBrowserReport({
         conversationId,
         sinceSeq: browserSignalCursor,
         outcome: reportOutcome,
@@ -463,7 +408,7 @@ class TriggerEngine {
           : result.reason === 'no_progress' ? 'Stopped: the model produced no usable tool calls'
           : 'Unknown error'
         );
-        useTriggerStore.getState().errorRun(trigger.id, runId, errorMsg);
+        store.updateRun(run.id, { status: 'error', completedAt: Date.now(), error: errorMsg });
         console.log(`[Trigger] ${result.reason}: ${trigger.name}`, result.error ?? '');
         await this.pushOutcome(trigger, runOutcome, payload);
         outcomePushed = true;
@@ -473,7 +418,7 @@ class TriggerEngine {
         console.log(`[Trigger] hit turn limit (partial result delivered): ${trigger.name}`);
       }
 
-      useTriggerStore.getState().completeRun(trigger.id, runId);
+      store.updateRun(run.id, { status: 'completed', completedAt: Date.now() });
 
       // Cache trigger result for channel follow-up context (IM source only)
       if (trigger.source.type === 'im') {
@@ -491,22 +436,17 @@ class TriggerEngine {
       // Output push — send results to IM channel or webhook
       if (trigger.output?.enabled) {
         const replyContext = (payload as TriggerEventPayload & { _replyContext?: IMReplyContext })._replyContext;
-        await this.pushOutput(trigger, runId, conversationId, payload, runOutcome, replyContext);
+        await this.pushOutput(store, trigger, run, payload, runOutcome, replyContext);
         outcomePushed = true;
       }
 
-      notifyTriggerCompleted(trigger.name);
-      const t = getI18n();
-      useToastStore.getState().addToast({
-        type: 'success',
-        title: t.trigger.triggerCompleted.replace('{name}', trigger.name),
-      });
+      getNotifier().notify({ kind: 'done', conversationId, text: trigger.name });
       console.log(`[Trigger] Completed: ${trigger.name}`);
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
-      useTriggerStore.getState().errorRun(trigger.id, runId, errorMsg);
+      store.updateRun(run.id, { status: 'error', completedAt: Date.now(), error: errorMsg });
       // F7 — same as the branch above; `reportOutcome` is still 'error'.
-      report = buildUnattendedBrowserReport({
+      report = host.buildBrowserReport({
         conversationId,
         sinceSeq: browserSignalCursor,
         outcome: reportOutcome,
@@ -519,20 +459,14 @@ class TriggerEngine {
         );
         // No latch here: this IS the last statement that can push.
       }
-      notifyTriggerError(trigger.name);
-      const t = getI18n();
-      useToastStore.getState().addToast({
-        type: 'error',
-        title: t.trigger.triggerError.replace('{name}', trigger.name),
-        message: errorMsg.slice(0, 100),
-      });
+      host.notify('runFailed', trigger.name, errorMsg);
       console.error(`[Trigger] Error: ${trigger.name}`, err);
     } finally {
       // U7 — after the output push, for every terminal. See the scheduler's
       // copy for why both of those matter. F7 — the snapshot was built above
       // so the IM summary and this card come from one aggregation.
-      appendBrowserRunReportMessage({ conversationId, report: report ?? null });
-      disposeAuthorizationScope(authorizationScopeId);
+      host.appendBrowserReport({ conversationId, report: report ?? null });
+      host.disposeAuthorizationScope(authorizationScopeId);
     }
   }
 
@@ -544,9 +478,8 @@ class TriggerEngine {
    * Mirrors `scheduler.pushOutcomeToIMChannel`: every non-delivering terminal
    * used to push nothing at all, so a trigger bound to a chat went silent in
    * exactly the cases a person needs to hear about. Deliberately does NOT read
-   * the conversation (a failed run's last message is not an answer) and does
-   * NOT touch `updateRunOutput` — the run produced no output, and marking one
-   * as 'sent' would say it did.
+   * the conversation (a failed run's last message is not an answer).
+   * The run's output status tracks the answer delivery path.
    *
    * Never throws: it runs on the failure paths, including the outer catch.
    *
@@ -578,7 +511,7 @@ class TriggerEngine {
     */
     if (
       trigger.output.target === 'im_channel'
-      && !isImOutputChannelEnabled(trigger.output.outputChannelId)
+      && (!trigger.output.outputChannelId || getChannelReader().get(trigger.output.outputChannelId)?.enabled !== true)
     ) {
       console.warn(`[Trigger] Outcome push skipped — channel disabled: ${trigger.name}`);
       return;
@@ -601,7 +534,7 @@ class TriggerEngine {
         metadata: unattendedRunOutcomeMetadata(outcome),
       };
       const replyContext = (payload as TriggerEventPayload & { _replyContext?: IMReplyContext })._replyContext;
-      const { success, error } = await outputSender.send(trigger.output, message, replyContext);
+      const { success, error } = await getTriggerHost().output.send(trigger.output, message, replyContext);
       if (!success) {
         console.warn(`[Trigger] Outcome push failed for ${trigger.name}: ${error}`);
       }
@@ -611,21 +544,19 @@ class TriggerEngine {
   }
 
   private async pushOutput(
+    store: TriggerStore,
     trigger: Trigger,
-    runId: string,
-    conversationId: string,
+    run: TriggerRun,
     payload: TriggerEventPayload,
     outcome: UnattendedRunOutcome,
     replyContext?: IMReplyContext,
   ) {
     if (!trigger.output) return;
 
-    useTriggerStore.getState().updateRunOutput(trigger.id, runId, 'pending');
+    const host = getTriggerHost();
+    store.updateRun(run.id, { outputStatus: 'pending' });
 
-    const startedAt = useTriggerStore
-      .getState()
-      .triggers[trigger.id]?.runs.find((r) => r.id === runId)?.startedAt;
-    const runTimeMs = startedAt ? Date.now() - startedAt : 0;
+    const runTimeMs = Date.now() - run.startedAt;
     const runTimeStr = runTimeMs > 0 ? `${Math.round(runTimeMs / 1000)}s` : '';
 
     const context: OutputContext = {
@@ -644,7 +575,7 @@ class TriggerEngine {
       runOutcome: formatUnattendedOutcomeLine(outcome, getI18n()),
     };
 
-    const answer = outputSender.buildMessage(conversationId, trigger.output, context);
+    const answer = host.output.buildMessage(run.conversationId, trigger.output, context);
     /*
       F7, as amended by the batch-8 ruling: the ending goes in front of the
       answer only where a PERSON reads it. A webhook body and a
@@ -659,35 +590,26 @@ class TriggerEngine {
         : answer.content,
       metadata: { ...answer.metadata, ...unattendedRunOutcomeMetadata(outcome) },
     };
-    const { success, error } = await outputSender.send(trigger.output, message, replyContext);
+    const { success, error } = await host.output.send(trigger.output, message, replyContext);
 
-    useTriggerStore
-      .getState()
-      .updateRunOutput(trigger.id, runId, success ? 'sent' : 'failed', error);
+    store.updateRun(run.id, {
+      outputStatus: success ? 'sent' : 'failed',
+      ...(success ? { outputSentAt: Date.now() } : {}),
+      ...(error ? { outputError: error } : {}),
+    });
 
-    const t = getI18n();
     if (!success) {
       console.warn(`[Trigger] Output push failed for ${trigger.name}: ${error}`);
-      useToastStore.getState().addToast({
-        type: 'error',
-        title: t.trigger.outputPushFailed.replace('{name}', trigger.name),
-        message: error?.slice(0, 100),
-      });
-      notifyTriggerError(trigger.name);
+      host.notify('outputFailed', trigger.name, error);
     } else {
       console.log(`[Trigger] Output pushed: ${trigger.name}`);
-      useToastStore.getState().addToast({
-        type: 'success',
-        title: t.trigger.outputPushSent.replace('{name}', trigger.name),
-      });
+      host.notify('outputSent', trigger.name);
     }
   }
 
   // ── Filter matching ──
 
   private matchFilter(trigger: Trigger, payload: TriggerEventPayload): boolean {
-    const { filter } = trigger;
-
     // Sender match filter (IM source only)
     if (trigger.source.type === 'im' && trigger.source.senderMatch) {
       const senderName = String(payload.data?.sender ?? '');
@@ -698,33 +620,7 @@ class TriggerEngine {
       }
     }
 
-    // Determine text to match against (supports nested paths like "data.content")
-    let text: string;
-    if (filter.field) {
-      const value = filter.field.split('.').reduce<unknown>((obj, key) => {
-        if (obj && typeof obj === 'object') return (obj as Record<string, unknown>)[key];
-        return undefined;
-      }, payload.data);
-      text = value !== undefined ? String(value) : JSON.stringify(payload.data);
-    } else {
-      text = JSON.stringify(payload.data);
-    }
-
-    switch (filter.type) {
-      case 'always':
-        return true;
-      case 'keyword':
-        return (filter.keywords ?? []).some((kw) => text.includes(kw));
-      case 'regex':
-        try {
-          return new RegExp(filter.pattern ?? '').test(text);
-        } catch {
-          console.warn(`[Trigger] Invalid regex: ${filter.pattern}`);
-          return false;
-        }
-      default:
-        return false;
-    }
+    return matchesEventFilter(trigger, payload.data);
   }
 
   // ── Debounce ──
@@ -759,28 +655,14 @@ class TriggerEngine {
   // ── Quiet hours ──
 
   private isQuietHours(trigger: Trigger): boolean {
-    if (!trigger.quietHours?.enabled) return false;
-
     const now = new Date();
-    const hhmm = now.getHours() * 100 + now.getMinutes();
-
-    const [sh, sm] = trigger.quietHours.start.split(':').map(Number);
-    const [eh, em] = trigger.quietHours.end.split(':').map(Number);
-    const start = sh * 100 + sm;
-    const end = eh * 100 + em;
-
-    if (start > end) {
-      // Crosses midnight: e.g. 22:00 ~ 08:00
-      return hhmm >= start || hhmm < end;
-    }
-    return hhmm >= start && hhmm < end;
+    return withinQuietHours(trigger.quietHours, now.getHours() * 100 + now.getMinutes());
   }
 
   // ── Source watchers ──
 
   private setupSourceWatchers() {
-    const store = useTriggerStore.getState();
-    for (const trigger of Object.values(store.triggers)) {
+    for (const trigger of getTriggerStore().list()) {
       if (trigger.status !== 'active') continue;
       this.startSourceWatcher(trigger);
     }
@@ -819,59 +701,38 @@ class TriggerEngine {
     if (this.fileWatchers.has(trigger.id)) return; // already watching
 
     const { path: watchPath, events: watchEvents, pattern } = trigger.source;
+    const host = getTriggerHost();
 
     try {
-      const unwatch = await watch(watchPath, (event) => {
-        // Tauri 2.0 event.type can be a string ("create") or object ({ create: { kind: "file" } })
-        let eventType: string;
-        if (typeof event.type === 'string') {
-          eventType = event.type;
-        } else if (event.type && typeof event.type === 'object') {
-          // Extract first key from object format: { create: {...} } → "create"
-          eventType = Object.keys(event.type as Record<string, unknown>)[0] ?? '';
-        } else {
-          eventType = String(event.type);
-        }
-        const mappedType =
-          eventType === 'create' ? 'create' :
-          eventType === 'modify' ? 'modify' :
-          eventType === 'remove' ? 'delete' : null;
-
-        if (!mappedType) return;
-        if (!watchEvents.includes(mappedType as 'create' | 'modify' | 'delete')) return;
+      const unwatch = await host.watchFiles(watchPath, (event) => {
+        if (!watchEvents.includes(event.type)) return;
 
         // Pattern filter
-        const paths = Array.isArray(event.paths) ? event.paths : [];
         const matchedPaths = pattern
-          ? paths.filter((p) => {
+          ? event.paths.filter((p) => {
               const fileName = p.split('/').pop() ?? '';
               return matchGlob(fileName, pattern);
             })
-          : paths;
+          : event.paths;
 
         if (matchedPaths.length === 0) return;
 
         const payload = {
           data: {
-            event: mappedType,
+            event: event.type,
             paths: matchedPaths,
             watchPath,
           },
         };
 
         this.handleEvent(trigger.id, payload);
-      }, { recursive: true });
+      });
 
       this.fileWatchers.set(trigger.id, unwatch);
       console.log(`[Trigger] File watcher started: ${trigger.name} → ${watchPath}`);
     } catch (err) {
       console.error(`[Trigger] Failed to start file watcher for ${trigger.name}:`, err);
-      const t = getI18n();
-      useToastStore.getState().addToast({
-        type: 'error',
-        title: t.trigger.triggerError.replace('{name}', trigger.name),
-        message: err instanceof Error ? err.message : String(err),
-      });
+      host.notify('watchFailed', trigger.name, err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -914,7 +775,7 @@ class TriggerEngine {
     this.imTriggersMap.get(channelId)!.add(trigger.id);
 
     // Resolve channel name for logging
-    const channel = useIMChannelStore.getState().channels[channelId];
+    const channel = getChannelReader().get(channelId);
     const channelName = channel?.name ?? channelId;
     console.log(`[Trigger] IM listener registered: ${trigger.name} → channel "${channelName}"`);
   }
@@ -937,16 +798,16 @@ class TriggerEngine {
    * If > 0, the dispatcher will NOT forward the message to channelRouter.
    */
   tryMatchIMTriggers(message: NormalizedIMMessage): number {
-    const store = useTriggerStore.getState();
-    const channelStore = useIMChannelStore.getState();
+    const store = getTriggerStore();
+    const channelReader = getChannelReader();
     let dispatched = 0;
 
     for (const [channelId, triggerIds] of this.imTriggersMap) {
-      const channel = channelStore.channels[channelId];
+      const channel = channelReader.get(channelId);
       if (!channel || channel.platform !== message.platform) continue;
 
       for (const triggerId of triggerIds) {
-        const trigger = store.triggers[triggerId];
+        const trigger = store.get(triggerId);
         if (!trigger || trigger.status !== 'active') continue;
         if (trigger.source.type !== 'im') continue;
 
@@ -1008,7 +869,7 @@ class TriggerEngine {
   }
 
   private extractLastAIReply(conversationId: string): string | null {
-    const conv = useChatStore.getState().conversations[conversationId];
+    const conv = getTriggerHost().readConversation(conversationId);
     if (!conv) return null;
     const lastAI = [...conv.messages].reverse().find((m) => m.role === 'assistant');
     if (!lastAI) return null;

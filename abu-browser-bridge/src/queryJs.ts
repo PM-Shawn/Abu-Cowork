@@ -22,6 +22,8 @@ interface EvaluateQueryJsOptions {
   timeoutMs?: number;
   htmlLimitBytes?: number;
   outputLimitChars?: number;
+  workerSource?: string;
+  signal?: AbortSignal;
 }
 
 function byteLength(value: string): number {
@@ -42,6 +44,7 @@ export async function evaluateQueryJsOnHtml(
   code: string,
   options: EvaluateQueryJsOptions = {},
 ): Promise<string> {
+  options.signal?.throwIfAborted();
   const htmlLimitBytes = options.htmlLimitBytes ?? QUERY_JS_HTML_LIMIT_BYTES;
   const size = byteLength(html);
   if (size > htmlLimitBytes) {
@@ -51,11 +54,14 @@ export async function evaluateQueryJsOnHtml(
     );
   }
 
-  const worker = new Worker(new URL('./queryJsWorker.mjs', import.meta.url), {
+  const workerUrl = options.workerSource === undefined ? new URL('./queryJsWorker.mjs', import.meta.url)
+    : new URL(`data:text/javascript;base64,${Buffer.from(options.workerSource).toString('base64')}`);
+  const worker = new Worker(workerUrl, {
     workerData: { html, code },
     resourceLimits: QUERY_JS_WORKER_RESOURCE_LIMITS,
   });
 
+  let abort: (() => void) | undefined;
   try {
     const message = await new Promise<QueryJsWorkerMessage>((resolve, reject) => {
       const timeoutMs = options.timeoutMs ?? QUERY_JS_TIMEOUT_MS;
@@ -63,6 +69,9 @@ export async function evaluateQueryJsOnHtml(
         void worker.terminate();
         reject(new Error(`query_js timed out after ${Math.round(timeoutMs / 1000)}s`));
       }, timeoutMs);
+      abort = () => { clearTimeout(timer); reject(options.signal!.reason); };
+      options.signal?.addEventListener('abort', abort, { once: true });
+      if (options.signal?.aborted) abort();
 
       worker.once('message', (value: QueryJsWorkerMessage) => {
         clearTimeout(timer);
@@ -81,6 +90,7 @@ export async function evaluateQueryJsOnHtml(
     if (!message.ok) throw new Error(message.error || 'query_js failed');
     return trimToBudget(message.json ?? 'null', options.outputLimitChars);
   } finally {
+    if (abort) options.signal?.removeEventListener('abort', abort);
     await worker.terminate().catch(() => undefined);
   }
 }

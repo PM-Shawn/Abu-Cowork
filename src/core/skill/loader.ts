@@ -4,7 +4,8 @@ import { readTextFile, readDir, exists, lstat } from '@tauri-apps/plugin-fs';
 import { homeDir, appDataDir, resolve, resolveResource } from '@tauri-apps/api/path';
 import type { Skill, SkillMetadata, SkillHookEntry, SkillSource } from '../../types';
 import { joinPath, getParentDir, normalizeSeparators } from '../../utils/pathUtils';
-import { sanitizePath } from '../memdir/paths';
+import { resolveProjectKey } from '../memdir/projectKey';
+import { prepareProject } from '@/core/memdir/projectAccess';
 import { pluginSkillLocations } from '../plugin/skillRoots';
 import { scanPluginPackage } from '../plugin/fsOps';
 import { isEnterpriseModuleActive } from '../enterprise/entitlement';
@@ -172,7 +173,7 @@ export class SkillLoader {
   private nameClaims: Array<{ name: string; source: SkillSource }> = [];
   /** Skills the first-win rule dropped, with the source they came from. */
   private shadowed: Skill[] = [];
-  /** Last workspace this loader was discovered against (null = global-only). */
+  /** Last workspace path this loader was discovered against. */
   private currentWorkspace: string | null = null;
   /** Scans in flight, and the number of the newest one started (only that one may publish). */
   private scansInFlight = new Set<Promise<unknown>>();
@@ -216,6 +217,8 @@ export class SkillLoader {
    *   WITH workspacePath:
    *     1. {workspace}/.abu/skills/              (project, git-shareable)
    *     2. {workspace}/.agents/skills/           (project-standard)
+   *
+   *   WITH projectKey or workspacePath:
    *     3. ~/.abu/projects/<key>/skills/         (workspace-auto, agent-written)
    *     4. ~/.abu/projects/<key>/skills/drafts/ (draft, pending review)
    *
@@ -224,20 +227,32 @@ export class SkillLoader {
    *     6. ~/.agents/skills/                     (standard cross-client)
    *     7. ~/.abu/plugin-packages/…/skills/      (plugin, below the user's own)
    *     8. <resource>/builtin-skills/            (bundled)
-   *
-   * With `workspacePath=null`, steps 1-4 are skipped and the loader
-   * returns only the global + builtin set.
    */
-  async discoverSkills(workspacePath?: string | null): Promise<SkillMetadata[]> {
-    const seq = ++this.scanSeq;
-    const scan = this.scan(workspacePath ?? null, seq);
+  async discoverSkills(workspacePath?: string | null, projectKey?: string): Promise<SkillMetadata[]> {
+    if (!workspacePath || projectKey !== undefined) return this.discoverWorkspaceSkills(workspacePath, projectKey);
+    return this.trackScan(this.scanProject(workspacePath, ++this.scanSeq));
+  }
+
+  private async scanProject(workspacePath: string, seq: number) {
+    const [project] = await Promise.allSettled([prepareProject(workspacePath)]);
+    if (project.status === 'rejected') console.warn('[SkillLoader] Project skills and drafts unavailable');
+    return this.scan(workspacePath, project.status === 'fulfilled' ? project.value : undefined, seq);
+  }
+
+  /** A mounted workspace may have a stable project identity independent of its path. */
+  async discoverWorkspaceSkills(workspacePath: string | null | undefined, projectKey: string | undefined): Promise<SkillMetadata[]> {
+    const key = resolveProjectKey(null, projectKey);
+    return this.trackScan(this.scan(workspacePath ?? null, key, ++this.scanSeq));
+  }
+
+  private trackScan(scan: Promise<SkillMetadata[]>) {
     const settled = (): void => { this.scansInFlight.delete(scan); };
     this.scansInFlight.add(scan);
     scan.then(settled, settled);
     return scan;
   }
 
-  private async scan(workspacePath: string | null, seq: number): Promise<SkillMetadata[]> {
+  private async scan(workspacePath: string | null, key: string | undefined, seq: number): Promise<SkillMetadata[]> {
     const found: ScanResult = { skills: new Map(), nameClaims: [], shadowed: [] };
 
     const home = await homeDir();
@@ -277,16 +292,13 @@ export class SkillLoader {
         { path: joinPath(workspacePath, '.abu/skills'), source: 'project' },
         { path: joinPath(workspacePath, '.agents/skills'), source: 'project-standard' },
       );
-      // Agent auto-write + drafts land under ~/.abu/projects/<sanitized>/, aligned
-      // with the memdir key-sanitization convention so memory + skills share the
-      // same per-workspace namespace on disk.
-      //
+    }
+    if (key !== undefined) {
       // NOTE: drafts dir is "drafts" (visible), not ".drafts" (hidden). Tauri's
       // fs plugin glob scopes ($HOME/**) follow Unix glob rules where **
       // does not traverse dot-prefixed directories — a hidden drafts/ dir
       // would be read-blocked at the capability layer. The visible name lets
       // $HOME/.abu/** cover it without per-path capability entries.
-      const key = sanitizePath(normalizeSeparators(workspacePath));
       dirs.push(
         { path: joinPath(home, '.abu/projects', key, 'skills'), source: 'workspace-auto' },
         { path: joinPath(home, '.abu/projects', key, 'skills/drafts'), source: 'draft' },

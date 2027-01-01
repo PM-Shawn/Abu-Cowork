@@ -1,4 +1,5 @@
-import type { ToolExecutionContext, ToolResultContent } from '@/types';
+import type { ToolResultContent } from '@/types';
+import type { ReadFileContext } from '@/core/tools/fileOperationHost';
 import { getBaseName } from '@/utils/pathUtils';
 import { getI18n, format } from '@/i18n';
 import { readFile as readBinFile } from '../fsBridge';
@@ -307,7 +308,7 @@ async function renderPictures(
   filePath: string,
   pictures: readonly OfficePicture[],
   options: Record<string, unknown>,
-  context?: ToolExecutionContext,
+  context?: ReadFileContext,
 ): Promise<{ views: OfficeImageProbe['views'] } | { problem: string } | { aborted: true }> {
   const outcome = await runDocumentProbe<OfficeImageProbe>(filePath, 'office-image', { ...options, parts: pictures.map((p) => p.part) }, context);
   switch (outcome.status) {
@@ -341,7 +342,7 @@ async function showPicture(
   filePath: string,
   manifest: OfficeManifest,
   params: DocumentReadParams,
-  context?: ToolExecutionContext,
+  context?: ReadFileContext,
 ): Promise<DocumentReadOutcome> {
   const fileName = getBaseName(filePath);
   const picture = manifest.pictures.find((p) => p.index === params.imageIndex);
@@ -372,7 +373,7 @@ async function attachPictures(
   filePath: string,
   manifest: OfficeManifest,
   vision: boolean,
-  context?: ToolExecutionContext,
+  context?: ReadFileContext,
 ): Promise<{ shown: OfficePicture[]; blocks: ToolResultContent[]; problem?: string; failed?: string[] } | { aborted: true }> {
   const drawable = bodyPictures(manifest).filter((p) => p.renderable);
   if (!vision || drawable.length === 0 || drawable.length > OFFICE_AUTO_IMAGE_MAX) return { shown: [], blocks: [] };
@@ -524,7 +525,7 @@ function isZipDataError(err: unknown): err is Error {
 export async function readOffice(
   filePath: string,
   params: DocumentReadParams,
-  context?: ToolExecutionContext,
+  context?: ReadFileContext,
 ): Promise<DocumentReadOutcome> {
   if (params.pages) {
     return { kind: 'done', result: 'Error: pages is for PDF files. A read of this file shows all of it; its pictures are numbered for image_index.' };

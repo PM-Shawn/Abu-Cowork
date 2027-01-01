@@ -8,6 +8,8 @@
  * UI wiring and loop integration are intentionally absent here (later slices).
  */
 import { TOOL_NAMES } from '@/core/tools/toolNames';
+import { getI18n } from '@/i18n';
+import type { ToolExecutionContext } from '@/types';
 
 // ── State Type ──
 
@@ -134,6 +136,16 @@ export const READONLY_FALLBACK_TOOLS: ReadonlySet<string> = new Set([
 
 // ── Gate Decision ──
 
+/**
+ * Whether the user must confirm the plan of a strict team in this run. A scheduled or triggered run
+ * has nobody to confirm it.
+ */
+export function teamPlanNeedsUser(
+  context: Pick<ToolExecutionContext, 'teamRequirePlanApproval' | 'interactionMode' | 'waitsForUser'> | undefined,
+): boolean {
+  return context?.teamRequirePlanApproval === true && (context.interactionMode !== 'background' || context.waitsForUser === true);
+}
+
 export interface PlanGateParams {
   toolName: string;
   /** From ToolDefinition.readOnly — undefined if not declared on the tool. */
@@ -169,6 +181,6 @@ export function evaluatePlanGate(params: PlanGateParams): PlanGateResult {
 
   return {
     allow: false,
-    reason: '计划模式:批准前仅允许只读操作,请先用 report_plan 提交计划等待用户批准。',
+    reason: getI18n().toolResult.memory.planGateBlocked,
   };
 }

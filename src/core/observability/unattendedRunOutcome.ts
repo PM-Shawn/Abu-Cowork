@@ -49,7 +49,7 @@ import { format, type TranslationDict } from '../../i18n';
 import { normalizeBrowserOrigin, type BrowserDenialReasonCode } from '../permissions/browserToolPolicy';
 // The same spelling the upload confirmation uses, so 「1.2 MB」 means the same
 // thing wherever a person meets a file size in this product.
-import { formatBytes } from '../permissions/browserUploadFiles';
+import { formatBytes } from '@/utils/formatFileSize';
 import {
   MAX_REPORT_ARTIFACTS,
   type BrowserRunReportArtifact,

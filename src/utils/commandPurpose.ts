@@ -3,13 +3,13 @@
  * ("把合同第 18 页转成图片"), and the checks that decide whether it may be shown.
  *
  * The purpose is what a person who knows nothing about code reads in the step
- * list and in the approval window, so it is shown only when it reads like a
+ * list and on the approval card, so it is shown only when it reads like a
  * sentence: single line, bounded length, and not the command or a file path
  * pasted back. Anything else counts as missing and the caller falls back to a
  * generic label. The raw command is always shown with it: in the opened step,
- * and in the approval window right under the purpose line.
+ * and on the approval card right under the purpose line.
  *
- * Desktop only. The IM approval prompt (`core/im/pendingApprovals.ts`) does not
+ * Shown on the desktop, for a task here and for one in the cloud. The IM approval prompt (`core/im/pendingApprovals.ts`) does not
  * carry the purpose; text that goes into that prompt is cleaned with
  * `sanitizeUntrustedPromptField`, which also removes the prompt's fence characters.
  */

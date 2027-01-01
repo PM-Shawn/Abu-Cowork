@@ -1,13 +1,13 @@
 import type { ToolDefinition } from '@/types';
 import { agentRegistry } from '@/core/agent/registry';
 import { effectiveRoleId, ensureRoleId } from '@/core/team/roleIdentity';
-import { isValidNewAvatar } from '@/core/tools/definitions/agentTools';
+import { isValidNewAvatar } from '@/core/tools/definitions/saveItemTool';
+import { teamToolSpec } from '@/core/tools/definitions/teamToolSpec';
 import { isBuiltinTeam } from '@/core/team/builtinTeams';
 import { isPluginTeam } from '@/core/team/pluginTeams';
 import { getVisibleTeams, useTeamStore } from '@/stores/teamStore';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { getI18n, format } from '@/i18n';
-import { TOOL_NAMES } from '@/core/tools/toolNames';
 
 const optionalStrings = ['description', 'intro', 'avatar', 'leaderNote'] as const;
 const optionalLists = ['expertise', 'samplePrompts'] as const;
@@ -17,24 +17,7 @@ function isStringList(value: unknown): value is string[] {
 }
 
 export const saveTeamTool: ToolDefinition = {
-  name: TOOL_NAMES.SAVE_TEAM,
-  description: 'Create or modify a persistent team when the user asks. An existing team with the same name has its roster replaced. Pass exact available agent names for leader and members; unknown or unavailable names fail without saving the team. Omitted optional fields are preserved on updates; pass an empty string or array to clear a field, or false to disable plan approval. This tool never deletes teams.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      name: { type: 'string', description: 'Team name; an existing name replaces that team.' },
-      leader: { type: 'string', description: 'Exact agent name of the team leader.' },
-      members: { type: 'array', items: { type: 'string' }, description: 'Exact agent names; the leader is included automatically.' },
-      description: { type: 'string', description: 'One sentence describing the team.' },
-      intro: { type: 'string', description: 'Brief first-contact greeting that invites the user to describe their goal. Not a description or a task prompt.' },
-      expertise: { type: 'array', items: { type: 'string' }, description: 'Display-only areas of expertise, usually three.' },
-      samplePrompts: { type: 'array', items: { type: 'string' }, description: 'Suggested questions, usually three; clicking only prefills a new chat.' },
-      avatar: { type: 'string', description: 'Optional valid built-in icon reference, e.g. icon:chart-bar/blue, or one emoji. Empty clears the avatar.' },
-      requirePlanApproval: { type: 'boolean', description: 'Whether the leader waits for user approval before executing its plan. Defaults to false on creation; omitted preserves the setting on updates.' },
-      leaderNote: { type: 'string', description: 'Extra instructions for the leader when working with this team.' },
-    },
-    required: ['name', 'leader', 'members'],
-  },
+  ...teamToolSpec,
   // `context` is unused: the run-permission ceiling and the user confirmation
   // are the registry's self-extension gate (`classifySelfExtension` +
   // `checkToolApproval`), so a team write is gated in exactly one place.

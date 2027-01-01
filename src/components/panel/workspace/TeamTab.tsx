@@ -10,12 +10,13 @@ import { useI18n, format } from '@/i18n';
 import { useVisibleTeams } from '@/core/team/useVisibleTeams';
 import { localizedTeam } from '@/core/team/localizedTeam';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
+import { useServedTeam } from '@/hooks/useServedTeam';
 import { usePreviewStore } from '@/stores/previewStore';
 import AgentAvatar from '@/components/common/AgentAvatar';
 import TeamAvatar from '@/components/team/TeamAvatar';
-import type { DispatchStatus } from '@/components/team/teamDispatches';
+import StopDispatchButton from '@/components/team/StopDispatchButton';
+import { stopTargetOf, type DispatchStatus } from '@/components/team/teamDispatches';
 import { memberDefByName, useTeamDispatches } from '@/components/team/useTeamDispatches';
-import { requestDispatchCancel } from '@/core/agent/dispatchCancel';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { appendToComposerDraft, getComposerDraftKey, getComposerDraftScopeForEnterpriseMode } from '@/stores/composerDraftStore';
 
@@ -64,6 +65,7 @@ export default function TeamTab({ conversationId }: { conversationId: string }) 
   });
   const openSubagent = usePreviewStore((s) => s.openSubagent);
   const { team, dispatches, members } = useTeamDispatches(conversationId);
+  const served = useServedTeam(conversationId);
   const draftScope = useEnterpriseStore((state) => getComposerDraftScopeForEnterpriseMode(state.mode));
   const appendInstruction = (member: string) => {
     const text = format(t.team.followUpMemberAppend, { member });
@@ -100,7 +102,7 @@ export default function TeamTab({ conversationId }: { conversationId: string }) 
     return agent?.displayNames?.[locale] ?? name;
   };
   const stored = teams.find((entry) => entry.id === team.teamId);
-  const teamAvatar = stored?.avatar;
+  const teamAvatar = (stored ?? served)?.avatar;
   const teamName = stored ? localizedTeam(stored, locale).name : team.teamName;
   const runningCount = members.filter((member) => member.status === 'running').length;
 
@@ -172,6 +174,7 @@ export default function TeamTab({ conversationId }: { conversationId: string }) 
                       <ul className="mt-2 space-y-1">
                         {member.dispatches.map((d, index) => {
                           const stalled = stalledMinutes(d);
+                          const stop = stopTargetOf(d);
                           return (
                             <li key={d.key}>
                               <Pressable
@@ -191,18 +194,11 @@ export default function TeamTab({ conversationId }: { conversationId: string }) 
                                 <span className="shrink-0 text-label-tertiary">{format(t.workspace.agentTools, { count: d.stepCount })}</span>
                                 <Icon icon={AppIcons.disclose} size="sm" className="text-label-tertiary" />
                               </Pressable>
-                              {d.live && d.status === 'running' && (
+                              {stop && (
                                 <div className="mt-1">
-                                  <Button
-                                    variant="secondary"
-                                    size="sm"
-                                    icon={AppIcons.stop}
-                                    onClick={() => requestDispatchCancel(d.key)}
-                                    aria-label={format(t.workspace.teamStopDispatch, { member: shownName(member.agent) })}
-                                    title={format(t.workspace.teamStopDispatch, { member: shownName(member.agent) })}
-                                  >
+                                  <StopDispatchButton conversationId={conversationId} target={stop} member={shownName(member.agent)}>
                                     {t.workspace.teamStopDispatchShort}
-                                  </Button>
+                                  </StopDispatchButton>
                                 </div>
                               )}
                             </li>

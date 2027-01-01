@@ -494,6 +494,12 @@ function ensureChild() {
   };
   spawnedChild.on('error', (err) => onGone(err.message));
   spawnedChild.on('close', (code, sig) => onGone(`code=${code} sig=${sig}`));
+  // A failed write is reported here, after `write()` has returned. A helper that
+  // no longer reads its input takes no further call, so it ends with this one.
+  spawnedChild.stdin.on('error', (err) => {
+    onGone(`stdin: ${err.message}`);
+    if (!spawnedChild.killed) spawnedChild.kill('SIGKILL');
+  });
 
   return spawnedChild;
 }
@@ -882,7 +888,9 @@ function createNativeFileSession(targets) {
       return requestScheduler.run(async () => {
         current();
         const result = await callHelper('file_operation', { ...request, action, session }, null, ownerChild);
-        current();
+        // Publication has a final native cancellation check and an irreversible
+        // rename. Preserve its actual result while release waits for cleanup.
+        if (action !== 'publication-write') current();
         return result;
       });
     },

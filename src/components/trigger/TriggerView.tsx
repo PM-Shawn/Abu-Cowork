@@ -62,7 +62,10 @@ const TEMPLATES: TriggerTemplate[] = [
 
 const newestFirst = (triggers: Record<string, Trigger>) => Object.values(triggers).sort((a, b) => b.createdAt - a.createdAt);
 // Where a listener sits in the list as the store has it now.
-const placeOf = (id: string) => newestFirst(useTriggerStore.getState().triggers).findIndex((trigger) => trigger.id === id);
+const placeOf = (id: string) => {
+  const { triggers, cloudTriggers } = useTriggerStore.getState();
+  return newestFirst({ ...triggers, ...cloudTriggers }).findIndex((trigger) => trigger.id === id);
+};
 
 /** One ready-made listener: the button is named after the template and described by what it does. */
 function TemplateCard({ template, onUse }: { template: TriggerTemplate; onUse: (template: TriggerTemplate) => void }) {
@@ -89,11 +92,12 @@ function TemplateCard({ template, onUse }: { template: TriggerTemplate; onUse: (
 export default function TriggerView() {
   const { t } = useI18n();
   const triggers = useTriggerStore((s) => s.triggers);
+  const cloudTriggers = useTriggerStore((s) => s.cloudTriggers);
   const selectedTriggerId = useTriggerStore((s) => s.selectedTriggerId);
 
-  const sortedTriggers = newestFirst(triggers);
+  const sortedTriggers = newestFirst({ ...triggers, ...cloudTriggers });
   // The listener whose page is in view; the list is in view when there is none.
-  const detailId = selectedTriggerId && triggers[selectedTriggerId] ? selectedTriggerId : null;
+  const detailId = selectedTriggerId && (cloudTriggers[selectedTriggerId] || triggers[selectedTriggerId]) ? selectedTriggerId : null;
 
   // The list and a listener's page replace each other under the keyboard; the focus follows them.
   const { root, afterLayer, editorCloseAutoFocus } = useListDetailFocus(detailId, placeOf);

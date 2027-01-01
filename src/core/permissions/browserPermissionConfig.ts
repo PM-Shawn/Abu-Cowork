@@ -1,4 +1,6 @@
-import { normalizeBrowserOrigin, normalizeBrowserOperationPolicy, type BrowserOperationClass } from './browserToolPolicy';
+import { normalizeBrowserOperationPolicy, type BrowserOperationClass } from './browserToolPolicy';
+import { browserPermissionConfigSchema, isExactBrowserPermissionOrigin } from '../../../protocol/src/browserPermissions';
+export { isExactBrowserPermissionOrigin };
 import { resolveBrowserPermissionDefault, type BrowserDefaultDecision, type BrowserPermissionResource, type BrowserSiteOverride } from './browserPermissionDefaults';
 
 export const BROWSER_PERMISSION_RESOURCES = ['browse', 'upload', 'script'] as const;
@@ -30,33 +32,11 @@ function record(value: unknown): value is Record<string, unknown> {
 export function isBrowserDefaultDecision(value: unknown): value is BrowserDefaultDecision {
   return value === 'allow' || value === 'ask' || value === 'deny';
 }
-export function isExactBrowserPermissionOrigin(origin: string): boolean {
-  return normalizeBrowserOrigin(origin) === origin;
-}
-function validOverrides(value: Record<string, unknown>): boolean {
-  return BROWSER_PERMISSION_RESOURCES.every((key) => Object.hasOwn(value, key)
-    && (value[key] === 'inherit' || isBrowserDefaultDecision(value[key])));
-}
 
 /** Older V2 blobs have no embedded map; normalizing them does not add grants. */
 export function parseBrowserPermissionConfig(value: unknown): BrowserPermissionConfig | null {
-  if (!record(value) || value.schemaVersion !== 2 || !record(value.defaults) || !record(value.sites)) return null;
-  if (Object.keys(value).some((key) => !['schemaVersion', 'defaults', 'sites', 'embeddedSites'].includes(key))) return null;
-  const defaults = value.defaults;
-  if (Object.keys(defaults).length !== 3 || !BROWSER_PERMISSION_RESOURCES.every((key) => Object.hasOwn(defaults, key) && isBrowserDefaultDecision(defaults[key]))) return null;
-  for (const [origin, rule] of Object.entries(value.sites)) {
-    if (!isExactBrowserPermissionOrigin(origin) || !record(rule) || typeof rule.blocked !== 'boolean') return null;
-    if (Object.keys(rule).length !== 4 || !validOverrides(rule)) return null;
-  }
-  const embeddedSites = Object.hasOwn(value, 'embeddedSites') ? value.embeddedSites : {};
-  if (!record(embeddedSites)) return null;
-  for (const [topOrigin, sites] of Object.entries(embeddedSites)) {
-    if (!isExactBrowserPermissionOrigin(topOrigin) || !record(sites)) return null;
-    for (const [origin, rule] of Object.entries(sites)) {
-      if (!isExactBrowserPermissionOrigin(origin) || !record(rule) || Object.keys(rule).length !== 3 || !validOverrides(rule)) return null;
-    }
-  }
-  return { ...value, embeddedSites } as unknown as BrowserPermissionConfig;
+  const parsed = browserPermissionConfigSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
 }
 
 /** Configuration only: execution still checks approval, frame identity and run limits. */

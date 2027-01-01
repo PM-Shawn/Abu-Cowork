@@ -100,6 +100,14 @@ describe('resolveSubagentToolNames', () => {
       toolNames: ['read_file'],
     });
   });
+
+  it('leaves the plan to the conversation, for a member and for the expert that owns the user turn', () => {
+    for (const agent of [{}, { tools: ['*'] }, { tools: ['read_file', 'report_plan'] }]) {
+      for (const ownsUserTurn of [false, true]) {
+        expect(resolveSubagentToolNames(['read_file', 'report_plan'], agent, undefined, undefined, { ownsUserTurn }).toolNames).toEqual(['read_file']);
+      }
+    }
+  });
 });
 
 // System-configuration tools a member may never hold, however its card, the

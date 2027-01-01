@@ -273,7 +273,7 @@ test('throws when the conversation does not own the command', () => {
   assert.equal(rowOf(table, 'conv-a', id).status, 'running');
 });
 
-test('clears settled rows, stops a conversation and discards a failed start', () => {
+test('clears settled rows, stops a conversation and discards a failed start', async () => {
   const { table, events } = fixture();
   const done = start(table, 'conv-a');
   const live = start(table, 'conv-a');
@@ -283,10 +283,11 @@ test('clears settled rows, stops a conversation and discards a failed start', ()
   table.clear('conv-a');
   assert.deepEqual(table.list('conv-a').map((row) => row.id), [live.id]);
 
-  table.stopConversation('conv-a');
+  const stopping = table.stopConversation('conv-a');
   assert.deepEqual(live.stops, [live.id]);
-  assert.deepEqual(table.list('conv-a'), []);
+  live.child.emit('exit', 137);
   live.child.emit('close', 137);
+  await stopping;
   assert.deepEqual(table.list('conv-a'), []);
   assert.equal(table.runningCount('conv-b'), 1);
 
@@ -298,14 +299,44 @@ test('clears settled rows, stops a conversation and discards a failed start', ()
   assert.equal(table.runningCount(), 0);
 });
 
-test('keeps the rows of a conversation when one stop throws', () => {
+test('keeps the rows of a conversation when one stop throws', async () => {
   const { table } = fixture();
   const first = table.register({ conversationId: 'conv-a', command: 'one' });
   first.attach({ child: fakeChild(), stop: () => { throw new Error('kill failed'); } });
   const second = start(table, 'conv-a', 'two');
 
-  assert.throws(() => table.stopConversation('conv-a'), /kill failed/);
+  await assert.rejects(table.stopConversation('conv-a'), /kill failed/);
   assert.deepEqual(table.list('conv-a').map((row) => row.id), [first.id, second.id]);
+});
+
+test('stops a conversation only once every one of its processes has exited', async () => {
+  const { table } = fixture();
+  const running = start(table, 'conv-a', 'one');
+  const asked = start(table, 'conv-a', 'two');
+  // A stop asked of one command before the conversation is stopped.
+  assert.equal(table.requestStop('conv-a', asked.id), 'requested');
+  let stopped = false;
+  let stoppedAgain = false;
+
+  const stopping = table.stopConversation('conv-a').then(() => { stopped = true; });
+  // A second stop of the same conversation meanwhile (another place deleting it) waits for the same exits.
+  const stoppingAgain = table.stopConversation('conv-a').then(() => { stoppedAgain = true; });
+  await new Promise(setImmediate);
+
+  assert.equal(stopped, false);
+  assert.equal(stoppedAgain, false);
+  assert.deepEqual(running.stops, [running.id]);
+  // Listed, as stopping, while their processes have not exited.
+  assert.deepEqual(table.list('conv-a').map((row) => row.status), ['stopping', 'stopping']);
+  running.child.emit('exit', 137);
+  await new Promise(setImmediate);
+  assert.equal(stopped, false);
+  asked.child.emit('exit', 137);
+  await Promise.all([stopping, stoppingAgain]);
+  assert.deepEqual(table.list('conv-a'), []);
+  assert.equal(table.runningCount(), 0);
+  // A stop once nothing is left answers at once.
+  await table.stopConversation('conv-a');
 });
 
 test('requires every dependency', () => {

@@ -10,7 +10,6 @@
 import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
 import { Tag } from '@/components/ds/tag';
-import { Tooltip } from '@/components/ds/tooltip';
 import { useI18n, format } from '@/i18n';
 
 interface ImportedBadgeProps {
@@ -24,12 +23,10 @@ export default function ImportedBadge({ importedAt }: ImportedBadgeProps) {
     ? format(t.share.importedBadgeWithDate, { date: dateLabel })
     : t.share.importedBadge;
   return (
-    <Tooltip content={title}>
-      <span className="inline-flex shrink-0">
-        <Tag>
-          <Icon icon={AppIcons.download} size="sm" label={title} />
-        </Tag>
-      </span>
-    </Tooltip>
+    <span className="inline-flex shrink-0 rounded-control bg-surface">
+      <Tag title={title}>
+        <Icon icon={AppIcons.download} size="sm" label={title} />
+      </Tag>
+    </span>
   );
 }

@@ -2,6 +2,7 @@
 import { renderHook, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useTeamStore } from '@/stores/teamStore';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import type { Conversation, SubagentDefinition } from '@/types';
@@ -84,4 +85,22 @@ describe('team hooks re-resolve once the agent registry has loaded (retest G1: �
 
     expect(result.current?.leaderName).toBe('zz队长');
   });
+});
+
+it('a cloud conversation shows the team the server describes until this computer has it', () => {
+  for (const key of Object.keys(defs)) delete defs[key];
+  useTeamStore.setState({ teams: [] });
+  useDiscoveryStore.setState({ agents: [] } as never);
+  const conversation: Conversation = { id: 'c1', title: 'x', teamId: 't1', readOnly: true, createdAt: 1, updatedAt: 2, status: 'idle', messages: [] };
+  useChatStore.setState({ conversations: { c1: conversation } } as never);
+  useCloudTaskStore.setState({ teams: { t1: { id: 't1', name: '合同团', avatar: '📑', leader: '审查员', members: ['取数员'], missingMembers: 0, requirePlanApproval: false } } });
+  const { result } = renderHook(() => ({ team: useConversationTeam('c1'), leader: useConversationTeamLeader('c1') }));
+  expect(result.current.team).toMatchObject({ teamName: '合同团', members: [{ name: '取数员' }] });
+  expect(result.current.leader).toMatchObject({ teamName: '合同团', leaderName: '审查员', teamAvatar: '📑' });
+  defs['r-lead'] = { name: '数据分析师', description: 'lead' };
+  act(() => { useTeamStore.setState({ teams: [{ id: 't1', name: '数据小队', leaderRoleId: 'r-lead', memberRoleIds: ['r-lead'], createdAt: 1 }] }); });
+  expect(result.current.leader).toMatchObject({ teamName: '数据小队', leaderName: '数据分析师' });
+  act(() => { useTeamStore.setState({ teams: [] }); useChatStore.setState({ conversations: { c1: { ...conversation, readOnly: false } } } as never); });
+  expect(result.current).toEqual({ team: null, leader: null });
+  useCloudTaskStore.setState({ teams: {} });
 });

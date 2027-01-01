@@ -481,7 +481,7 @@ describe('lifecycle', () => {
     tracker.onChanged({ id: 1, state: { current: 'interrupted' } });
 
     expect(record!.state).toBe('interrupted');
-    expect(downloadResultFor(record)).toMatchObject({ started: true, complete: false });
+    expect(downloadResultFor(record)).toMatchObject({ started: true, complete: false, success: false });
     expect(downloadResultFor(record).message).toContain('did not finish');
   });
 

@@ -1,8 +1,32 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ComponentProps } from 'react';
 import { Button, IconButton } from '@/components/ds/button';
 import { AppIcons } from '@/components/ds/icons';
 import { cn } from '@/lib/utils';
 import abuAvatar from '@/assets/abu-avatar.png';
+import { useCloudWaitingConversations } from '@/hooks/useConversationMove';
+import { format, useI18n } from '@/i18n';
+
+function SidebarButton({ collapsed, label, ...props }: ComponentProps<typeof IconButton> & { collapsed: boolean }) {
+  const count = useCloudWaitingConversations().length;
+  const { t } = useI18n();
+  const waiting = collapsed && count > 0;
+  const [announcing, setAnnouncing] = useState(false);
+  if (waiting && !announcing) setAnnouncing(true);
+  if (!collapsed && announcing) setAnnouncing(false);
+  const summary = format(t.cloud.needsActionCount, { count });
+  const badge = waiting && (
+    <span aria-hidden="true"
+      className="pointer-events-none absolute -top-1.5 left-2 inline-flex rounded-control bg-surface">
+      <span className="min-w-4 rounded-control bg-warning-soft px-0.5 text-caption text-warning">{count}</span>
+    </span>
+  );
+  return (
+    <>
+      <IconButton {...props} label={waiting ? `${label} · ${summary}` : label} badge={badge} />
+      {collapsed && <span className="sr-only" aria-live="polite" aria-atomic="true">{announcing && summary}</span>}
+    </>
+  );
+}
 
 type WindowMenuGroup = 'edit' | 'window' | 'help';
 
@@ -105,10 +129,11 @@ export default function WindowTitleBar({
           data-abu-macos-titlebar
           className="pointer-events-none fixed inset-x-0 top-0 z-sticky h-11 select-none"
         >
-          <IconButton
+          <SidebarButton
             size="sm"
             icon={AppIcons.sidebar}
             label={sidebarLabel}
+            collapsed={sidebarCollapsed}
             data-electron-no-drag
             data-window-control="sidebar"
             onClick={onToggleSidebar}
@@ -165,10 +190,11 @@ export default function WindowTitleBar({
       data-electron-no-drag
       className="flex h-full shrink-0 items-center gap-1"
     >
-      <IconButton
+      <SidebarButton
         size="sm"
         icon={AppIcons.sidebar}
         label={sidebarLabel}
+        collapsed={sidebarCollapsed}
         data-electron-no-drag
         data-window-control="sidebar"
         onClick={onToggleSidebar}
@@ -302,10 +328,11 @@ export default function WindowTitleBar({
               className="pointer-events-auto absolute flex items-center gap-1 transition-[left] duration-base"
               style={{ top: workspaceControlTop, left: workspaceControlLeft }}
             >
-              <IconButton
+              <SidebarButton
                 size="sm"
                 icon={AppIcons.sidebar}
                 label={sidebarLabel}
+                collapsed={sidebarCollapsed}
                 data-electron-no-drag
                 data-window-control="sidebar"
                 onClick={onToggleSidebar}
@@ -360,10 +387,11 @@ export default function WindowTitleBar({
 
   return (
     <>
-      <IconButton
+      <SidebarButton
         size="sm"
         icon={AppIcons.sidebar}
         label={sidebarLabel}
+        collapsed={sidebarCollapsed}
         data-electron-no-drag
         data-window-control="sidebar"
         onClick={onToggleSidebar}

@@ -90,6 +90,19 @@ function withoutIds(html: string): string {
   return html.replace(/ id="[^"]*"/g, '');
 }
 
+describe('Select bare', () => {
+  it('draws no box of its own and opens the same list', async () => {
+    const user = userEvent.setup();
+    render(<Select bare label="Access" value="custom" onValueChange={vi.fn()} options={ACCESS} />, { wrapper: DesignSystemProvider });
+    const trigger = screen.getByRole('combobox', { name: 'Access' });
+    expect(trigger).toHaveTextContent('Custom');
+    expect(trigger).not.toHaveClass('border', 'bg-field', 'min-w-32');
+    trigger.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getAllByRole('option')).toHaveLength(ACCESS.length);
+  });
+});
+
 describe('Select keyboard', () => {
   it.each([
     ['a letter', MODELS, 'sonnet', 'd'],

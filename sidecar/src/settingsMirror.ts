@@ -40,16 +40,11 @@
  * ever claiming an order relative to a push. The first real push (revision ≥ 0)
  * then supersedes it.
  */
-import type { SettingsReader } from '@/core/agent/ports/settingsReader';
+import type { SettingsReader } from '@/core/agent/ports/settingsReaderTypes';
 import type { SettingsState } from '@/stores/settingsStore';
+import { createSettingsMirror } from './settingsMirrorInstance';
 
-let current: SettingsState | undefined;
-/**
- * The highest revision applied so far. `undefined` means no PUSH has landed
- * (the mirror may still hold a seeded snapshot), so the first push of any
- * revision — including 0 — is accepted.
- */
-let appliedRevision: number | undefined;
+let desktopMirror = createSettingsMirror();
 
 /**
  * `state.settings` notification handler.
@@ -59,36 +54,20 @@ let appliedRevision: number | undefined;
  * push rather than silently swallowing it.
  */
 export function applySettingsSnapshot(snapshot: SettingsState, revision: number): boolean {
-  if (!Number.isFinite(revision)) return false;
-  if (appliedRevision !== undefined && revision <= appliedRevision) return false;
-  current = snapshot;
-  appliedRevision = revision;
-  return true;
+  return desktopMirror.apply(snapshot, revision);
 }
 
 /** Seed the mirror from a run's dispatch-time snapshot, but ONLY if nothing has landed yet (never regresses a fresher push). */
 export function seedSettingsMirrorIfEmpty(snapshot: SettingsState): void {
-  if (current === undefined) current = snapshot;
+  desktopMirror.seedIfEmpty(snapshot);
 }
 
 /** Test-only reset. */
 export function __resetSettingsMirror(): void {
-  current = undefined;
-  appliedRevision = undefined;
+  desktopMirror = createSettingsMirror();
 }
-
-const reader: SettingsReader = {
-  getSnapshot: () => {
-    if (current === undefined) {
-      throw new Error(
-        '[sidecar] settingsMirror read before any settingsSnapshot was seeded/pushed — agentLoopHost.ts must call seedSettingsMirrorIfEmpty() before running a loop.',
-      );
-    }
-    return current;
-  },
-};
 
 /** The single shared SettingsReader every run's `AgentLoopOptions.settingsReader` should be set to. */
 export function getSettingsMirrorReader(): SettingsReader {
-  return reader;
+  return desktopMirror.reader;
 }

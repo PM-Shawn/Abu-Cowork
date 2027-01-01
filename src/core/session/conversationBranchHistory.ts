@@ -1,6 +1,7 @@
 import type { ConversationBranchOrigin, Message } from '@/types';
 import type { ExecutionStepSnapshot } from '@/types/execution';
 import { getMessageText } from '@/core/context/contextUtils';
+import { isCloudImageEdit } from '@/types/media';
 
 export type ConversationBranchHistoryFailure = 'inaccessible' | 'unavailable' | 'incomplete' | 'invalid-history' | 'invalid-id';
 
@@ -172,6 +173,8 @@ export function buildConversationBranchHistory(options: ConversationBranchHistor
     const message = structuredClone(original);
     message.id = mappedMessage(original.id);
     message.inheritedFromBranch = true;
+    // The pictures of a cloud edit stay in the task folder of the server, so the branch keeps the words of the message.
+    if (message.imageEditRequest && isCloudImageEdit(message.imageEditRequest)) delete message.imageEditRequest;
     if (message.imageEditRequest) {
       const request = message.imageEditRequest;
       request.id = mappedMediaId(request.id);

@@ -444,7 +444,7 @@ test.describe('story 2: seeing beforehand which files change and which do not', 
     await Promise.all([
       runTurn(page),
       (async () => {
-        const permission = page.getByRole('alertdialog', { name: '文件写入权限' });
+        const permission = page.locator('[data-approval-card]').filter({ hasText: '文件写入权限' });
         await expect(permission).toBeVisible({ timeout: READY_TIMEOUT });
         await expect(permission).toContainText(memoPath.split(path.sep).join('/'));
         await pressWhenSettled(permission.getByRole('button', { name: '允许本次会话', exact: true }));

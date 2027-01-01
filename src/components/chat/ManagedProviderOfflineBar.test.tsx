@@ -16,8 +16,8 @@ vi.mock('@/core/llm/managedProviderRefresh', () => ({
 }));
 
 vi.mock('@/stores/chatStore', () => ({
-  useChatStore: (selector: (state: { setConversationModel: typeof setConversationModel }) => unknown) =>
-    selector({ setConversationModel }),
+  useChatStore: (selector: (state: { setConversationModel: typeof setConversationModel; conversationIndex: Record<string, never> }) => unknown) =>
+    selector({ setConversationModel, conversationIndex: {} }),
 }));
 
 const managed: ProviderInstance = {

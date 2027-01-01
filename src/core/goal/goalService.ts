@@ -1,4 +1,5 @@
-import { useChatStore } from '@/stores/chatStore';
+import { getConversationReader } from '@/core/agent/ports/conversationReader';
+import { getGoalConversationPort } from './goalConversationPort';
 import {
   armGoal,
   clearGoalActivation,
@@ -7,6 +8,7 @@ import {
   startArmedClock,
   suspendArmedClock,
   takeArmedElapsed,
+  type GoalArmedBy,
   type GoalDisarmReason,
 } from './goalActivation';
 import {
@@ -40,9 +42,6 @@ import {
  *
  * Every write also moves the working time counted since the goal was armed
  * into the goal's `elapsedMs`, so at most one round of it is lost to a crash.
- *
- * Shell-side only: it writes chatStore. The sidecar sees the result through
- * the conversation snapshot and `state.convPatch`.
  */
 
 function generateGoalId(): string {
@@ -50,14 +49,15 @@ function generateGoalId(): string {
 }
 
 export function getGoal(conversationId: string): GoalState | undefined {
-  return useChatStore.getState().conversations[conversationId]?.goal;
+  return getConversationReader().getConversation(conversationId)?.goal;
 }
 
 function commit(conversationId: string, result: GoalTransitionResult, now: number): GoalTransitionResult {
   if (!result.ok) return result;
+  const port = getGoalConversationPort();
   const elapsed = takeArmedElapsed(conversationId, result.goal.id, now);
   const goal = elapsed > 0 ? { ...result.goal, elapsedMs: result.goal.elapsedMs + elapsed } : result.goal;
-  useChatStore.getState().setConversationGoal(conversationId, goal);
+  port.setGoal(conversationId, goal);
   return { ok: true, goal };
 }
 
@@ -66,18 +66,23 @@ function disarmIfInactive(conversationId: string, result: GoalTransitionResult):
   return result;
 }
 
+/** The arming of `goal` by `by`: the person's arming fences the runs that started before it. */
+function arm(conversationId: string, goal: GoalState, now: number, by: GoalArmedBy): void {
+  armGoal(conversationId, goal.id, now, by === 'person' ? goal.revision : undefined);
+}
+
 export function createConversationGoal(
   conversationId: string,
-  input: { objective: string; maxRounds?: number; now?: number },
+  input: { id?: string; objective: string; maxRounds?: number; now?: number; by: GoalArmedBy },
 ): GoalTransitionResult {
   const now = input.now ?? Date.now();
   const result = commit(conversationId, createGoal(getGoal(conversationId), {
-    id: generateGoalId(),
+    id: input.id ?? generateGoalId(),
     objective: input.objective,
     maxRounds: clampMaxRounds(input.maxRounds, GOAL_DEFAULT_MAX_ROUNDS),
     now,
   }), now);
-  if (result.ok) armGoal(conversationId, result.goal.id, now);
+  if (result.ok) arm(conversationId, result.goal, now, input.by);
   return result;
 }
 
@@ -99,16 +104,16 @@ export function pauseConversationGoal(conversationId: string, ref: GoalRef): Goa
 export function resumeConversationGoal(
   conversationId: string,
   ref: GoalRef,
-  extraRounds?: number,
+  input: { by: GoalArmedBy; extraRounds?: number },
 ): GoalTransitionResult {
   const current = getGoal(conversationId);
   if (current && current.phase === 'active' && isGoalArmed(conversationId, current.id)) {
     return { ok: false, error: 'invalid-transition', phase: current.phase };
   }
-  const extra = extraRounds ?? (current && current.roundsStarted >= current.maxRounds ? GOAL_RESUME_EXTRA_ROUNDS : undefined);
+  const extra = input.extraRounds ?? (current && current.roundsStarted >= current.maxRounds ? GOAL_RESUME_EXTRA_ROUNDS : undefined);
   const now = Date.now();
   const result = commit(conversationId, resumeGoal(current, ref, { now, extraRounds: extra }), now);
-  if (result.ok) armGoal(conversationId, result.goal.id, now);
+  if (result.ok) arm(conversationId, result.goal, now, input.by);
   return result;
 }
 
@@ -142,7 +147,7 @@ export function clearConversationGoal(conversationId: string, ref: GoalRef): Goa
   const current = getGoal(conversationId);
   if (!current) return { ok: false, error: 'no-goal' };
   if (current.id !== ref.id || current.revision !== ref.revision) return { ok: false, error: 'stale-revision' };
-  useChatStore.getState().setConversationGoal(conversationId, undefined);
+  getGoalConversationPort().setGoal(conversationId, undefined);
   clearGoalActivation(conversationId);
   return { ok: true, goal: current };
 }
@@ -181,7 +186,7 @@ function settleElapsed(conversationId: string, current: GoalState): void {
   const elapsed = takeArmedElapsed(conversationId, current.id, now);
   if (elapsed <= 0) return;
   const result = addGoalElapsed(current, goalRef(current), { elapsedMs: elapsed, now });
-  if (result.ok) useChatStore.getState().setConversationGoal(conversationId, result.goal);
+  if (result.ok) getGoalConversationPort().setGoal(conversationId, result.goal);
 }
 
 /** Stop automatic rounds without changing the durable phase (DSH semantics for errors / user stop). */

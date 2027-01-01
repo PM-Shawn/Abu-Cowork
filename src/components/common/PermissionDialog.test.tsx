@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactElement } from 'react';
 import { cleanup, fireEvent, render as renderBare, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import PermissionDialog, { type PermissionRequest } from './PermissionDialog';
+import PermissionDialog from './PermissionDialog';
+import type { PermissionRequest } from './usePermissionGrant';
 import { Button } from '@/components/ds/button';
 import { Dialog } from '@/components/ds/dialog';
 import { DesignSystemProvider } from '@/components/ds/provider';
@@ -14,7 +15,7 @@ import { passSettleInterval } from '@/test/dsWindows';
 
 // The grant window for a path or a folder: a grant lets Abu read or write there for a session,
 // for a day or for good. These cases pin what each control answers; the stores that record a
-// grant are exercised where the window is mounted (ChatView, ChatInput, WorkspaceFilesSection).
+// grant are exercised where the window is mounted (ChatInput, WorkspaceFilesSection).
 //
 // The window takes no pointer press for a moment after it appears; the keyboard is never held.
 // These cases are about what each control answers, so the window has been read when they begin:
@@ -29,7 +30,7 @@ const FILE = '/fake/project/notes.txt';
 const FOLDER = '/fake/project';
 
 function open(request: PermissionRequest) {
-  const calls = { onAllow: vi.fn(), onDeny: vi.fn(), onChooseFolder: vi.fn(), onAuthorize: vi.fn() };
+  const calls = { onAllow: vi.fn(), onDeny: vi.fn() };
   const view = render(<PermissionDialog request={request} {...calls} />);
   return { ...calls, view };
 }
@@ -45,9 +46,7 @@ const cornerButton = () => {
   if (!found) throw new Error('The window has no corner button');
   return found;
 };
-const granted = (calls: ReturnType<typeof open>) => [
-  ...calls.onAllow.mock.calls, ...calls.onAuthorize.mock.calls, ...calls.onChooseFolder.mock.calls,
-];
+const granted = (calls: ReturnType<typeof open>) => calls.onAllow.mock.calls;
 
 describe('path and folder grants: what each control answers', () => {
   beforeEach(() => { initLanguage('zh-CN'); });
@@ -227,92 +226,6 @@ describe('path and folder grants: what each control answers', () => {
     expect(screen.getByRole('heading', { name: 'Shell 命令执行权限' })).toBeInTheDocument();
     expect(document.body.textContent).not.toContain('/fake');
   });
-
-  describe('a workspace request that names a folder', () => {
-    const request: PermissionRequest = { type: 'folder-select', path: FOLDER, reason: 'needs a folder' };
-
-    it('names the folder and offers no duration', () => {
-      const calls = open(request);
-      expect(screen.getByRole('heading', { name: '工作区访问权限' })).toBeInTheDocument();
-      expect(screen.getByText('阿布需要访问此文件夹来帮你完成任务')).toBeInTheDocument();
-      expect(screen.getByText(FOLDER)).toBeInTheDocument();
-      expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual(getI18n().permission.folderSelect?.authorizeCapabilities);
-      expect(screen.getByText('阿布可以读写此目录下的所有文件。请确保你信任此操作。')).toBeInTheDocument();
-      expect(buttonNames()).toEqual(['拒绝', '允许访问', '选择其他文件夹']);
-      expect(screen.queryByRole('radio')).toBeNull();
-      expect(granted(calls)).toEqual([]);
-      expect(calls.onDeny).not.toHaveBeenCalled();
-    });
-
-    it('authorizes the folder from 「允许访问」 and from nothing else', async () => {
-      const calls = open(request);
-      await userEvent.setup().click(button('允许访问'));
-      expect(calls.onAuthorize).toHaveBeenCalledTimes(1);
-      expect(calls.onChooseFolder).not.toHaveBeenCalled();
-      expect(calls.onAllow).not.toHaveBeenCalled();
-      expect(calls.onDeny).not.toHaveBeenCalled();
-    });
-
-    it('goes to the folder picker from 「选择其他文件夹」 without authorizing the folder it names', async () => {
-      const calls = open(request);
-      await userEvent.setup().click(button('选择其他文件夹'));
-      expect(calls.onChooseFolder).toHaveBeenCalledTimes(1);
-      expect(calls.onAuthorize).not.toHaveBeenCalled();
-      expect(calls.onDeny).not.toHaveBeenCalled();
-    });
-
-    it.each([
-      ['「拒绝」', async () => { await userEvent.setup().click(button('拒绝')); }],
-      ['the corner button', async () => { await userEvent.setup().click(cornerButton()); }],
-      ['Escape', async () => { await userEvent.setup().keyboard('{Escape}'); }],
-    ] as const)('denies from %s', async (_name, act) => {
-      const calls = open(request);
-      await act();
-      expect(calls.onDeny).toHaveBeenCalledTimes(1);
-      expect(granted(calls)).toEqual([]);
-    });
-
-    it('never authorizes on Enter or Space pressed right after it opened', async () => {
-      const user = userEvent.setup();
-      const calls = open(request);
-      await user.keyboard('{Enter}');
-      await user.keyboard(' ');
-      expect(calls.onAuthorize).not.toHaveBeenCalled();
-      expect(calls.onAllow).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('a workspace request that names no folder', () => {
-    const request: PermissionRequest = { type: 'folder-select', reason: 'needs a folder' };
-
-    it('asks for a folder, with one button and no 「拒绝」', () => {
-      const calls = open(request);
-      expect(screen.getByRole('heading', { name: '选择工作目录' })).toBeInTheDocument();
-      expect(screen.getByText('阿布需要知道在哪个文件夹里工作')).toBeInTheDocument();
-      expect(screen.getByText('仅访问你选择的文件夹')).toBeInTheDocument();
-      expect(buttonNames()).toEqual(['选择文件夹']);
-      expect(granted(calls)).toEqual([]);
-    });
-
-    it('goes to the folder picker from 「选择文件夹」', async () => {
-      const calls = open(request);
-      await userEvent.setup().click(button('选择文件夹'));
-      expect(calls.onChooseFolder).toHaveBeenCalledTimes(1);
-      expect(calls.onAuthorize).not.toHaveBeenCalled();
-      expect(calls.onAllow).not.toHaveBeenCalled();
-      expect(calls.onDeny).not.toHaveBeenCalled();
-    });
-
-    it.each([
-      ['the corner button', async () => { await userEvent.setup().click(cornerButton()); }],
-      ['Escape', async () => { await userEvent.setup().keyboard('{Escape}'); }],
-    ] as const)('denies from %s', async (_name, act) => {
-      const calls = open(request);
-      await act();
-      expect(calls.onDeny).toHaveBeenCalledTimes(1);
-      expect(granted(calls)).toEqual([]);
-    });
-  });
 });
 
 // The window as a design-system approval layer: where the focus starts, what the keys do, and
@@ -322,8 +235,6 @@ describe('path and folder grants as an approval layer', () => {
   afterEach(() => { cleanup(); initLanguage('en-US'); });
 
   const fileWrite: PermissionRequest = { type: 'file-write', path: FILE };
-  const namedFolder: PermissionRequest = { type: 'folder-select', path: FOLDER };
-  const noFolder: PermissionRequest = { type: 'folder-select' };
   const approval = (name: string) => screen.getByRole('alertdialog', { name });
   const radio = (name: string) => screen.getByRole('radio', { name });
   const checked = () => screen.getAllByRole('radio').filter((item) => item.getAttribute('aria-checked') === 'true').map((item) => item.textContent);
@@ -336,25 +247,11 @@ describe('path and folder grants as an approval layer', () => {
     expect(button('关闭')).toBeInTheDocument();
   });
 
-  it('describes a request that names no folder by the explanation it shows, once', () => {
-    open(noFolder);
-    expect(approval('选择工作目录')).toHaveAccessibleDescription('阿布需要知道在哪个文件夹里工作');
-    expect(screen.getAllByText('阿布需要知道在哪个文件夹里工作')).toHaveLength(1);
-    // The hint under the button is no part of the description.
-    expect(screen.getByText('仅访问你选择的文件夹')).toBeInTheDocument();
-  });
-
-  it('describes a workspace request that names a folder by its explanation', () => {
-    open(namedFolder);
-    expect(approval('工作区访问权限')).toHaveAccessibleDescription(getI18n().permission.folderSelect?.authorizeDescription ?? 'missing');
-  });
-
   it.each([
     ['a file write grant', fileWrite, '文件写入权限'],
     ['a file read grant', { type: 'file-read', path: FILE }, '文件读取权限'],
     ['a workspace grant', { type: 'workspace', path: FOLDER }, '工作区访问权限'],
     ['a shell grant', { type: 'shell' }, 'Shell 命令执行权限'],
-    ['a workspace request that names a folder', namedFolder, '工作区访问权限'],
   ] as const)('opens with the focus on 「拒绝」: %s', (_name, request, title) => {
     open(request);
     expect(approval(title)).toBeInTheDocument();
@@ -362,49 +259,29 @@ describe('path and folder grants as an approval layer', () => {
   });
 
   it.each([
-    ['Enter', '{Enter}', fileWrite],
-    ['Space', ' ', fileWrite],
-    ['Enter', '{Enter}', namedFolder],
-    ['Space', ' ', namedFolder],
-  ] as const)('denies on %s pressed right after it opened', async (_name, key, request) => {
-    const calls = open(request);
+    ['Enter', '{Enter}'],
+    ['Space', ' '],
+  ] as const)('denies on %s pressed right after it opened', async (_name, key) => {
+    const calls = open(fileWrite);
     await userEvent.setup().keyboard(key);
     expect(calls.onDeny).toHaveBeenCalledTimes(1);
     expect(granted(calls)).toEqual([]);
   });
 
-  it('opens a request that names no folder on 「选择文件夹」, which only goes to the folder picker', async () => {
-    const calls = open(noFolder);
-    expect(approval('选择工作目录')).toBeInTheDocument();
-    expect(button('选择文件夹')).toHaveFocus();
-
-    await userEvent.setup().keyboard('{Enter}');
-    expect(calls.onChooseFolder).toHaveBeenCalledTimes(1);
-    expect(calls.onAuthorize).not.toHaveBeenCalled();
-    expect(calls.onAllow).not.toHaveBeenCalled();
-    expect(calls.onDeny).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ['a file write grant', fileWrite, '文件写入权限'],
-    ['a workspace request that names a folder', namedFolder, '工作区访问权限'],
-    ['a workspace request that names no folder', noFolder, '选择工作目录'],
-  ] as const)('does nothing on a press on the scrim or on the page behind it: %s', async (_name, request, title) => {
+  it('does nothing on a press on the scrim or on the page behind it', async () => {
     const user = userEvent.setup({ pointerEventsCheck: 0 });
-    const calls = { onAllow: vi.fn(), onDeny: vi.fn(), onChooseFolder: vi.fn(), onAuthorize: vi.fn() };
+    const calls = { onAllow: vi.fn(), onDeny: vi.fn() };
     render(
       <>
         <p>Elsewhere</p>
-        <PermissionDialog request={request} {...calls} />
+        <PermissionDialog request={fileWrite} {...calls} />
       </>,
     );
     await user.click(document.querySelector('.bg-scrim') as Element);
     await user.click(screen.getByText('Elsewhere'));
     expect(calls.onAllow).not.toHaveBeenCalled();
-    expect(calls.onAuthorize).not.toHaveBeenCalled();
-    expect(calls.onChooseFolder).not.toHaveBeenCalled();
     expect(calls.onDeny).not.toHaveBeenCalled();
-    expect(approval(title)).toBeInTheDocument();
+    expect(approval('文件写入权限')).toBeInTheDocument();
   });
 
   it('keeps Tab among its own controls', async () => {
@@ -441,14 +318,6 @@ describe('path and folder grants as an approval layer', () => {
         expect(item).toHaveClass('flex-1');
         expect(item).toHaveClass('whitespace-nowrap');
       }
-    });
-
-    it('is not offered by a workspace request', () => {
-      open(namedFolder);
-      expect(screen.queryByRole('radio')).toBeNull();
-      cleanup();
-      open(noFolder);
-      expect(screen.queryByRole('radio')).toBeNull();
     });
 
     it('moves only the focus on the arrow keys: the choice and what allow grants stay', async () => {
@@ -643,24 +512,17 @@ describe('path and folder grants as an approval layer', () => {
       expect(path).not.toHaveAttribute('title');
     });
 
-    it.each([
-      ['a file write grant', fileWrite],
-      ['a workspace request that names a folder', namedFolder],
-    ] as const)('marks each thing Abu may do with an icon, and warns in a status message: %s', (_name, request) => {
-      open(request);
+    it('marks each thing Abu may do with an icon, and warns in a status message', () => {
+      open(fileWrite);
       for (const item of screen.getAllByRole('listitem')) expect(item.querySelector('svg')).not.toBeNull();
       expect(screen.getByRole('status')).toHaveClass('bg-warning-soft');
       expect(screen.getByRole('status').querySelector('svg')).not.toBeNull();
     });
 
-    it.each([
-      ['a file write grant', fileWrite, '允许本次会话'],
-      ['a workspace request that names a folder', namedFolder, '允许访问'],
-      ['a workspace request that names no folder', noFolder, '选择文件夹'],
-    ] as const)('has one filled button: %s', (_name, request, name) => {
-      open(request);
+    it('has one filled button', () => {
+      open(fileWrite);
       const filled = screen.getAllByRole('button').filter((candidate) => candidate.classList.contains('bg-emphasis'));
-      expect(filled.map((candidate) => candidate.textContent)).toEqual([name]);
+      expect(filled.map((candidate) => candidate.textContent)).toEqual(['允许本次会话']);
     });
 
     it('shows the kind of grant with an icon in the header', () => {
@@ -673,7 +535,6 @@ describe('path and folder grants as an approval layer', () => {
     interface PageProps {
       first?: boolean;
       second?: boolean;
-      folder?: boolean;
       search?: boolean;
       form?: boolean;
       busy?: boolean;
@@ -683,10 +544,9 @@ describe('path and folder grants as an approval layer', () => {
     function harness() {
       const calls = {
         onAllow: vi.fn(), onDeny: vi.fn(), secondAllow: vi.fn(), secondDeny: vi.fn(),
-        folderAuthorize: vi.fn(), folderChoose: vi.fn(), folderDeny: vi.fn(),
         onSearch: vi.fn(), onForm: vi.fn(), onQuestion: vi.fn(), formAction: vi.fn(),
       };
-      function Page({ first = false, second = false, folder = false, search = false, form = false, busy = false, dirty = false, question = false }: PageProps) {
+      function Page({ first = false, second = false, search = false, form = false, busy = false, dirty = false, question = false }: PageProps) {
         return (
           <>
             {first && <PermissionDialog request={fileWrite} onAllow={calls.onAllow} onDeny={calls.onDeny} />}
@@ -695,15 +555,6 @@ describe('path and folder grants as an approval layer', () => {
                 request={{ type: 'file-read', path: '/fake/elsewhere/report.txt' }}
                 onAllow={calls.secondAllow}
                 onDeny={calls.secondDeny}
-              />
-            )}
-            {folder && (
-              <PermissionDialog
-                request={noFolder}
-                onAllow={vi.fn()}
-                onAuthorize={calls.folderAuthorize}
-                onChooseFolder={calls.folderChoose}
-                onDeny={calls.folderDeny}
               />
             )}
             <Dialog open={search} onOpenChange={calls.onSearch} title="Search" />
@@ -722,9 +573,6 @@ describe('path and folder grants as an approval layer', () => {
       expect(calls.onDeny).not.toHaveBeenCalled();
       expect(calls.secondAllow).not.toHaveBeenCalled();
       expect(calls.secondDeny).not.toHaveBeenCalled();
-      expect(calls.folderAuthorize).not.toHaveBeenCalled();
-      expect(calls.folderChoose).not.toHaveBeenCalled();
-      expect(calls.folderDeny).not.toHaveBeenCalled();
     };
     // The box of a window that is in the page, on screen or hidden.
     const box = (title: string) => Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], [role="alertdialog"]'))
@@ -781,39 +629,6 @@ describe('path and folder grants as an approval layer', () => {
       expect(calls.onAllow).not.toHaveBeenCalled();
       expect(calls.secondAllow).not.toHaveBeenCalled();
       expect(calls.secondDeny).not.toHaveBeenCalled();
-    });
-
-    it('puts a workspace request ahead of the grants that wait, and never in the place of the one on screen', () => {
-      const { calls, Page } = harness();
-      const view = render(<Page first />);
-      view.rerender(<Page first second />);
-      view.rerender(<Page first second folder />);
-      expect(screen.getAllByRole('alertdialog')).toHaveLength(1);
-      expect(approval('文件写入权限')).toBeInTheDocument();
-      unanswered(calls);
-
-      view.rerender(<Page second folder />);
-      expect(screen.getAllByRole('alertdialog')).toHaveLength(1);
-      expect(approval('选择工作目录')).toBeInTheDocument();
-      expect(box('文件读取权限')).toBeNull();
-      unanswered(calls);
-
-      view.rerender(<Page second />);
-      expect(approval('文件读取权限')).toBeInTheDocument();
-      unanswered(calls);
-    });
-
-    it('keeps a file grant that arrives later behind a workspace request that waits: a file grant has no time limit', () => {
-      const { calls, Page } = harness();
-      const view = render(<Page first />);
-      view.rerender(<Page first folder />);
-      view.rerender(<Page first folder second />);
-      expect(approval('文件写入权限')).toBeInTheDocument();
-
-      view.rerender(<Page folder second />);
-      expect(screen.getAllByRole('alertdialog')).toHaveLength(1);
-      expect(approval('选择工作目录')).toBeInTheDocument();
-      unanswered(calls);
     });
 
     it('waits, off the page and unanswered, while the user is asked about unsaved input; Discard shows it', async () => {

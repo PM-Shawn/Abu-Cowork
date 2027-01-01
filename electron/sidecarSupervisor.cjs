@@ -228,6 +228,15 @@ class SidecarSupervisor {
       this._handleSpawnFailure(err, 'spawn-error-event');
     });
 
+    // A failed write is reported here, after `_write` has returned. A sidecar
+    // that no longer reads its input cannot answer: end it, and its 'close'
+    // rejects what is pending and restarts it.
+    child.stdin.on('error', (err) => {
+      if (child !== this.child) return;
+      this.log('warn', 'Sidecar stdin failed', { error: errMsg(err) });
+      child.kill('SIGKILL');
+    });
+
     // Ignore data from any child that is no longer the current one, so a late
     // chunk from a previous generation can't land in the new generation's
     // shared line buffer and mis-frame it.
@@ -337,6 +346,8 @@ class SidecarSupervisor {
       // recognized as self-initiated by _handleExit().
       this.status = 'restarting';
       await this._killChild();
+      // The child is no longer the current one, so its 'close' rejects nothing.
+      this._rejectAllPending(new Error('Sidecar process closed (heartbeat hung)'));
       this._scheduleRestartOrGiveUp('heartbeat-hung');
     }
   }

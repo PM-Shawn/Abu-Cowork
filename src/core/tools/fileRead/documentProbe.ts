@@ -1,4 +1,4 @@
-import type { ToolExecutionContext } from '@/types';
+import type { ReadFileContext } from '@/core/tools/fileOperationHost';
 import { isWindows } from '@/utils/platform';
 import { format, getI18n } from '@/i18n';
 import { redactSensitiveMediaText } from '@/core/security/redaction';
@@ -758,7 +758,7 @@ export async function runDocumentProbe<T>(
   filePath: string,
   operation: ProbeOperation,
   options: Record<string, unknown>,
-  context?: ToolExecutionContext,
+  context?: ReadFileContext,
 ): Promise<ProbeOutcome<T>> {
   const python = probePython();
   const optionsJson = JSON.stringify(options);

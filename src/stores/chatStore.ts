@@ -1,5 +1,7 @@
 import { useTeamConfirmationStore } from './teamConfirmationStore';
-import { create } from 'zustand';
+import { forgetSent } from '@/core/cloud/handoffStore';
+import { useCloudTaskStore } from './cloudTaskStore';
+import { create, type StateCreator, type StoreMutatorIdentifier, type StoreApi } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
 import { current, enableMapSet } from 'immer';
@@ -16,29 +18,15 @@ import { clearGoalActivation } from '../core/goal/goalActivation';
 import { setComputerUseActive } from '../core/agent/computerUseStatus';
 import { isConversationRunningInSidecar } from '../core/agent/sidecarRunPredicate';
 import type { ConversationMeta } from '../core/session/conversationStorage';
-import { getMessageText } from '../core/context/contextUtils';
+import { planToRemember } from '../core/team/teamPlan';
 
-/**
- * A later execution snapshot that arrives without child steps must not
- * discard the children an earlier one recorded (the sidecar's mirror never
- * has the shell-only delegate children). Matched by step id, then tool_use id.
- */
-export function keepExistingChildSteps(
-  previous: readonly ExecutionStepSnapshot[] | undefined,
-  next: ExecutionStepSnapshot[],
-): ExecutionStepSnapshot[] {
-  if (!previous?.length) return next;
-  return next.map((step) => {
-    if (step.childSteps?.length) return step;
-    const old = previous.find((p) => p.id === step.id)
-      ?? (step.toolCallId ? previous.find((p) => p.toolCallId === step.toolCallId) : undefined);
-    return old?.childSteps?.length ? { ...step, childSteps: old.childSteps } : step;
-  });
-}
+import { completeMessageStreaming, keepExistingChildSteps, stopMessageStreaming } from '../core/session/messageLifecycle';
+export { keepExistingChildSteps } from '../core/session/messageLifecycle';
 import type { ShareBundle } from '../core/session/shareBundle';
 import type { PermissionMode } from '../core/permissions/permissionMode';
 import { acceptConversationPermissionMode } from '../core/session/conversationPermissionMode';
 import { compareByRecentActivity, lastUserMessageAt, withLastUserMessageAt } from '../core/session/conversationActivity';
+import { serverCopyFields } from '../core/session/serverCopyFields';
 import type { ChatReference } from '@/types/chatReference';
 import type { ExpertContact, ExpertContactReceipt } from '@/types/expertContact';
 import type { ConversationAppBinding } from '@/types/app';
@@ -441,6 +429,7 @@ export async function snapshotStreamingMessagesForExit(): Promise<void> {
   flushTokenBuffer();
   const snapshots: Promise<void>[] = [];
   for (const [convId, conversation] of Object.entries(useChatStore.getState().conversations)) {
+    if (conversation.readOnly) continue;
     for (const message of conversation.messages) {
       if (message.role === 'assistant' && message.isStreaming) {
         snapshots.push(snapshotMessageRevision(convId, message));
@@ -654,6 +643,8 @@ interface ChatState {
   /** Active/loaded conversations with full messages — NOT persisted.
    *  Only contains the active conversation + LRU cache of recent ones (~5). */
   conversations: Record<string, Conversation>;
+  /** Session-only results stay visible after the full conversation is unloaded. */
+  unreadResults: Partial<Record<string, 'completed' | 'error'>>;
   /** Conversations whose record is on disk and could not be read — NOT persisted.
    *  Such a conversation is held in `conversations` under no form: an unread
    *  record is unknown, never empty. A read that succeeds removes the entry. */
@@ -785,11 +776,15 @@ interface ChatActions {
 
   // New message operations
   editMessage: (convId: string, messageId: string, newContent: string) => void;
+  /** The message submits `request` in the place of the image edit it had. */
+  setImageEditRequest: (convId: string, messageId: string, request: NonNullable<Message['imageEditRequest']>) => void;
   updateUserMessageRun: (
     convId: string,
     messageId: string,
     patch: {
       state: NonNullable<Message['runState']>;
+      /** The run that takes a message the conversation already holds. */
+      runId?: string;
       error?: string;
       errorDetails?: UpstreamErrorDetails;
       errorKind?: Message['runErrorKind'];
@@ -947,16 +942,53 @@ let switchSeq = 0;
 /** Retry reads in flight, one per conversation: the re-entry check of `retryLoadConversation`. */
 const loadRetries = new Map<string, Promise<void>>();
 
+// persist writes even for fields excluded by partialize. Keep the original setter private.
+let setDisplay: StoreApi<ChatStore>['setState'];
+function withDisplay<M extends [StoreMutatorIdentifier, unknown][]>(initialize: StateCreator<ChatStore, [], M>): StateCreator<ChatStore, [], M> {
+  return (set, get, api) => {
+    setDisplay = set;
+    return initialize(set, get, api);
+  };
+}
+
+export function displayCloudConversation(id: string, conversation: Conversation | null, agent?: ConversationAgentState | null) {
+  setDisplay(state => {
+    const previous = state.conversations[id];
+    const entry = state.conversationIndex[id];
+    if ((previous && (!previous.readOnly || previous.importedFrom)) || (entry && (!entry.readOnly || entry.importedFrom))) return state;
+    const conversations = { ...state.conversations };
+    if (conversation) {
+      if (!conversation.readOnly || conversation.importedFrom || conversation.id !== id) return state;
+      conversations[id] = conversation;
+    } else {
+      if (entry) return state;
+      delete conversations[id];
+    }
+    const agentStates = !conversation || agent === null ? removeConversationAgentState(state.agentStates, id)
+      : agent ? upsertConversationAgentState(state.agentStates, id, agent) : state.agentStates;
+    return { conversations, agentStates };
+  });
+}
+
 /** First user messages whose model-written title waits for the first reply to end (never persisted). */
 const titlePending = new Map<string, { message: Message; autoTitle: string }>();
 /** Conversations whose title call went out; their next run asks it to step aside. */
 const titleSent = new Set<string>();
 
-export const useChatStore = create<ChatStore>()(
+// The model resolver reads chatStore too. Load it separately and share its
+// initialization across title requests and aborts.
+let titleModelCalls: Promise<typeof import('../core/llm/llmCall')> | undefined;
+function loadTitleModules() {
+  titleModelCalls ??= import('../core/llm/llmCall');
+  return Promise.all([import('../core/session/titleGen'), titleModelCalls]);
+}
+
+export const useChatStore = create<ChatStore>()(withDisplay(
   persist(
     immer((set, get) => ({
       conversationIndex: {} as Record<string, ConversationMeta>,
       conversations: {},
+      unreadResults: {},
       loadFailures: {},
       activeConversationId: null,
       agentStates: new Map(),
@@ -1331,6 +1363,10 @@ export const useChatStore = create<ChatStore>()(
         // forget, failure-swallowed, like the disk cleanups below.
         disposeOwnedBrowserViews(id);
         useBatchProgressStore.getState().clearConversation(id);
+        // A conversation deleted here is never taken back from a restored server.
+        forgetSent(id);
+        // What it kept of a cloud task (its link, its write-backs) goes with it.
+        useCloudTaskStore.getState().forgetLocal(id);
         clearConversationComposerDraft(
           id,
           getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode),
@@ -1382,6 +1418,7 @@ export const useChatStore = create<ChatStore>()(
         const nextAgentStates = removeConversationAgentState(get().agentStates, id);
         set((state) => {
           delete state.conversations[id];
+          delete state.unreadResults[id];
           delete state.loadFailures[id];
           delete state.stagedExpertContacts[id];
           delete state.conversationIndex[id];
@@ -1624,8 +1661,7 @@ export const useChatStore = create<ChatStore>()(
             msgId ?? FALLBACK_LAST,
           );
           if (target) {
-            target.isStreaming = false;
-            if (target.role === 'assistant') target.streamEnded = true;
+            completeMessageStreaming(target);
           }
           state.agentStates = nextAgentStates;
         });
@@ -1665,6 +1701,8 @@ export const useChatStore = create<ChatStore>()(
               tc.result = result;
               if (resultContent) tc.resultContent = resultContent;
               if (isError) tc.isError = true;
+              // A success the tool stated is kept as one: the text of its result may begin with "Error:".
+              else if (metadata?.resultIsError === false) tc.isError = false;
               if (hideScreenshot != null) tc.hideScreenshot = hideScreenshot;
               tc.isExecuting = false;
               if (metadata?.computerStep) tc.computerStep = metadata.computerStep;
@@ -1941,6 +1979,11 @@ export const useChatStore = create<ChatStore>()(
           if (!conv || !message || message.role !== 'user') return;
 
           message.runState = patch.state;
+          if (patch.runId !== undefined) {
+            message.runId = patch.runId;
+            message.loopId = patch.runId;
+            message.clientMessageId = messageId;
+          }
           if (TERMINAL_RUN_STATES.has(patch.state)) {
             message.runEndedAt ??= Date.now();
           } else {
@@ -1998,6 +2041,20 @@ export const useChatStore = create<ChatStore>()(
             });
           }),
         );
+      },
+
+      setImageEditRequest: (convId, messageId, request) => {
+        let updatedMessage: Message | undefined;
+        set((state) => {
+          const message = state.conversations[convId]?.messages.find((candidate) => candidate.id === messageId);
+          if (!message) return;
+          message.imageEditRequest = request;
+          updatedMessage = current(message);
+        });
+        if (!updatedMessage) throw new Error('The message of the image edit is not in the conversation');
+        const messageToPersist = updatedMessage;
+        trackConversationPersistence(convId, () => import('../core/session/conversationStorage')
+          .then(({ replaceMessageByIdStrict }) => replaceMessageByIdStrict(convId, messageToPersist)));
       },
 
       editMessage: (convId, messageId, newContent) => {
@@ -2290,18 +2347,12 @@ export const useChatStore = create<ChatStore>()(
         let targetMsgId: string | undefined;
         // Team conversations remember the split on the Team record so the
         // leader can reuse it next time as reference input (block S).
-        const teamId = get().conversations[convId]?.teamId;
+        const conversation = get().conversations[convId];
+        const teamId = conversation?.teamId;
         if (teamId && steps.length > 0) {
-          const firstUser = get().conversations[convId]?.messages.find((m) => m.role === 'user' && !m.isSystem);
-          const request = firstUser ? getMessageText(firstUser.content).trim().slice(0, 300) : '';
+          const lastPlan = planToRemember(conversation.messages, steps, Date.now());
           import('./teamStore').then(({ useTeamStore }) => {
-            useTeamStore.getState().updateTeam(teamId, {
-              lastPlan: {
-                request,
-                steps: steps.map((s) => (s.owner ? `${s.description} @${s.owner}` : s.description)),
-                savedAt: Date.now(),
-              },
-            });
+            useTeamStore.getState().updateTeam(teamId, { lastPlan });
           }).catch(() => {});
         }
         set((state) => {
@@ -2406,62 +2457,7 @@ export const useChatStore = create<ChatStore>()(
         set((state) => {
           const messages = state.conversations[convId]?.messages;
           if (messages?.length) {
-            const lastMsg = messages[messages.length - 1];
-            // Persist only when the stop actually mutated the message (marker
-            // appended / thinkingDuration finalized / tool calls cancelled).
-            // A pure isStreaming flip on an empty placeholder must NOT write:
-            // the agentLoop abort path deletes that ghost afterwards, and
-            // persisting a marker-only row would resurrect it on reload.
-            let mutated = false;
-            if (lastMsg.isStreaming) {
-              lastMsg.isStreaming = false;
-              const hasVisibleActivity =
-                (typeof lastMsg.content === 'string'
-                  ? lastMsg.content.trim().length > 0
-                  : lastMsg.content.some((part) => part.type === 'text' && part.text.trim().length > 0))
-                || !!lastMsg.thinking?.trim()
-                || !!lastMsg.toolCalls?.length
-                || !!lastMsg.toolCallsForContext?.length;
-              // Persist a compatibility stop terminal on assistant activity.
-              // The canonical run terminal now lives on the user message's
-              // `runState`; this field keeps older transcripts and tool-only
-              // turns readable without injecting presentation text into content.
-              if (hasVisibleActivity && lastMsg.stopReason !== 'user') {
-                lastMsg.stopReason = 'user';
-                mutated = true;
-              }
-            }
-            // If cancel happened mid-thinking, finalize thinkingDuration so the
-            // synthesized thinking step flips from 'running' → 'completed' and the
-            // UI stops rendering the spinner + streaming cursor inside the bubble.
-            // thinkingDuration is the canonical "thinking done" signal in both
-            // MessageGroup's synth path and workflowExtractor's legacy path.
-            if (lastMsg.thinking && lastMsg.thinkingDuration === undefined) {
-              const start = agentStateBeforeCancel.thinkingStartTime;
-              lastMsg.thinkingDuration = start
-                ? Math.max(1, Math.round((Date.now() - start) / 1000))
-                : 1;
-              mutated = true;
-            }
-            if (mutated) cancelledMsgIds.add(lastMsg.id);
-
-            // A tool call does not have to live on the last message. After a
-            // completed tool turn, the next model turn can already have added
-            // an empty assistant placeholder when physical-input takeover (or
-            // Stop) aborts the currently executing tool. Limiting cleanup to
-            // lastMsg leaves that earlier call permanently spinning even
-            // though the run has reached its aborted terminal.
-            for (const message of messages) {
-              let toolCallMutated = false;
-              message.toolCalls?.forEach((tc) => {
-                if (tc.isExecuting) {
-                  tc.isExecuting = false;
-                  tc.result = getI18n().task.cancelled;
-                  toolCallMutated = true;
-                }
-              });
-              if (toolCallMutated) cancelledMsgIds.add(message.id);
-            }
+            for (const id of stopMessageStreaming(messages, agentStateBeforeCancel.thinkingStartTime, Date.now(), getI18n().task.cancelled)) cancelledMsgIds.add(id);
           }
           state.agentStates = nextAgentStates;
         });
@@ -2695,8 +2691,10 @@ export const useChatStore = create<ChatStore>()(
           if (isTerminal) {
             state.agentStates = nextAgentStates;
           }
+          if (status === 'running') delete state.unreadResults[convId];
           const conv = state.conversations[convId];
           if (conv) {
+            if (isTerminal) state.unreadResults[convId] = status;
             const prevStatus = conv.status;
             // Fix #2: 'error' is also a terminal state — the user message +
             // partial assistant reply are already appended to messages.jsonl
@@ -2724,7 +2722,7 @@ export const useChatStore = create<ChatStore>()(
         });
         // A title call still out must not make the next run wait (one-slot local server, one-request key).
         if (status === 'running' && titleSent.delete(convId)) {
-          void import('../core/session/titleGen').then(({ abortConversationTitle }) => abortConversationTitle(convId));
+          void loadTitleModules().then(([{ abortConversationTitle }]) => abortConversationTitle(convId));
         }
         // The first reply is over (finished, failed or stopped): now the title side call may go out.
         const pendingTitle = runEnded ? titlePending.get(convId) : undefined;
@@ -2733,8 +2731,9 @@ export const useChatStore = create<ChatStore>()(
           titleSent.add(convId);
           // Not awaited: the run's end does not wait for the title. A provider error or an abort comes
           // back as an outcome; anything this chain rejects with is a bug and stays unhandled.
-          void import('../core/session/titleGen')
-            .then(({ requestConversationTitle }) => requestConversationTitle(convId, pendingTitle.message, pendingTitle.autoTitle))
+          void loadTitleModules()
+            .then(([{ requestConversationTitle }, model]) =>
+              requestConversationTitle(convId, pendingTitle.message, pendingTitle.autoTitle, get, model))
             .then((outcome) => {
               // No title came back: ask again when the next run ends (titleGen bounds the attempts),
               // unless the conversation went away or a newer first message is already waiting.
@@ -2761,6 +2760,7 @@ export const useChatStore = create<ChatStore>()(
 
       clearCompletedStatus: (convId) => {
         set((state) => {
+          delete state.unreadResults[convId];
           const conv = state.conversations[convId];
           if (conv && (conv.status === 'completed' || conv.status === 'error')) {
             conv.status = 'idle';
@@ -3069,6 +3069,7 @@ export const useChatStore = create<ChatStore>()(
               projectId: meta.projectId,
               readOnly: meta.readOnly,
               importedFrom: meta.importedFrom,
+              ...serverCopyFields(meta),
               ...restoredPermissionMode(meta),
             };
           });
@@ -3300,7 +3301,7 @@ export const useChatStore = create<ChatStore>()(
       },
     }
   )
-);
+));
 
 // Helper: get active conversation
 export function useActiveConversation() {

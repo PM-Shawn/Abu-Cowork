@@ -2,7 +2,11 @@ import { normalizeBatchTerminalSummary } from '@/core/agent/batchTerminalSummary
 import type { BatchEntry, BatchTaskProgress } from '@/stores/batchProgressStore';
 import type { TranslationDict } from '@/i18n';
 import { format } from '@/i18n';
-import type { BatchIdentity, BatchTaskTerminalStatus, ToolCall } from '@/types';
+import type { BatchIdentity, BatchTaskTerminalStatus, Message, ToolCall } from '@/types';
+import type { ExecutionStepSnapshot } from '@/types/execution';
+import { cloudTaskStatuses } from '@/core/agent/agentBatch';
+
+export type BatchMemberStep = Pick<ExecutionStepSnapshot, 'batchTask' | 'toolName'>;
 
 export const BATCH_PROGRESS_MAX_UI_TASK_ROWS = 16;
 
@@ -212,6 +216,35 @@ export function rowsFromPersistedSummary(
       isLive: false,
     };
   });
+}
+
+/**
+ * The rows of a batch that works on the server. Its saved record names the tasks that ended; they start
+ * in order, at most the call's concurrency at a time, so the first of the others are at work and the
+ * rest wait for their turn. `steps` are the saved steps of the call's experts.
+ */
+export function rowsFromCloudBatch(
+  identity: BatchIdentity,
+  toolCall: ToolCall,
+  steps: readonly BatchMemberStep[],
+  t: TranslationDict,
+): BatchTaskRow[] {
+  const rows = rowsFromPersistedSummary(identity, toolCall, t) ?? rowsFromUnknown(toolCall, t);
+  const ended = new Map(normalizeBatchTerminalSummary(toolCall.batchTerminalSummary, identity)?.tasks.map((task) => [task.taskIndex, task.status]));
+  const statuses = cloudTaskStatuses(rows.map((row) => ended.get(row.taskIndex)), toolCall.input?.concurrency);
+  return rows.map((row, index) => {
+    const own = steps.filter((step) => step.batchTask?.index === row.taskIndex);
+    return { ...row, status: statuses[index], isLive: true, toolCallCount: own.length, lastToolName: own.at(-1)?.toolName };
+  });
+}
+
+/** The saved steps of the experts a call started, from the messages of its turn. */
+export function savedMemberSteps(messages: readonly Message[], toolCallId: string): readonly BatchMemberStep[] {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const step = messages[i].executionSteps?.find((candidate) => candidate.toolCallId === toolCallId);
+    if (step) return step.childSteps ?? [];
+  }
+  return [];
 }
 
 export function rowsFromUnknown(toolCall: ToolCall, t: TranslationDict): BatchTaskRow[] {

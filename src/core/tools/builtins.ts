@@ -2,6 +2,7 @@
 import { preparePluginTool } from './definitions/pluginTools';
 import { prepareAppTool } from './definitions/appTools';
 import { toolRegistry } from './registry';
+import type { ToolDefinition } from '@/types';
 
 // --- File tools ---
 import { readFileTool, writeFileTool, editFileTool, deleteFileTool, listDirectoryTool, searchFilesTool, findFilesTool, checkOpenDocumentTool } from './definitions/fileTools';
@@ -71,68 +72,76 @@ import { sendFileTool } from './definitions/imTools';
 // --- Deliverable tools ---
 import { presentFilesTool } from './definitions/presentTools';
 
+function registerBuiltinTool(
+  tool: ToolDefinition,
+  externalEffect: NonNullable<ToolDefinition['externalEffect']>,
+  location: NonNullable<ToolDefinition['location']> = 'server',
+): void {
+  toolRegistry.register(Object.assign(tool, { externalEffect, location }));
+}
+
 export function registerBuiltinTools(): void {
-  toolRegistry.register(preparePluginTool);
-  toolRegistry.register(prepareAppTool);
-  toolRegistry.register(getSystemInfoTool);
-  toolRegistry.register(readFileTool);
-  toolRegistry.register(writeFileTool);
-  toolRegistry.register(editFileTool);
+  registerBuiltinTool(preparePluginTool, 'none');
+  registerBuiltinTool(prepareAppTool, 'none');
+  registerBuiltinTool(getSystemInfoTool, 'none');
+  registerBuiltinTool(readFileTool, 'none');
+  registerBuiltinTool(writeFileTool, 'none');
+  registerBuiltinTool(editFileTool, 'none');
   // Registered beside edit_file; selectToolsForProfile offers one of the two
   // editing styles per model (apply_patch for the gpt family).
-  toolRegistry.register(applyPatchTool);
-  toolRegistry.register(deleteFileTool);
-  toolRegistry.register(listDirectoryTool);
-  toolRegistry.register(runCommandTool);
-  toolRegistry.register(backgroundCommandOutputTool);
-  toolRegistry.register(stopBackgroundCommandTool);
-  toolRegistry.register(searchFilesTool);
-  toolRegistry.register(findFilesTool);
+  registerBuiltinTool(applyPatchTool, 'none');
+  registerBuiltinTool(deleteFileTool, 'none');
+  registerBuiltinTool(listDirectoryTool, 'none');
+  registerBuiltinTool(runCommandTool, 'none');
+  registerBuiltinTool(backgroundCommandOutputTool, 'none');
+  registerBuiltinTool(stopBackgroundCommandTool, 'none');
+  registerBuiltinTool(searchFilesTool, 'none');
+  registerBuiltinTool(findFilesTool, 'none');
   // Registered on every platform, like computerTool, rather than behind
   // isWindows() — registration runs at startup and must not depend on
   // initPlatform() having landed first. The description leads with "Windows
   // only" so a model on macOS drops it after one read.
-  toolRegistry.register(checkOpenDocumentTool);
-  toolRegistry.register(useSkillTool);
-  toolRegistry.register(readSkillFileTool);
-  toolRegistry.register(reportPlanTool);
-  toolRegistry.register(manageGoalTool);
-  toolRegistry.register(generateImageTool);
-  toolRegistry.register(editImageTool);
-  toolRegistry.register(processImageTool);
-  toolRegistry.register(showWidgetTool);
-  toolRegistry.register(readMeTool);
-  toolRegistry.register(httpFetchTool);
-  toolRegistry.register(webSearchTool);
-  toolRegistry.register(delegateToAgentTool);
-  toolRegistry.register(updateMemoryTool);
-  toolRegistry.register(updateSoulTool);
-  toolRegistry.register(recallTool);
-  toolRegistry.register(readMemoryTool);
-  toolRegistry.register(manageScheduledTaskTool);
-  toolRegistry.register(manageTriggerTool);
-  toolRegistry.register(saveAgentTool);
-  toolRegistry.register(saveTeamTool);
-  toolRegistry.register(logTaskCompletionTool);
-  toolRegistry.register(manageMCPServerTool);
-  toolRegistry.register(manageFileWatchTool);
-  toolRegistry.register(clipboardReadTool);
-  toolRegistry.register(clipboardWriteTool);
-  toolRegistry.register(systemNotifyTool);
-  toolRegistry.register(sendFileTool);
-  toolRegistry.register(presentFilesTool);
-  toolRegistry.register(computerTool);
-  toolRegistry.register(requestWorkspaceTool);
-  toolRegistry.register(askUserQuestionTool);
-  toolRegistry.register(testSkillTriggerTool);
-  toolRegistry.register(improveSkillDescriptionTool);
-  toolRegistry.register(skillViewTool);
-  toolRegistry.register(skillManageTool);
-  toolRegistry.register(toolSearchTool);
-  toolRegistry.register(capabilitySnapshotTool);
+  registerBuiltinTool(checkOpenDocumentTool, 'none', 'device');
+  registerBuiltinTool(useSkillTool, 'none');
+  registerBuiltinTool(readSkillFileTool, 'none');
+  registerBuiltinTool(reportPlanTool, 'none');
+  registerBuiltinTool(manageGoalTool, 'none');
+  registerBuiltinTool(generateImageTool, 'none');
+  registerBuiltinTool(editImageTool, 'none');
+  registerBuiltinTool(processImageTool, 'none');
+  registerBuiltinTool(showWidgetTool, 'none');
+  registerBuiltinTool(readMeTool, 'none');
+  registerBuiltinTool(httpFetchTool, 'always');
+  registerBuiltinTool(webSearchTool, 'none');
+  registerBuiltinTool(delegateToAgentTool, 'none');
+  registerBuiltinTool(updateMemoryTool, 'none');
+  registerBuiltinTool(updateSoulTool, 'none');
+  registerBuiltinTool(recallTool, 'none');
+  registerBuiltinTool(readMemoryTool, 'none');
+  registerBuiltinTool(manageScheduledTaskTool, 'none');
+  registerBuiltinTool(manageTriggerTool, 'none');
+  registerBuiltinTool(saveAgentTool, 'none');
+  registerBuiltinTool(saveTeamTool, 'none');
+  registerBuiltinTool(logTaskCompletionTool, 'none');
+  registerBuiltinTool(manageMCPServerTool, 'none');
+  registerBuiltinTool(manageFileWatchTool, 'none');
+  registerBuiltinTool(clipboardReadTool, 'none', 'device');
+  registerBuiltinTool(clipboardWriteTool, 'none', 'device');
+  registerBuiltinTool(systemNotifyTool, 'none', 'device');
+  registerBuiltinTool(sendFileTool, 'always');
+  registerBuiltinTool(presentFilesTool, 'none');
+  registerBuiltinTool(computerTool, 'always', 'device');
+  registerBuiltinTool(requestWorkspaceTool, 'none');
+  registerBuiltinTool(askUserQuestionTool, 'none');
+  registerBuiltinTool(testSkillTriggerTool, 'none');
+  registerBuiltinTool(improveSkillDescriptionTool, 'none');
+  registerBuiltinTool(skillViewTool, 'none');
+  registerBuiltinTool(skillManageTool, 'none');
+  registerBuiltinTool(toolSearchTool, 'none');
+  registerBuiltinTool(capabilitySnapshotTool, 'none');
   // create_todo feeds the Inbox. Registered unconditionally; getAllTools()
   // filters it out of the per-request schema when the 'todos-inbox' Labs flag
   // is off, so toggling the flag takes effect without an app restart.
-  toolRegistry.register(createTodoTool);
-  toolRegistry.register(runAgentBatchTool);
+  registerBuiltinTool(createTodoTool, 'none');
+  registerBuiltinTool(runAgentBatchTool, 'none');
 }

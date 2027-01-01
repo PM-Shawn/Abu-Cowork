@@ -14,6 +14,7 @@
 import type { Message, MessageContent, ToolCall, ToolCallForContext, ToolResultContent } from '../../types';
 import { judgeImage } from './imageAcceptance';
 import { withIntroductionContext } from '../team/expertContact';
+import { isCloudToolUseId } from '@/core/agent/runtimeHost';
 
 // ─── Normalized types ────────────────────────────────────────────────
 
@@ -384,7 +385,7 @@ export function normalizeMessages(
         if (appContext) effectiveResult += wrapAppModelContext(appContext.text, appContext.server);
 
         return {
-          id: generateToolId(i, mi),
+          id: msg.cloudToolIds && isCloudToolUseId(tc.id) ? tc.id : generateToolId(i, mi),
           name: tc.name,
           input: tc.input,
           result: effectiveResult,

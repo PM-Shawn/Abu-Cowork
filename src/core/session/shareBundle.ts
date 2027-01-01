@@ -79,6 +79,8 @@ export interface ShareBundle {
 }
 
 export interface BuildShareBundleOptions {
+  /** A server transcript has no attachment manifest on this computer. */
+  transcriptOnly?: boolean;
   tier?: ShareTier;
   /** Abort the build (e.g. when the preview dialog is closed). */
   signal?: AbortSignal;
@@ -95,7 +97,7 @@ export async function buildShareBundle(
   opts: BuildShareBundleOptions = {},
 ): Promise<ShareBundle> {
   const tier: ShareTier = opts.tier ?? 'standard';
-  const snapshotEntries = await listSnapshots(conv.id);
+  const snapshotEntries = opts.transcriptOnly ? [] : await listSnapshots(conv.id);
   const snapshotByPath = indexByNormalizedPath(snapshotEntries);
 
   const redactionSamples: RedactionSample[] = [];
@@ -140,8 +142,8 @@ export async function buildShareBundle(
     }
   }
 
-  const references = await collectExportedReferences(visible, conv.workspacePath);
-  const attachments = await collectAttachments(conv.id, snapshotEntries, tier, references);
+  const attachments: ShareBundle['attachments'] = opts.transcriptOnly ? {}
+    : await collectAttachments(conv.id, snapshotEntries, tier, await collectExportedReferences(visible, conv.workspacePath));
 
   const embeddedCount = Object.values(attachments).filter((a) => a.data).length;
   const bundle: ShareBundle = {

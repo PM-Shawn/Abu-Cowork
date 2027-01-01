@@ -744,7 +744,7 @@ test.describe.serial('MCP Apps host in Electron', () => {
     });
     // Nothing ran yet: the rows are still the ones the model's call produced.
     await expect(replayed.getByTestId('demo-value-alpha')).toHaveText('100');
-    await pressWhenSettled(page.getByRole('button', { name: /^(确认执行|Confirm)$/ }));
+    await pressWhenSettled(page.getByRole('button', { name: /^(允许这一次|Allow once)$/ }));
 
     await expect(replayed.getByTestId('demo-value-alpha')).toHaveText('101', {
       timeout: READY_TIMEOUT,

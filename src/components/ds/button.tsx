@@ -1,4 +1,4 @@
-import type { ComponentProps, MouseEvent } from 'react';
+import type { ComponentProps, MouseEvent, ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { buttonVariants, iconButtonVariants, type ButtonVariant, type ControlSize } from './button-variants';
@@ -41,10 +41,11 @@ export function Button({ variant, size, icon, busy = false, className, children,
 }
 
 // Icon-only buttons must be named; the same words show as the hover tooltip.
-export function IconButton({ icon, label, variant, size = 'md', busy = false, pressedFill = true, tooltipSide = 'top', className, type = 'button', onClick, onKeyDown, ...props }:
+export function IconButton({ icon, label, badge, variant, size = 'md', busy = false, pressedFill = true, tooltipSide = 'top', className, type = 'button', onClick, onKeyDown, ...props }:
   Omit<ComponentProps<'button'>, 'children' | 'aria-label'> & {
     icon: LucideIcon;
     label: string;
+    badge?: ReactNode;
     variant?: 'plain' | 'secondary' | 'primary';
     size?: ControlSize;
     // The action this button started is still running (see Button busy).
@@ -65,7 +66,12 @@ export function IconButton({ icon, label, variant, size = 'md', busy = false, pr
         onClick={busy ? swallowClick : onClick}
         onKeyDown={oncePerPress(onKeyDown)}
       >
-        <Icon icon={icon} size={size === 'sm' ? 'sm' : 'md'} />
+        {badge ? (
+          <span className="relative inline-flex">
+            <Icon icon={icon} size={size === 'sm' ? 'sm' : 'md'} />
+            {badge}
+          </span>
+        ) : <Icon icon={icon} size={size === 'sm' ? 'sm' : 'md'} />}
       </button>
     </Tooltip>
   );

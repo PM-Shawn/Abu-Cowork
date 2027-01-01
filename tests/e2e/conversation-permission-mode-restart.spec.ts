@@ -43,7 +43,7 @@ const PROVIDER = { permissionMode: 'standard', supportsTools: true } as const;
 const MODE_STANDARD = '请求批准';
 const MODE_AUTONOMOUS = '完全自主';
 const CONFIRM_DIALOG = /^(操作确认|Confirm Action)$/;
-const CANCEL_BUTTON = /^(取消|Cancel)$/;
+const CANCEL_BUTTON = /^(拒绝|Deny)$/;
 const STOP_BUTTON = /^(停止|Stop)$/;
 /**
  * Conversations kept in memory by the store (`MAX_LOADED` in

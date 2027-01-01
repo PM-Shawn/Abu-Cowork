@@ -96,4 +96,25 @@ describe('FolderSelector', () => {
 
     expect(screen.getByRole('button', { name: 'alpha' })).toHaveClass('bg-fill-selected');
   });
+
+  it('lists cloud folders in the menu and picks one', async () => {
+    const user = userEvent.setup();
+    const onSelectCloudFolder = vi.fn();
+    render(
+      <FolderSelector
+        currentPath={null}
+        recentPaths={[]}
+        cloudFolders={[{ id: 'cf-1', name: '每周资料' }]}
+        selectedCloudFolder={null}
+        onSelect={vi.fn()}
+        onSelectCloudFolder={onSelectCloudFolder}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: getI18n().folder.loadFolder }));
+    const item = await screen.findByRole('menuitemradio', { name: /每周资料/ });
+    await user.click(item);
+
+    expect(onSelectCloudFolder).toHaveBeenCalledWith({ id: 'cf-1', name: '每周资料' });
+  });
 });

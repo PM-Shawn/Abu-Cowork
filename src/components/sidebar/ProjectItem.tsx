@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useChatStore } from '@/stores/chatStore';
 import { useProjectStore } from '@/stores/projectStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -11,15 +11,14 @@ import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
 import { Menu, MenuItem, MenuSeparator } from '@/components/ds/menu';
 import { NavItem } from '@/components/ds/nav-item';
-import { Spinner } from '@/components/ds/spinner';
-import { FOCUS_RING } from '@/components/ds/styles';
-import { TextField } from '@/components/ds/text-field';
-import ImportedBadge from './ImportedBadge';
+import ConversationRow from '@/components/cloud/ConversationRow';
+import ConversationMoveMenuItems from '@/components/cloud/ConversationMoveMenuItems';
+import DeleteConversationMenuItem from '@/components/cloud/DeleteConversationMenuItem';
+import RenameConversationMenuItem from '@/components/cloud/RenameConversationMenuItem';
 import { RowMenus } from './RowMenus';
-import { conversationRowElement, conversationRowProps, useConversationRowFocus } from './conversationRowFocus';
+import { conversationRowElement, useConversationRowFocus } from './conversationRowFocus';
 import { useDeleteConversation } from './useDeleteConversation';
 import { projectRowElement, projectRowProps } from './projectRowFocus';
-import { opensOnKey } from './rowKeys';
 import { cn } from '@/lib/utils';
 import { format } from '@/i18n';
 import type { Project } from '@/types/project';
@@ -32,6 +31,7 @@ const REVEAL = 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100';
 interface ProjectItemProps {
   project: Project;
   conversations: ConversationMeta[];
+  waitingIds?: ReadonlySet<string>;
   expanded: boolean;
   onNewTask: (projectId: string) => void;
   onOpenSettings: (projectId: string) => void;
@@ -39,7 +39,8 @@ interface ProjectItemProps {
   onLeaving?: (projectId: string) => void;
 }
 
-export default function ProjectItem({ project, conversations, expanded, onNewTask, onOpenSettings, onLeaving }: ProjectItemProps) {
+export default function ProjectItem({ project, conversations, waitingIds, expanded, onNewTask, onOpenSettings, onLeaving }: ProjectItemProps) {
+  const listed = waitingIds?.size ? conversations.filter(c => !waitingIds.has(c.id)) : conversations;
   const { t } = useI18n();
   const confirm = useConfirm();
   const toggleExpanded = useProjectStore((s) => s.toggleExpanded);
@@ -47,10 +48,8 @@ export default function ProjectItem({ project, conversations, expanded, onNewTas
   const archiveProject = useProjectStore((s) => s.archiveProject);
   const deleteProject = useProjectStore((s) => s.deleteProject);
   const switchConversation = useChatStore((s) => s.switchConversation);
-  const renameConversation = useChatStore((s) => s.renameConversation);
   const loadConversation = useChatStore((s) => s.loadConversation);
   const activeConversationId = useChatStore((s) => s.activeConversationId);
-  const loadedConversations = useChatStore((s) => s.conversations);
   const conversationIndex = useChatStore((s) => s.conversationIndex);
   const setViewMode = useSettingsStore((s) => s.setViewMode);
   const viewMode = useSettingsStore((s) => s.viewMode);
@@ -69,7 +68,7 @@ export default function ProjectItem({ project, conversations, expanded, onNewTas
   // past the first ones, and its row scrolls into view and clears the request.
   const revealConversationId = useProjectStore((s) => s.revealConversationId);
   const clearRevealConversation = useProjectStore((s) => s.clearRevealConversation);
-  const revealIndex = revealConversationId ? conversations.findIndex((c) => c.id === revealConversationId) : -1;
+  const revealIndex = revealConversationId ? listed.findIndex((c) => c.id === revealConversationId) : -1;
   if (expanded && revealIndex >= MAX_VISIBLE_CONVERSATIONS && !showAll) setShowAll(true);
   useEffect(() => {
     if (!expanded || revealIndex < 0 || !revealConversationId) return;
@@ -122,10 +121,10 @@ export default function ProjectItem({ project, conversations, expanded, onNewTas
     pending.run();
   };
 
-  const handleConvClick = (convId: string) => {
+  const handleConvClick = useCallback((convId: string) => {
     switchConversation(convId);
     setViewMode('chat');
-  };
+  }, [switchConversation, setViewMode]);
 
   // Whether this row's project is still one of the listed projects, as the store holds it now.
   // The answer to a question arrives later than the question: the project may have been
@@ -202,9 +201,7 @@ export default function ProjectItem({ project, conversations, expanded, onNewTas
   // One list, shown both by right-click and by the "⋯" button.
   const conversationMenuItems = (convId: string) => (
     <>
-      <MenuItem icon={AppIcons.rename} onSelect={() => { afterMenuClose.current = { run: () => setEditingConvId(convId), holdFocus: true }; }}>
-        {t.sidebar.renameConversation}
-      </MenuItem>
+      <RenameConversationMenuItem conversationId={convId} onSelect={() => { afterMenuClose.current = { run: () => setEditingConvId(convId), holdFocus: true }; }} />
       <MenuItem
         icon={AppIcons.download}
         onSelect={() => {
@@ -221,15 +218,14 @@ export default function ProjectItem({ project, conversations, expanded, onNewTas
       <MenuItem icon={AppIcons.remove} onSelect={() => setConversationProject(convId, undefined)}>
         {t.project.removeFromProject}
       </MenuItem>
+      <ConversationMoveMenuItems conversationId={convId} onChoose={(run) => { afterMenuClose.current = { run, holdFocus: false }; }} />
       <MenuSeparator />
-      <MenuItem icon={AppIcons.delete} tone="danger" onSelect={() => deletion.fromMenu(convId)}>
-        {t.sidebar.deleteConversation}
-      </MenuItem>
+      <DeleteConversationMenuItem conversationId={convId} onSelect={() => deletion.fromMenu(convId)} />
     </>
   );
 
-  const hasMore = conversations.length > MAX_VISIBLE_CONVERSATIONS;
-  const visibleConvs = showAll ? conversations : conversations.slice(0, MAX_VISIBLE_CONVERSATIONS);
+  const hasMore = listed.length > MAX_VISIBLE_CONVERSATIONS;
+  const visibleConvs = showAll ? listed : listed.slice(0, MAX_VISIBLE_CONVERSATIONS);
 
   return (
     <div>
@@ -284,72 +280,11 @@ export default function ProjectItem({ project, conversations, expanded, onNewTas
             onCloseAutoFocus={runAfterMenuClose}
             className="space-y-1"
           >
-            {(menus) => visibleConvs.map((conv) => {
-              const selected = conv.id === activeConversationId && viewMode === 'chat';
-              const editing = editingConvId === conv.id;
-              const menuOpen = menus.isMoreOpen(conv.id);
-              const running = (loadedConversations[conv.id]?.status ?? 'idle') === 'running';
-              return (
-                // Not a NavItem: the row holds its own buttons, and a button cannot contain buttons.
-                <div
-                  key={conv.id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => handleConvClick(conv.id)}
-                  onKeyDown={opensOnKey(() => handleConvClick(conv.id))}
-                  onContextMenu={(e) => menus.onRowContextMenu(e, conv.id)}
-                  onPointerDown={(e) => menus.onRowPointerDown(e, conv.id)}
-                  aria-current={selected ? 'true' : undefined}
-                  {...conversationRowProps(conv.id)}
-                  className={cn(
-                    'group flex h-sidebar-row w-full cursor-pointer items-center gap-2 rounded-control pl-8 pr-2 text-left text-nav transition-colors duration-fast',
-                    FOCUS_RING,
-                    selected ? 'bg-fill-selected text-label' : 'text-label-secondary hover:bg-fill-hover hover:text-label'
-                  )}
-                >
-                  {conv.importedFrom && (
-                    <ImportedBadge importedAt={conv.importedFrom.importedAt} />
-                  )}
-                  {editing ? (
-                    <TextField
-                      autoFocus
-                      aria-label={t.sidebar.renameConversation}
-                      defaultValue={conv.title}
-                      className="min-w-0 flex-1 text-nav"
-                      onClick={(e) => e.stopPropagation()}
-                      onBlur={(e) => {
-                        const val = e.target.value.trim();
-                        if (val && val !== conv.title) renameConversation(conv.id, val);
-                        setEditingConvId(null);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-                        if (e.key === 'Escape') setEditingConvId(null);
-                      }}
-                    />
-                  ) : (
-                    <span className="min-w-0 flex-1 truncate">
-                      {conv.title.replace(/\[Attachment:\s*`[^`]*`\]\s*/g, '').trim() || conv.title}
-                    </span>
-                  )}
-                  {running && (
-                    <span className="flex shrink-0">
-                      <Spinner size="sm" label={t.task.running} labelHidden />
-                    </span>
-                  )}
-                  {/* The row action steps aside while renaming so the field gets the row's width. */}
-                  {!editing && (
-                    <IconButton
-                      icon={AppIcons.more}
-                      label={t.sidebar.moreActions}
-                      size="sm"
-                      {...menus.moreButtonProps(conv.id)}
-                      className={cn(REVEAL, menuOpen && 'opacity-100')}
-                    />
-                  )}
-                </div>
-              );
-            })}
+            {(menus) => visibleConvs.map(conv => (
+              <ConversationRow key={conv.id} id={conv.id} conv={conv} project menus={menus}
+                selected={conv.id === activeConversationId && viewMode === 'chat'} onSelect={handleConvClick}
+                editing={editingConvId === conv.id} onFinishEdit={setEditingConvId} />
+            ))}
           </RowMenus>
 
           {hasMore && (
@@ -362,7 +297,7 @@ export default function ProjectItem({ project, conversations, expanded, onNewTas
               >
                 {showAll
                   ? t.project.showLess
-                  : format(t.project.showMore, { count: conversations.length - MAX_VISIBLE_CONVERSATIONS })}
+                  : format(t.project.showMore, { count: listed.length - MAX_VISIBLE_CONVERSATIONS })}
               </Button>
             </div>
           )}

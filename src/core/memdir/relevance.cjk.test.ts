@@ -12,7 +12,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readTextFile, readDir } from '@tauri-apps/plugin-fs';
 import { findRelevantMemories } from './relevance';
 import { _resetCachedHome } from './paths';
-import { _resetScanCache } from './scan';
 
 const mockReadTextFile = vi.mocked(readTextFile);
 const mockReadDir = vi.mocked(readDir);
@@ -81,7 +80,6 @@ beforeEach(() => {
   vi.setSystemTime(new Date(NOW));
   vi.clearAllMocks();
   _resetCachedHome();
-  _resetScanCache();
 
   mockReadDir.mockResolvedValue(
     MEMORIES.map(m => ({

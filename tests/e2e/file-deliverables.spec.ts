@@ -581,6 +581,52 @@ test('a conversation with image cards and a changed-files card opens after a res
   }
 });
 
+test('a reply shows the images and files of this computer and leaves out those of another computer', async () => {
+  test.setTimeout(150_000);
+  const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  const remote = ['\\\\abu-share.invalid\\docs\\a.png', '//abu-share.invalid/docs/b.png', 'file://abu-share.invalid/docs/c.png'];
+  const { page, workspace } = await launchInProject((folder) => [
+    writeFileCall('call-write-report', path.join(folder, 'report.md'), '# 季度报告\n'),
+    finalReply([
+      FINAL_TEXT,
+      ...[path.join(folder, 'chart.png'), ...remote].map((source) => `![图](${source})`),
+      `报告已保存到 \`${path.join(folder, 'report.md')}\``,
+      '副本已保存到 `//abu-share.invalid/docs/copy.md`',
+    ].join('\n\n')),
+  ], (folder) => fs.writeFileSync(path.join(folder, 'chart.png'), pixel));
+  const requested: string[] = [];
+  page.on('request', (request) => requested.push(request.url()));
+
+  await runTurn(page);
+  const thumbnails = page.getByRole('button', { name: '点击预览大图', exact: true });
+  await expect(thumbnails).toHaveCount(1);
+  await expect(thumbnails.locator('img')).toHaveAttribute('src', /^blob:/);
+  expect(requested.filter((url) => url.includes('abu-share.invalid'))).toEqual([]);
+
+  // The same reply as an earlier version saved it: its cards come from the paths the reply names.
+  await closeAbuElectron(app!);
+  for (const ledger of findLedgers(dataRoot!.rootDir)) {
+    const rows = fs.readFileSync(ledger, 'utf8').split('\n').map((line) => {
+      if (!line) return line;
+      const row = JSON.parse(line) as Record<string, unknown>;
+      delete row.fileCards;
+      return JSON.stringify(row);
+    });
+    fs.writeFileSync(ledger, rows.join('\n'));
+  }
+  app = (await launchAbuElectron(dataRoot!)).app;
+  const reopened = await app.firstWindow({ timeout: READY_TIMEOUT });
+  reopened.on('request', (request) => requested.push(request.url()));
+  await waitForApp(reopened);
+  await expandProject(reopened);
+  await reopened.getByRole('button', { name: new RegExp(`^${PROMPT}`) }).click();
+  await expect(cardOf(reopened, 'report.md')).toBeVisible();
+  await expect(fileCards(reopened)).toHaveCount(1);
+  await expect(reopened.getByRole('button', { name: '点击预览大图', exact: true })).toHaveCount(1);
+  expect(requested.filter((url) => url.includes('abu-share.invalid'))).toEqual([]);
+  expect(fs.existsSync(path.join(workspace, 'report.md'))).toBe(true);
+});
+
 test('a file name in the reply opens the file the turn wrote in the side preview', async () => {
   test.setTimeout(150_000);
   const replyText = '内容写在 `report.md` 里，`other.md` 没有改动。';

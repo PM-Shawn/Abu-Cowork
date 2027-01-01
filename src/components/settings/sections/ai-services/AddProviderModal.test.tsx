@@ -209,6 +209,11 @@ describe('AddProviderModal — showAdvanced predicate', () => {
     expect(computeShowAdvanced(false, 'lmstudio', undefined)).toBe(true);
   });
 
+  it('shows advanced section for built-in aggregators without a curated list', () => {
+    expect(computeShowAdvanced(false, 'openrouter', 'openai-compatible')).toBe(true);
+    expect(computeShowAdvanced(false, 'trustedrouter', 'openai-compatible')).toBe(true);
+  });
+
   it('hides advanced section for builtin cloud provider (anthropic)', () => {
     expect(computeShowAdvanced(false, 'anthropic', 'anthropic')).toBe(false);
   });

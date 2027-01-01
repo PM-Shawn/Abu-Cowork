@@ -279,6 +279,13 @@ export const PROVIDER_CONFIGS = {
     // the user fetches/adds their own (like a custom endpoint).
     models: [],
   },
+  trustedrouter: {
+    name: 'TrustedRouter',
+    baseUrl: 'https://api.trustedrouter.com/v1',
+    format: 'openai-compatible',
+    // Aggregator, same as OpenRouter: no curated list.
+    models: [],
+  },
   ollama: { name: 'Ollama', baseUrl: 'http://127.0.0.1:11434', format: 'openai-compatible', models: [] },
   lmstudio: { name: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', format: 'openai-compatible', models: [] },
   local: { name: '本地模型', baseUrl: '', format: 'openai-compatible', models: [] },

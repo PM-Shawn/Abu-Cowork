@@ -286,3 +286,49 @@ describe('fetchProviderModels — context window reported by llama.cpp', () => {
     expect(result.models.find((m) => m.id === 'plain-model')?.contextWindow).toBeUndefined();
   });
 });
+
+describe('fetchProviderModels — TrustedRouter', () => {
+  beforeEach(() => {
+    vi.mocked(getTauriFetch).mockReset();
+  });
+
+  it('asks for the text models and keeps context_length', async () => {
+    const spy = stubFetch(() => jsonResponse({ data: [
+      { id: 'anthropic/claude-sonnet-5.5', context_length: 1000000 },
+      { id: 'openai/gpt-6.1-sol', context_length: 1050000 },
+      { id: 'vendor/window-unknown', context_length: null },
+    ] }));
+
+    const result = await fetchProviderModels('https://api.trustedrouter.com/v1/', 'sk-test', 'openai-compatible');
+
+    expect(spy.mock.calls[0]).toEqual([
+      'https://api.trustedrouter.com/v1/models?output_modalities=text',
+      { method: 'GET', headers: { Authorization: 'Bearer sk-test', 'X-Title': 'Abu' } },
+    ]);
+    expect(result.models.map((m) => [m.id, m.contextWindow])).toEqual([
+      ['anthropic/claude-sonnet-5.5', 1000000],
+      ['openai/gpt-6.1-sol', 1050000],
+      ['vendor/window-unknown', undefined],
+    ]);
+  });
+
+  it('lists the whole catalog, without a row limit', async () => {
+    const ids = Array.from({ length: 1500 }, (_, i) => `vendor/model-${i}`);
+    stubFetch(() => jsonResponse({ data: ids.map((id) => ({ id, context_length: 128000 })) }));
+
+    const result = await fetchProviderModels('https://api.trustedrouter.com/v1', 'k', 'openai-compatible');
+
+    expect(result.models.map((m) => m.id)).toEqual(ids);
+  });
+
+  it('leaves the OpenRouter request as it was', async () => {
+    const spy = stubFetch(() => jsonResponse({ data: [{ id: 'openai/gpt-6.1-sol', context_length: 1050000 }] }));
+
+    await fetchProviderModels('https://openrouter.ai/api/v1', 'sk-test', 'openai-compatible');
+
+    expect(spy.mock.calls[0]).toEqual([
+      'https://openrouter.ai/api/v1/models',
+      { method: 'GET', headers: { Authorization: 'Bearer sk-test' } },
+    ]);
+  });
+});

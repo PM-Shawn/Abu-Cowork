@@ -202,6 +202,26 @@ describe('OpenAICompatibleAdapter — document attachment placeholder (B6)', () 
   });
 });
 
+describe('OpenAICompatibleAdapter — app name header', () => {
+  beforeEach(() => {
+    mockFetch.mockReset();
+  });
+
+  async function headersFor(baseUrl: string) {
+    mockFetch.mockResolvedValueOnce(makeSSEResponse([{ choices: [{ delta: {}, finish_reason: 'stop' }] }]));
+    await new OpenAICompatibleAdapter().chat([userMessage], makeOptions({ baseUrl }), () => {});
+    return (mockFetch.mock.calls.at(-1)![1] as { headers: Record<string, string> }).headers;
+  }
+
+  it('is sent to TrustedRouter only', async () => {
+    expect(await headersFor('https://api.trustedrouter.com/v1')).toMatchObject({
+      Authorization: 'Bearer test-key',
+      'X-Title': 'Abu',
+    });
+    expect(await headersFor('https://openrouter.ai/api/v1')).not.toHaveProperty('X-Title');
+  });
+});
+
 describe('OpenAICompatibleAdapter — request key echoed in an error body', () => {
   const apiKey = 'abu-test-not-a-secret';
   const echo = () => new Response(

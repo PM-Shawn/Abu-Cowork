@@ -88,6 +88,12 @@ export const PROVIDER_GUIDES: Record<string, ProviderGuideInfo> = {
     url: 'https://openrouter.ai/keys',
     urlLabel: 'OpenRouter',
   },
+  trustedrouter: {
+    hint: '在 TrustedRouter 创建 API Key',
+    hintEn: 'Create an API key on TrustedRouter',
+    url: 'https://trustedrouter.com/console/api-keys?utm_source=abu',
+    urlLabel: 'TrustedRouter',
+  },
   ollama: {
     hint: '安装 Ollama 后，运行 ollama pull <模型名> 下载模型',
     hintEn: 'After installing Ollama, run `ollama pull <model>` to download a model',

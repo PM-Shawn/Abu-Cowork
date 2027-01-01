@@ -1,0 +1,28 @@
+{
+  "_doc": "The places a program is started from when the user signs in. Read by autostartPlaces.ts (the file tools in pathSafety.ts and the command rule in autostartCommand.ts) and by electron/commandHost.cjs, which denies writes to the macOS ones in the command sandbox. homeMac, homeWindows and loginScripts are relative to the home folder; system holds absolute paths.",
+  "homeMac": [
+    "Library/LaunchAgents",
+    "Library/LaunchDaemons",
+    "Library/Application Support/com.apple.backgroundtaskmanagementagent"
+  ],
+  "homeWindows": [
+    "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup"
+  ],
+  "system": [
+    "/Library/LaunchAgents",
+    "/Library/LaunchDaemons",
+    "C:/ProgramData/Microsoft/Windows/Start Menu/Programs/Startup"
+  ],
+  "loginScripts": [
+    ".zlogin",
+    ".zprofile",
+    ".zshrc",
+    ".zshenv",
+    ".bash_login",
+    ".bash_profile",
+    ".bashrc",
+    ".profile",
+    ".config/fish",
+    ".config/powershell"
+  ]
+}

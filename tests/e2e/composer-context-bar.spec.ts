@@ -10,6 +10,7 @@ import {
   launchAbuElectron,
   removeElectronDataRoot,
 } from './electronHelpers';
+import { expectInstallCommands, serveInstallRelease } from './installRelease';
 
 const READY_TIMEOUT = 45_000;
 const CHAT_PLACEHOLDER = '想让阿布帮你做点什么？';
@@ -20,6 +21,7 @@ test('the bar hangs from the composer card and 云端 opens the connect window w
   const { app } = await launchAbuElectron(dataRoot);
   try {
     const page = await app.firstWindow();
+    await serveInstallRelease(page);
     await expect(page.getByPlaceholder(CHAT_PLACEHOLDER)).toBeVisible({ timeout: READY_TIMEOUT });
     await dismissFirstRunOverlays(page);
 
@@ -56,6 +58,7 @@ test('the bar hangs from the composer card and 云端 opens the connect window w
     await expect(dialog.getByRole('heading', { name: '1. 在服务器上运行安装命令' })).toBeVisible();
     await expect(dialog.getByLabel('地址', { exact: true })).toBeFocused();
     await expect(dialog.getByRole('switch')).toHaveCount(0);
+    await expectInstallCommands(dialog);
     await expect(page.getByText(/^服务器要求/)).toHaveCount(0);
     await dialog.getByRole('button', { name: '查看服务器配置要求' }).hover();
     await expect(page.getByRole('tooltip')).toHaveText(/^服务器要求/);

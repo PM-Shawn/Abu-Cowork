@@ -12,6 +12,7 @@ import {
   removeElectronDataRoot,
   type ElectronDataRoot,
 } from '../electronHelpers';
+import { expectInstallCommands, serveInstallRelease } from '../installRelease';
 import {
   buildCloudServer,
   closeSettings,
@@ -37,6 +38,7 @@ async function open(): Promise<Page> {
   dataRoot = createElectronDataRoot();
   const opened = await openAbu(dataRoot);
   app = opened.app;
+  await serveInstallRelease(opened.page);
   return opened.page;
 }
 
@@ -48,6 +50,7 @@ async function expectConnectPage(page: Page): Promise<Locator> {
   const dialog = page.getByTestId('cloud-connect-page');
   await expect(dialog.getByRole('heading', { name: '连接服务器' })).toBeVisible();
   await expect(dialog.getByRole('heading', { name: '1. 在服务器上运行安装命令' })).toBeVisible();
+  await expectInstallCommands(dialog);
   await expect(page.getByRole('tooltip')).toHaveCount(0);
   await dialog.getByRole('button', { name: '查看服务器配置要求' }).hover();
   await expect(page.getByRole('tooltip')).toHaveText(REQUIREMENTS);

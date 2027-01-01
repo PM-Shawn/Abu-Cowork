@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"sq-search","method":"web.search","params":{"toolUseId":"tool","query":"office","market":"en-US","count":8}}

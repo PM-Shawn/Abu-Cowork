@@ -20,6 +20,7 @@ import { getCurrentAgentRunContext } from '../agentRunContext';
 import type { ToolExecutionContext } from '@/types';
 import type { FileVersion } from '@/core/tools/fileReadRecords';
 import type { ShimThrowKind } from './shimThrowKind';
+import { currentRuntimeHost } from '../runtimeHostContext';
 
 /**
  * 本文件把读取记录的写入与查询转交给 shell。唯一一处抛出错误在 `recordedFileVersion()`：
@@ -30,12 +31,12 @@ export const SHIM_THROW_KIND: ShimThrowKind = 'input-check';
 type ReaderContext = Pick<ToolExecutionContext, 'conversationId' | 'agentRunId' | 'fileReadRunId'> | undefined;
 
 export async function recordFileVersion(path: string, version: FileVersion, context: ReaderContext): Promise<void> {
-  const { runId } = getCurrentAgentRunContext();
+  const runId = currentRuntimeHost()?.runId ?? getCurrentAgentRunContext().runId;
   await sendRequest('fileReads.record', { runId, agentRunId: context?.agentRunId, path, version });
 }
 
 export async function recordedFileVersion(path: string, context: ReaderContext): Promise<FileVersion | undefined> {
-  const { runId } = getCurrentAgentRunContext();
+  const runId = currentRuntimeHost()?.runId ?? getCurrentAgentRunContext().runId;
   const reply = await sendRequest('fileReads.get', { runId, agentRunId: context?.agentRunId, path }) as
     { recorded?: unknown; version?: unknown } | null;
   if (reply?.recorded === false) return undefined;

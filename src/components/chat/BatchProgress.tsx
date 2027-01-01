@@ -3,6 +3,8 @@ import { cn } from '@/lib/utils';
 import { useBatchProgress } from '@/stores/batchProgressStore';
 import { useChatStore } from '@/stores/chatStore';
 import { usePreviewStore } from '@/stores/previewStore';
+import { useCloudStop } from '@/hooks/useCloudRun';
+import { useCloudConversationId } from '@/hooks/useConversationMove';
 import { useI18n, format, type TranslationDict } from '@/i18n';
 import { Button } from '@/components/ds/button';
 import { Icon } from '@/components/ds/icon';
@@ -17,10 +19,12 @@ import {
   compactBatchRollupSummary,
   isLiveRowStatus,
   rollupBatchRows,
+  rowsFromCloudBatch,
   rowsFromLiveBatch,
   rowsFromLegacyResult,
   rowsFromPersistedSummary,
   rowsFromUnknown,
+  type BatchMemberStep,
   type BatchTaskRow,
   type BatchRowStatus,
 } from './batchProgressViewModel';
@@ -28,6 +32,28 @@ import {
 interface BatchProgressProps {
   identity: BatchIdentity;
   toolCall: ToolCall;
+  /** The saved steps of the batch's experts, given while the batch works on the server. */
+  cloudSteps?: readonly BatchMemberStep[];
+}
+
+function StopBatchButton({ conversationId, inCloud }: { conversationId: string; inCloud: boolean }) {
+  const { t } = useI18n();
+  const cloudId = useCloudConversationId(inCloud ? conversationId : undefined);
+  const { stop, busy, retry, offline } = useCloudStop(cloudId);
+  return (
+    <Button
+      size="sm"
+      variant="plain"
+      busy={busy || offline}
+      onClick={(event) => {
+        event.stopPropagation();
+        if (inCloud) void stop();
+        else useChatStore.getState().cancelStreaming(conversationId);
+      }}
+    >
+      {busy ? t.cloud.stoppingTask : retry && !offline ? t.cloud.resendStop : t.batch.stopButton}
+    </Button>
+  );
 }
 
 // The card is one place: its header holds the only spinner, so a running row
@@ -77,6 +103,7 @@ function summaryLabel(rows: BatchTaskRow[], t: TranslationDict): string {
 export default function BatchProgress({
   identity,
   toolCall,
+  cloudSteps,
 }: BatchProgressProps) {
   const { t, locale } = useI18n();
   const batch = useBatchProgress(identity);
@@ -90,11 +117,12 @@ export default function BatchProgress({
   }, [hasLiveTask]);
   const rows = useMemo(() => {
     if (batch) return rowsFromLiveBatch(batch, now);
+    if (cloudSteps) return rowsFromCloudBatch(identity, toolCall, cloudSteps, t);
     return rowsFromPersistedSummary(identity, toolCall, t)
       ?? rowsFromLegacyResult(toolCall, t)
       ?? (toolCall.isExecuting ? rowsFromUnknown(toolCall, t) : undefined);
-  }, [batch, identity, toolCall, t, now]);
-  const isAnyRunning = batch !== undefined && (rows?.some((row) => isLiveRowStatus(row.status)) ?? false);
+  }, [batch, cloudSteps, identity, toolCall, t, now]);
+  const isAnyRunning = (batch ?? cloudSteps) !== undefined && (rows?.some((row) => isLiveRowStatus(row.status)) ?? false);
 
   if (!rows) return null;
 
@@ -110,18 +138,7 @@ export default function BatchProgress({
         >
           {summaryLabel(rows, t)}
         </span>
-        {isAnyRunning && (
-          <Button
-            size="sm"
-            variant="plain"
-            onClick={(event) => {
-              event.stopPropagation();
-              useChatStore.getState().cancelStreaming(identity.conversationId);
-            }}
-          >
-            {t.batch.stopButton}
-          </Button>
-        )}
+        {isAnyRunning && <StopBatchButton conversationId={identity.conversationId} inCloud={batch === undefined} />}
       </header>
 
       <div className="divide-y divide-separator">

@@ -14,14 +14,9 @@
  * `skillNamePolicy` port, which the sidecar bundle can swap out.
  */
 
-import { getCurrentPolicy } from '@/core/enterprise/policy/enforcer';
-import { checkSkill } from '@/core/enterprise/policy/matcher';
+import { skillPolicyDenial } from './organizationSkillPolicy';
 
-/** The policy's reason when a skill may not answer to `name`, otherwise `null`. */
-export function skillPolicyDenial(name: string): string | null {
-  const result = checkSkill(getCurrentPolicy(), name);
-  return result.decision === 'deny' ? (result.reason ?? `skill '${name}' blocked by policy`) : null;
-}
+export { skillPolicyDenial };
 
 /**
  * Thrown by the writers that report failure by throwing (npm / URL installers,

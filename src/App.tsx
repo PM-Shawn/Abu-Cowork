@@ -14,6 +14,7 @@ import Sidebar from '@/components/sidebar/Sidebar';
 import { SidebarColumn } from '@/components/sidebar/SidebarColumn';
 import ChatView from '@/components/chat/ChatView';
 import ImageLightbox from '@/components/chat/ImageLightbox';
+import TakeoverWindow from '@/components/cloud/TakeoverWindow';
 import AutomationView from '@/components/automation/AutomationView';
 import SystemSettingsDialog from '@/components/settings/SystemSettingsDialog';
 import AccountLoginDialog from '@/components/account/AccountLoginDialog';
@@ -35,12 +36,13 @@ import { petMessageConversation } from '@/core/pet/petQuickMessage';
 import { replyToDockedQuestion } from '@/components/chat/sendWhileRunning';
 import { useEnterpriseAppPolicy } from '@/core/enterprise/appPolicy';
 import RightPanel from '@/components/panel/RightPanel';
-import { isTabVisibleFor, isWideTab, useHasTabs, usePreviewStore } from '@/stores/previewStore';
+import { isTabVisibleFor, isWideTab, usePreviewStore } from '@/stores/previewStore';
+import { useRightPanelVisibility } from '@/components/panel/useRightPanelVisibility';
 import { resolveChatWidth, useViewportWidth } from '@/components/panel/panelWidths';
 import ToasterMount from '@/components/common/ToasterMount';
 import QuitRequestListener from '@/components/common/QuitRequestListener';
 import { noteQuitConfirmedByUser } from '@/core/session/quitFlush';
-import { answerCloseRequest, type CloseRequest } from '@/core/session/closeRequest';
+import { answerCloseRequest, hasRunningLocalConversation, type CloseRequest } from '@/core/session/closeRequest';
 import { isConversationRunningInSidecar } from '@/core/agent/sidecarRunPredicate';
 import { setToastPlacesForDecision } from '@/stores/toastStore';
 import { startBackgroundCommandSync } from '@/stores/backgroundCommandStore';
@@ -53,10 +55,17 @@ import { useChatStore, useActiveConversation } from '@/stores/chatStore';
 import { initNetworkProxy } from '@/core/sandbox/config';
 import { startSidecar } from '@/core/sidecar/sidecarManager';
 import { startClientLifecycle } from '@/core/app/clientLifecycle';
+import { startAutomationConnection } from '@/core/cloud/automationConnection';
+import { isCloudAvailable } from '@/core/cloud/bridge';
+import { restorePendingInputs, startCloudTaskWatch } from '@/core/cloud/cloudTaskRuntime';
+import { watchSends } from '@/core/cloud/cloudSend';
+import { holdUntilSendsRead } from '@/core/cloud/localDispatchHandoff';
+import CloudInterruptionPrompts from '@/components/cloud/CloudInterruptionPrompts';
 
 // Initialize platform detection at module load time (before any component renders)
 // so that isWindows()/isMacOS() return correct values immediately
 const platformInitialization = initPlatform().then((detectedPlatform) => {
+  startAutomationConnection();
   // Start network proxy after platform is detected (needs isMacOS())
   initNetworkProxy().catch((err) => {
     console.warn('[App] Network proxy init error:', err);
@@ -96,7 +105,7 @@ import { drainInbox } from '@/core/notice/inbox';
 import { startPetStatusBridge, resyncPetStatus } from '@/core/pet/petStatusBridge';
 import { schedulerEngine } from '@/core/scheduler/scheduler';
 import { startTeamStallWatchdog } from '@/core/team/stallWatchdog';
-import { installGoalDriver } from '@/core/goal/goalDriver';
+import { installGoalDriver } from '@/core/goal/desktopPorts';
 import { triggerEngine } from '@/core/trigger/triggerEngine';
 import { imChannelRouter } from '@/core/im/channelRouter';
 import { startTraySync, stopTraySync } from '@/core/im/traySync';
@@ -178,8 +187,7 @@ function App() {
   const refreshDiscovery = useDiscoveryStore((s) => s.refresh);
   const sidebarCollapsed = useSettingsStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useSettingsStore((s) => s.toggleSidebar);
-  const rightPanelCollapsed = useSettingsStore((s) => s.rightPanelCollapsed);
-  const toggleRightPanel = useSettingsStore((s) => s.toggleRightPanel);
+  const { rightPanelBeside, showRightPanelToggle, openRightPanel, collapsed: rightPanelCollapsed } = useRightPanelVisibility();
   const viewMode = useSettingsStore((s) => s.viewMode);
   const setViewMode = useSettingsStore((s) => s.setViewMode);
   const startNewConversation = useChatStore((s) => s.startNewConversation);
@@ -188,13 +196,8 @@ function App() {
   // takes a stable, resizable width and the workspace flex-fills the rest.
   // `visibleTabs`: a browser tab adopted for another conversation stays alive
   // in the store but must not size or reveal THIS conversation's panel.
-  const hasAnyTab = useHasTabs();
   const hasWideContent = usePreviewStore(
     (s) => s.tabs.some((t) => isWideTab(t) && isTabVisibleFor(t, s.currentConversationId)),
-  );
-  // The user opened this conversation's panel before it had a message or a tab.
-  const emptyPanelShown = usePreviewStore(
-    (s) => s.currentConversationId !== null && s.emptyPanelShown[s.currentConversationId] === true,
   );
   const chatWidth = usePreviewStore((s) => s.chatWidth);
   const viewportWidth = useViewportWidth();
@@ -298,31 +301,6 @@ function App() {
     }
   }, [theme]);
 
-  // Whether the right panel actually sits BESIDE the chat — mirrors RightPanel's own
-  // render gate: the conversation has a message or a tab, or a workspace whose panel
-  // the user asked for. Drives the chat's right margin: a tight 4px gutter between
-  // the two cards, vs 8px to the window edge when chat is alone.
-  const conversationHasMessages = (activeConv?.messages?.length ?? 0) > 0;
-  const conversationHasWorkspace = !!activeConv?.workspacePath;
-  const rightPanelBeside =
-    viewMode === 'chat' &&
-    !rightPanelCollapsed &&
-    (conversationHasMessages || hasAnyTab || (conversationHasWorkspace && emptyPanelShown));
-  // The overlay panel toggle is ONLY the "open the panel" affordance: when the right
-  // panel is open it carries its own collapse button in the workspace tab strip, so the
-  // overlay would just double it up. Show the overlay only while the panel is off the
-  // page and the conversation has something a panel can show: a message, a tab, or a
-  // workspace folder whose files it can list.
-  const showRightPanelToggle =
-    viewMode === 'chat' &&
-    !rightPanelBeside &&
-    (conversationHasMessages || hasAnyTab || conversationHasWorkspace);
-  // A conversation with no message and no tab has its panel off the page whatever the
-  // collapse setting says; opening it there is a request of its own.
-  const openRightPanel = () => {
-    if (conversationHasMessages || hasAnyTab) toggleRightPanel();
-    else usePreviewStore.getState().showEmptyPanel();
-  };
   // Lives in previewStore (not local state) so BrowserTab can hide the native
   // browser webview while the dialog is up — otherwise the webview paints over
   // it and the user cannot see or click the close confirmation.
@@ -332,9 +310,19 @@ function App() {
   const [pendingAnnouncements, setPendingAnnouncements] = useState<AnnouncementItem[]>([]);
   useDeepLinkEnroll();
   useEffect(() => startClientLifecycle(), []);
-  const hasRunningAgent = useChatStore((s) =>
-    Object.values(s.conversations).some((c) => c.status === 'running')
-  );
+  useEffect(() => {
+    if (!isCloudAvailable()) return;
+    void restorePendingInputs();
+    const sends = watchSends();
+    holdUntilSendsRead(sends.ready);
+    const stopTasks = startCloudTaskWatch();
+    return () => {
+      sends.stop();
+      stopTasks();
+    };
+  }, []);
+  const [cloudAvailable] = useState(isCloudAvailable);
+  const hasRunningAgent = useChatStore(s => hasRunningLocalConversation(s.conversations));
 
   // Background commands of every conversation running when the close dialog was opened.
   const [closeDialogCommandCount, setCloseDialogCommandCount] = useState(0);
@@ -1012,8 +1000,11 @@ function App() {
         {mac && <WindowTitleBar {...windowTitleBarProps} />}
 
         <ToasterMount />
+        {cloudAvailable && <CloudInterruptionPrompts />}
 
         <ImageLightbox />
+
+        <TakeoverWindow />
 
         <ConversationSearchModal open={searchModalOpen} onClose={() => setSearchModalOpen(false)} />
 

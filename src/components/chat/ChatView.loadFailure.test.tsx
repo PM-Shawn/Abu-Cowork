@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
-import { act, cleanup, render as renderBare, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render as renderBare, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -88,8 +88,27 @@ describe('ChatView: a conversation whose record cannot be read', () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it.each(['completed', 'error'] as const)('marks %s read only after retry displays the conversation', async status => {
+    vi.useFakeTimers({ now: 1000 });
+    const chat = useChatStore.getState;
+    useChatStore.setState({ unreadResults: { c1: status } });
+    await givenUnreadableConversationInView();
+    render(<ChatView />);
+    expect.soft(chat().unreadResults.c1).toBe(status);
+    loadMessages.mockResolvedValueOnce([message('m1', 'user', 'hello')]);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: getI18n().common.retry }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId('mock-message-list')).toBeInTheDocument();
+    expect(chat().unreadResults.c1).toBeUndefined();
+    act(() => chat().setConversationStatus('c1', status));
+    expect(chat().unreadResults.c1).toBeUndefined();
   });
 
   it('says that the record of this task cannot be read, in a sentence of its own, with a retry button', async () => {

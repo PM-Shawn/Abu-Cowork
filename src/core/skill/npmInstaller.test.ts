@@ -177,6 +177,15 @@ beforeEach(() => {
 });
 
 describe('installSkillFromNpm', () => {
+  it('refuses a package that states an unpacked size over the limit', async () => {
+    const bytes = tgz({ 'package/SKILL.md': '---\nname: my-skill\n---\n# body' });
+    new DataView(bytes.buffer, bytes.byteOffset + bytes.length - 4, 4).setUint32(0, 512 * 1024 * 1024 + 1, true);
+    serve(bytes);
+
+    await expect(installSkillFromNpm('large')).rejects.toMatchObject({ code: 'TARBALL_TOO_LARGE' });
+    expect(mockWriteFile).not.toHaveBeenCalled();
+  });
+
   it('installs a well-formed package under ~/.abu/skills/<name>', async () => {
     useFakeDisk();
     serve(tgz({

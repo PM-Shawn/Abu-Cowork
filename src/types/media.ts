@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE } from '../core/cloud/workspacePaths.ts';
 
 const identifier = z.string().min(1).max(512);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -111,6 +112,35 @@ export type ImageRegionStroke = z.infer<typeof imageRegionStrokeSchema>;
 export type ImageEditAttachment = z.infer<typeof imageEditAttachmentSchema>;
 export type ImageEditRequest = z.infer<typeof imageEditRequestSchema>;
 export type ImageEditTool = 'prompt' | 'comments' | 'markup' | 'region';
+
+/** The name an image of an edit has among the attachments of a cloud message. */
+export function imageEditFileName(kind: ImageEditAttachment['kind']): string {
+  return `image-edit-${kind}.png`;
+}
+
+/**
+ * Whether the edit was made for a cloud task. It has the id of its message, and its pictures are
+ * attachments of that message. An edit this computer carries out has an id of its own.
+ */
+export function isCloudImageEdit(request: Pick<ImageEditRequest, 'id' | 'messageId'>): boolean {
+  return request.id === request.messageId;
+}
+
+/** Whether the pictures of an edit made for a cloud task are on this computer, so that it can carry the edit out. */
+export function hasPicturesHere({ attachmentRefs }: Pick<ImageEditRequest, 'attachmentRefs'>): boolean {
+  return attachmentRefs.every(({ fileRef }) => !fileRef.originalPath.startsWith(`${CLOUD_WORKSPACE}/${CLOUD_ATTACHMENT_DIR}/`));
+}
+
+/** The edit with each of its pictures at the path `files` has under its name. */
+export function placeImageEdit(request: ImageEditRequest, files: Readonly<Record<string, string>>): ImageEditRequest {
+  return {
+    ...request,
+    attachmentRefs: request.attachmentRefs.map(attachment => ({
+      ...attachment, fileRef: { ...attachment.fileRef, originalPath: files[imageEditFileName(attachment.kind)] ?? attachment.fileRef.originalPath },
+    })),
+  };
+}
+
 export type ImageAspectRatio = '1:1' | '3:4' | '4:3' | '9:16' | '16:9';
 
 export interface ImageEditDraft {
@@ -183,8 +213,9 @@ export function parseMessageMedia(
   }
   if (message.imageEditRequest !== undefined) {
     media.imageEditRequest = imageEditRequestSchema.parse(message.imageEditRequest);
+    // An edit of a cloud task names the conversation by its id on the server.
     if (media.imageEditRequest.messageId !== message.id
-      || (conversationId && media.imageEditRequest.conversationId !== conversationId)) {
+      || (conversationId && media.imageEditRequest.conversationId !== conversationId && !isCloudImageEdit(media.imageEditRequest))) {
       throw new Error('Image edit request belongs to another message or conversation');
     }
   }

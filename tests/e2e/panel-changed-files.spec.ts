@@ -109,7 +109,7 @@ async function runTurn(page: Page, prompt: string, finalText = FINAL_TEXT): Prom
   await composer.press('Enter');
   if (process.platform === 'win32') {
     await expect(page.getByRole('heading', { name: '操作确认', exact: true })).toBeVisible({ timeout: REPLY_TIMEOUT });
-    await page.getByRole('button', { name: '确认执行', exact: true }).click();
+    await page.getByRole('button', { name: '允许这一次', exact: true }).click();
   }
   await completed;
 }

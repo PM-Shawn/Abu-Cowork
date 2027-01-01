@@ -3,7 +3,7 @@ import { commandPurpose } from '@/utils/commandPurpose';
 import { evaluateBrowserPermissionGate } from '@/core/permissions/browserPermissionGate';
 import { evaluatePlanGate, getPlanMode } from '../agent/planMode';
 import { buildTeamConfirmationIdentity } from '../agent/teamConfirmationIdentity';
-import type { ToolDefinition, ToolResult, ToolExecutionContext } from '../../types';
+import type { ToolDefinition, ToolResult, ToolExecutionContext, ToolExecutionMetadata } from '../../types';
 import { mcpManager } from '../mcp/client';
 import { parseNamespacedToolName } from '../mcp/toolName';
 import { analyzeCommand, type ConfirmationInfo, type DangerLevel } from './commandSafety';
@@ -26,12 +26,13 @@ import { useMCPStore } from '@/stores/mcpStore';
 import { mergeToolInventory, summarizeMcpConnectionError, type InventoryCandidate, type InventoryReason } from './toolInventory';
 import { getSettingsReader } from '../agent/ports/settingsReader';
 import { useChatStore } from '../../stores/chatStore';
-import { getPermissionStrategy } from '../permissions/permissionMode';
+import { getPermissionStrategy, type PermissionStrategy } from '../permissions/permissionMode';
 import { effectivePermissionMode } from '../permissions/effectivePermissionMode';
 import {
   answersPageDialog,
   browserToolTargetsPage,
   classifyBrowserTool,
+  isBrowserToolName,
   isScriptingBrowserTool,
   normalizeBrowserOrigin,
   refuseBrowserBatch,
@@ -78,7 +79,7 @@ import { lstat } from '@tauri-apps/plugin-fs';
 import { TOOL_NAMES } from './toolNames';
 import { applyOSPermissionGuideIfNeeded } from './osPermissionGuide';
 import { isLabsFlagOn } from '../labs/resolve';
-import { LABS_APPS, LABS_TODOS_INBOX } from '../labs/registry';
+import { LABS_GATED_TOOLS } from '../labs/registry';
 import {
   decideCommandUnderRunPermissionCeiling,
   decideFileUnderRunPermissionCeiling,
@@ -96,7 +97,6 @@ import {
   deriveTargetKey,
   detectFrameHint,
   getCachedTabOrigin,
-  isBrowserToolResultError,
   jsDialogSignals,
   noteBrowserToolOutcome,
   noteTabOrigin,
@@ -104,18 +104,6 @@ import {
   type BrowserSignalEvent,
 } from '../observability/browserSignals';
 import { toolResultToString as browserSignalToolResultToString } from './toolResultToString';
-
-/**
- * Builtin tools whose availability is gated on a Labs experiment. A gated-off
- * tool must be neither advertised (getAllTools) nor executable (executeAnyTool)
- * — the two checks below keep parity so toggling the flag off fully retracts
- * the tool, matching the old compile-time gate's fail-safe (the tool stays
- * registered, so this map is the single source of truth for "is it live").
- */
-const LABS_GATED_TOOLS: Record<string, string> = {
-  [TOOL_NAMES.CREATE_TODO]: LABS_TODOS_INBOX,
-  [TOOL_NAMES.APP_PREPARE]: LABS_APPS,
-};
 
 /** Shared by inventory and execution; never duplicate the experiment gate map. */
 export function isToolGatedOff(name: string): boolean {
@@ -137,7 +125,7 @@ import {
   freezeToolInput,
   type OperationAuthorizationDecision,
 } from './operationAuthorization';
-import { finalizeToolApproval, rememberToolApproval, filesForToolApproval, scopeForToolApproval, releaseToolApproval } from './approvalFinalization';
+import { finalizeToolApproval, operationDenial, rememberToolApproval, filesForToolApproval, scopeForToolApproval, releaseToolApproval } from './approvalFinalization';
 import { snapshotToolOutputs, type OutputCapture } from '../session/outputSnapshots';
 import { FileOperationDenied, type ToolFileAccess } from '@/core/tools/fileOperation';
 import { uint8ArrayToBase64 } from '@/core/tools/helpers/toolHelpers';
@@ -524,6 +512,8 @@ export interface BrowserExecutionPin {
 export interface ToolApprovalDecision {
   decision: 'allow' | 'deny';
   reason?: string;
+  /** Browser-only: the person cancelled the confirmation; the refused call is then no failure of the tool. */
+  cancelledByUser?: true;
   /** Canonical file path that the executor must use for an approved file tool. */
   executionPath?: string;
   /** Complete captured parameters; executors must consume this exact request. */
@@ -1016,12 +1006,14 @@ function recordBrowserToolCallSignal(
   input: Record<string, unknown>,
   startedAt: number,
   resultText: string,
+  /** The status the browser server stated for the result; a call that broke off has failed. */
+  failed: boolean,
 ): void {
   // Shared parse (U9 / C1). A name that does not round-trip never reaches
   // execution, so the fallback here is only for a bare builtin-shaped name.
   const bareToolName = parseNamespacedToolName(namespacedName)?.toolName ?? namespacedName;
   const durationMs = Date.now() - startedAt;
-  const ok = !isBrowserToolResultError(resultText);
+  const ok = !failed;
   const conversationId = toolContext?.conversationId;
   const targetKey = deriveTargetKey(bareToolName, input);
   const { repeat, fallback } = noteBrowserToolOutcome(conversationId, bareToolName, targetKey, ok);
@@ -1241,6 +1233,10 @@ export async function checkToolApproval(
   }
   const permissionMode = effectivePermissionMode(conversation?.permissionMode);
   const strategy = getPermissionStrategy(permissionMode);
+  // The person may ask to approve actions themselves while a review runs.
+  const currentStrategy = () => getPermissionStrategy(effectivePermissionMode(
+    toolContext?.conversationId ? useChatStore.getState().conversations[toolContext.conversationId]?.permissionMode : undefined,
+  ));
   const runPermissionCeiling = getRunPermissionCeilingFromContext(toolContext);
   const toolCeilingDecision = decideToolUnderRunPermissionCeiling(runPermissionCeiling, name, input);
   if (toolCeilingDecision.decision === 'deny') {
@@ -1351,11 +1347,12 @@ export async function checkToolApproval(
       }
 
       // Decide how this command is gated. 'review' (smart tier) routes to the AI reviewer.
-      const decision = strategy.decideCommand(
+      const decide = (by: PermissionStrategy) => by.decideCommand(
         { command, level: analysis.level, reason: analysis.reason },
         analysis.readOnly,
         boundary,
       );
+      const decision = decide(strategy);
       let outcome: 'allow' | 'confirm' | 'deny' = decision === 'review' ? 'confirm' : decision;
       let reviewReason = '';
       if (decision === 'review') {
@@ -1371,7 +1368,7 @@ export async function checkToolApproval(
         if (verdict.decision === 'deny') {
           return { decision: 'deny', reason: `${t.commandConfirm.aiDenied}: ${verdict.reason}` };
         }
-        outcome = verdict.decision === 'allow' ? 'allow' : 'confirm';
+        outcome = verdict.decision === 'allow' && decide(currentStrategy()) !== 'confirm' ? 'allow' : 'confirm';
         // Surface the reviewer's reasoning so an escalated confirm explains itself.
         reviewReason = verdict.reason;
       }
@@ -1446,7 +1443,7 @@ export async function checkToolApproval(
           }
           // Decide gating based on permission mode.
           const cap = pathCheck.capability || pathInfo.capability;
-          let fileDecision = strategy.decideFileAccess(cap, true);
+          let fileDecision = currentStrategy().decideFileAccess(cap, true);
           // smart tier → AI reviewer resolves to allow / confirm / deny.
           if (fileDecision === 'review') {
             const verdict = await reviewAction(
@@ -1461,7 +1458,7 @@ export async function checkToolApproval(
             if (verdict.decision === 'deny') {
               return { decision: 'deny', reason: `${t.commandConfirm.aiDenied}: ${verdict.reason}` };
             }
-            fileDecision = verdict.decision === 'allow' ? 'allow' : 'confirm';
+            fileDecision = verdict.decision === 'allow' && currentStrategy().decideFileAccess(cap, true) !== 'confirm' ? 'allow' : 'confirm';
           }
           if (fileDecision === 'confirm') {
             // Needs user permission — ask via callback
@@ -1925,7 +1922,7 @@ export async function checkToolApproval(
         if (runMode === 'unattended') return await denyUnattendedBrowser(reason);
         recordGateDenial(reason);
         if (reason === 'user-cancelled') {
-          return { decision: 'deny', reason: isTeam ? t.commandConfirm.teamPendingConfirmation : t.commandConfirm.userCancelled };
+          return { decision: 'deny', reason: isTeam ? t.commandConfirm.teamPendingConfirmation : t.commandConfirm.userCancelled, cancelledByUser: true };
         }
         const text = reason === 'approval-refused'
           ? t.commandConfirm.browserDenied
@@ -1979,7 +1976,7 @@ export async function checkToolApproval(
       // generic.
       let browserUploadDialogLabel: string | undefined;
       let browserUploadFileCount: number | undefined;
-      if (uploadsFile(name) && gate.outcome !== 'deny') {
+      if (uploadsFile(name) && gate.outcome === 'allow') {
         const resolved = await resolveUploadFiles(input, {
           checkReadPath: (candidate) =>
             checkReadPath(candidate, toolContext?.authorizationScopeId),
@@ -2251,18 +2248,18 @@ export async function checkToolApproval(
         const currentOperation = operation?.authorization.inspect();
         if (currentOperation?.decision === 'deny') {
           recordOperationDenial(currentOperation);
-          return { decision: 'deny' as const, reason: currentOperation.reason };
+          return operationDenial(currentOperation);
         }
         if (toolContext?.abortSignal?.aborted) return refuseBrowser('user-cancelled');
         const freshGate = evaluateBrowserPermissionGate({ ...gateFacts,
           configured: configuredFor(getSettingsReader().getSnapshot().browserPermissionConfigV2),
         });
-        if (freshGate.outcome === 'deny') return refuseBrowser(freshGate.denialReason ?? 'policy-denied');
+        if (freshGate.outcome !== 'allow') return refuseBrowser(freshGate.denialReason ?? 'high-risk-site');
         if (freshGate.ask && !consented) return refuseBrowser('approval-refused');
         return null;
       };
 
-      if (gate.outcome === 'deny') {
+      if (gate.outcome !== 'allow') {
         /**
          * Reached either straight away (a standing-configuration refusal) or
          * AFTER an ask that was approved and still could not pass — the
@@ -2279,7 +2276,7 @@ export async function checkToolApproval(
          * `user-cancelled`) are counted at their own sites above; reaching them
          * here means no ask happened at all, which is the no-channel case.
          */
-        const reason = gate.denialReason as BrowserDenialReasonCode;
+        const reason = gate.denialReason ?? 'high-risk-site';
         const decision = await refuseBrowser(reason);
         return reason === 'approval-refused' ? refusedByHuman(decision) : decision;
       }
@@ -2403,7 +2400,7 @@ export async function checkToolApproval(
   const inspection = operation?.authorization.inspect();
   if (inspection?.decision === 'deny') {
     recordOperationDenial(inspection);
-    return { decision: 'deny', reason: inspection.reason };
+    return operationDenial(inspection);
   }
 
   if (largeWritePathAfterApproval) {
@@ -2463,7 +2460,7 @@ export async function checkToolApproval(
     const authorized = await operation.authorization.authorize(executionInput);
     if (authorized.decision === 'deny') {
       recordOperationDenial(authorized);
-      return { decision: 'deny', reason: authorized.reason };
+      return operationDenial(authorized);
     }
     const afterAuthorization = await recheckBrowserPermission?.();
     if (afterAuthorization) return afterAuthorization;
@@ -2626,6 +2623,7 @@ export async function executeAnyTool(
   onRequireConfirmation?: CommandConfirmCallback,
   onRequireFilePermission?: FilePermissionCallback,
   toolContext?: ToolExecutionContext,
+  beforeExecution?: () => Promise<void>,
 ): Promise<ToolResult> {
   // `apply_patch <<'EOF' … EOF` typed as a shell command becomes an
   // apply_patch call while the patch tool is offered (see applyPatchCommand.ts).
@@ -2640,6 +2638,11 @@ export async function executeAnyTool(
     const error = new Error('Tool execution aborted');
     error.name = 'AbortError';
     throw error;
+  };
+  // A browser call answered here never reaches the browser server, so this layer states the
+  // verdict the server gives for a call it ran: failed, unless the person cancelled the confirmation.
+  const reportBrowserRefusal = (cancelledByUser = false): void => {
+    if (isBrowserToolName(name)) toolContext?.reportMetadata?.({ resultIsError: !cancelledByUser });
   };
 
   // P1-3d-3: approval chain extracted to checkToolApproval — see its doc.
@@ -2668,6 +2671,7 @@ export async function executeAnyTool(
     break;
   }
   if (approval.decision === 'deny') {
+    reportBrowserRefusal(approval.cancelledByUser === true);
     return approval.reason ?? `Error: tool "${name}" was denied`;
   }
   // Approval may await AI review, a user confirmation, or file permission.
@@ -2679,6 +2683,10 @@ export async function executeAnyTool(
   if (files) {
     await files.assertCurrent();
     toolContext = { ...toolContext, files };
+  }
+  if (beforeExecution) {
+    await beforeExecution();
+    throwIfAborted();
   }
 
   const executionInput = approval.executionInput ?? (approval.executionPath && FILE_TOOL_PATH_MAP[name]
@@ -2736,12 +2744,14 @@ export async function executeAnyTool(
     const disabledReason = disabledMcpToolReason(name);
     if (disabledReason) {
       recordBrowserBoundaryDenial(name, executionInput, toolContext);
+      reportBrowserRefusal();
       return disabledReason;
     }
     if (mcpManager.isConnected(serverName)) {
       const isBrowserTool = classifyBrowserTool(name) !== null;
       const startedAt = Date.now();
       let result: ToolResult;
+      let statedError = false;
       try {
         let uploads = approval.browserExecution?.approvedUploadFiles;
         if (files && uploads) {
@@ -2768,6 +2778,12 @@ export async function executeAnyTool(
           agentRunId: toolContext?.agentRunId,
           signal: toolContext?.abortSignal,
           ...(files ? { beforeDispatch: () => files.assertActive() } : {}),
+          // The browser server's verdict on the result: page text that begins with "Error:" is
+          // still a successful read. The run and the browser signal below both take it.
+          ...(isBrowserTool ? { reportMetadata: (metadata: ToolExecutionMetadata) => {
+            if (metadata.resultIsError !== undefined) statedError = metadata.resultIsError;
+            toolContext?.reportMetadata?.(metadata);
+          } } : {}),
           // Approval-time origin pin — rides `_meta`, never the tool schema, so
           // the model can neither read nor forge it. See `BrowserExecutionPin`.
           ...(approval.browserExecution?.expectedOrigin !== undefined
@@ -2793,7 +2809,7 @@ export async function executeAnyTool(
         if (isBrowserTool) {
           try {
             const message = err instanceof Error ? err.message : String(err);
-            recordBrowserToolCallSignal(name, toolContext, executionInput, startedAt, `Error: ${message}`);
+            recordBrowserToolCallSignal(name, toolContext, executionInput, startedAt, `Error: ${message}`, true);
           } catch {
             // Observability must never change product behavior.
           }
@@ -2802,7 +2818,7 @@ export async function executeAnyTool(
       }
       if (isBrowserTool) {
         try {
-          recordBrowserToolCallSignal(name, toolContext, executionInput, startedAt, browserSignalToolResultToString(result));
+          recordBrowserToolCallSignal(name, toolContext, executionInput, startedAt, browserSignalToolResultToString(result), statedError);
         } catch {
           // Observability must never change product behavior.
         }
@@ -2840,6 +2856,7 @@ export async function executeAnyTool(
     }
   }
 
+  reportBrowserRefusal();
   return unknownToolResult(name, toolContext);
   } finally {
     let completed = false;
@@ -2854,7 +2871,10 @@ export async function executeAnyTool(
     }
   }
   } catch (error) {
-    if (error instanceof FileOperationDenied) return error.message;
+    if (error instanceof FileOperationDenied) {
+      reportBrowserRefusal();
+      return error.message;
+    }
     throw error;
   }
 }

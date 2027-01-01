@@ -1,6 +1,7 @@
 import { memo, useState, type ComponentProps } from 'react';
 import { useChatStore } from '@/stores/chatStore';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { useChangeCloudTaskSettings, useCloudTaskSettings } from '@/hooks/useCloudTaskSettings';
 import { useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ds/button';
@@ -19,16 +20,18 @@ const MODE_ICON: Record<PermissionMode, AppIconName> = {
 
 // The Menu hands its trigger props (open state, click, ref) to this component; spreading
 // them onto the button lets the Tooltip wrap it.
-function ModeTrigger({ mode, label, hint, className, ...props }: ComponentProps<'button'> & {
+function ModeTrigger({ mode, label, hint, busy, className, ...props }: ComponentProps<'button'> & {
   mode: PermissionMode;
   label: string;
   hint: string;
+  busy: boolean;
 }) {
   return (
     <Tooltip content={hint}>
       <Button
         variant="plain"
         size="sm"
+        busy={busy}
         icon={AppIcons[MODE_ICON[mode]]}
         /* Just the mode, matching the visible label — NOT the hint's
            "默认权限模式: …" phrasing, which is the settings dialog control's
@@ -60,7 +63,10 @@ function PermissionModeChip({ conversationId }: { conversationId: string | null 
     (s) => (conversationId ? s.conversations[conversationId]?.permissionMode : s.pendingPermissionMode)
   );
   const globalMode = useSettingsStore((s) => s.permissionMode);
-  const effectiveMode = convMode ?? globalMode;
+  // A conversation in the cloud works under the mode the server holds.
+  const cloudMode = useCloudTaskSettings(conversationId)?.permissionMode;
+  const { change, blocked, busy } = useChangeCloudTaskSettings(conversationId);
+  const effectiveMode = cloudMode ?? convMode ?? globalMode;
 
   const setConversationPermissionMode = useChatStore((s) => s.setConversationPermissionMode);
   const setPendingPermissionMode = useChatStore((s) => s.setPendingPermissionMode);
@@ -76,7 +82,9 @@ function PermissionModeChip({ conversationId }: { conversationId: string | null 
 
   function handleSelect(value: string) {
     const mode = value as PermissionMode;
-    if (conversationId) {
+    if (change) {
+      void change({ permissionMode: mode });
+    } else if (conversationId) {
       setConversationPermissionMode(conversationId, mode);
     } else {
       setPendingPermissionMode(mode);
@@ -94,7 +102,8 @@ function PermissionModeChip({ conversationId }: { conversationId: string | null 
         <ModeTrigger
           mode={currentMode}
           label={currentLabel}
-          hint={`${t.settings.permissionMode}: ${currentLabel}`}
+          hint={blocked ?? `${t.settings.permissionMode}: ${currentLabel}`}
+          busy={busy || blocked !== undefined}
         />
       )}
     >

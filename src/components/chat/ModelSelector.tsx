@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useState, type KeyboardEvent, ty
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useConversationModel } from '@/hooks/useConversationModel';
+import { useModelPick } from '@/hooks/useModelPick';
 import { format, useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
 import { Button, IconButton } from '@/components/ds/button';
@@ -13,7 +14,6 @@ import { TextField } from '@/components/ds/text-field';
 import type { ModelInfo, ProviderInstance } from '@/types';
 import { refreshManagedProvider } from '@/core/llm/managedProviderRefresh';
 import { resolveModelVision } from '@/core/llm/resolveModelDeclared';
-import { applyModelPick } from './modelPick';
 
 const GROUP_TITLE = 'px-2 py-1 text-ui-sm font-medium text-label-tertiary';
 
@@ -96,10 +96,9 @@ export const ModelSelector = memo(function ModelSelector({ open, onOpenChange, t
   const activeConversationId = useChatStore((s) => (
     s.activeConversationId && s.conversations[s.activeConversationId] ? s.activeConversationId : null
   ));
-  const setConversationModel = useChatStore((s) => s.setConversationModel);
+  const pickModel = useModelPick(activeConversationId);
   const recentModels = useSettingsStore((s) => s.recentModels);
   const favoriteModels = useSettingsStore((s) => s.favoriteModels);
-  const selectModel = useSettingsStore((s) => s.selectModel);
   const toggleFavorite = useSettingsStore((s) => s.toggleFavorite);
   const openSystemSettings = useSettingsStore((s) => s.openSystemSettings);
 
@@ -166,13 +165,10 @@ export const ModelSelector = memo(function ModelSelector({ open, onOpenChange, t
 
   const handleSelect = useCallback(
     (providerId: string, modelId: string) => {
-      applyModelPick(
-        { activeConversationId, providerId, modelId },
-        { selectModel, setConversationModel },
-      );
+      pickModel(providerId, modelId);
       onOpenChange(false);
     },
-    [selectModel, setConversationModel, activeConversationId, onOpenChange]
+    [pickModel, onOpenChange]
   );
 
   const handleToggleFavorite = useCallback(

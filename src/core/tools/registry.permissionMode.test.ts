@@ -40,6 +40,9 @@ function authorizationExtension(
   }) });
 }
 
+const review = vi.hoisted(() => vi.fn());
+vi.mock('../safety/reviewer', () => ({ reviewAction: review }));
+
 vi.mock('../../utils/electronHost', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../utils/electronHost')>()),
   canonicalizeElectronPathForPolicy: vi.fn().mockResolvedValue(null),
@@ -654,6 +657,43 @@ describe('command working folder', () => {
     } finally {
       execute.mockRestore();
     }
+  });
+});
+
+describe('a permission mode changed while the reviewer reads', () => {
+  let conversationId: string;
+  beforeEach(() => {
+    registerBuiltinTools();
+    useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
+    setMigratedBrowserSettings({ permissionMode: 'standard' });
+    vi.mocked(canonicalizeElectronPathForPolicy).mockImplementation(async (candidate) => candidate);
+    conversationId = useChatStore.getState().createConversation();
+    useChatStore.getState().setConversationPermissionMode(conversationId, 'smart');
+  });
+  afterEach(() => { review.mockReset(); revokeWorkspace('/Users/testuser/Reviewed'); });
+
+  /** The reviewer allows the action after the person has chosen `mode`. */
+  const allowsAfter = (mode: PermissionMode) => review.mockImplementation(async () => {
+    useChatStore.getState().setConversationPermissionMode(conversationId, mode);
+    return { decision: 'allow', reason: 'Fine' };
+  });
+
+  it.each([['standard', 1], ['smart', 0], ['autonomous', 0]] as const)('decides a command by the mode of that moment (%s)', async (mode, asked) => {
+    allowsAfter(mode);
+    const confirm = vi.fn(async () => true);
+    const decision = await checkToolApproval('run_command', { command: 'git reset --hard' }, { conversationId }, confirm);
+    expect(decision.decision).toBe('allow');
+    expect(review).toHaveBeenCalledOnce();
+    expect(confirm).toHaveBeenCalledTimes(asked);
+  });
+
+  it.each([['standard', 1, 'deny'], ['smart', 0, 'allow']] as const)('decides a file by the mode of that moment (%s)', async (mode, asked, outcome) => {
+    allowsAfter(mode);
+    const permission = vi.fn(async () => false);
+    const decision = await checkToolApproval('read_file', { path: '/Users/testuser/Reviewed/notes.txt' }, { conversationId }, undefined, permission);
+    expect(review).toHaveBeenCalledOnce();
+    expect(permission).toHaveBeenCalledTimes(asked);
+    expect(decision.decision).toBe(outcome);
   });
 });
 

@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
-import { act, cleanup, render as renderBare, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render as renderBare, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps, ReactElement, ReactNode } from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 const kickGoalDriver = vi.fn();
 vi.mock('@/core/goal/goalDriver', () => ({ kickGoalDriver: (id: string) => kickGoalDriver(id) }));
@@ -23,11 +23,17 @@ vi.mock('@/components/ds/button', async (importOriginal) => {
 });
 
 import { DesignSystemProvider } from '@/components/ds/provider';
-import { getLanguageSetting, initLanguage } from '@/i18n';
+import { format, getI18n, getLanguageSetting, initLanguage } from '@/i18n';
+import { RpcErrorCode } from '@abu/protocol';
+import { CloudRpcError } from '@/core/cloud/client';
 import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { cloudConnection } from '@/core/cloud/connection';
+import { fakeRequests } from '@/test/cloudRequests';
 import type { Conversation, Message } from '@/types';
 import { disarmGoal, isGoalArmed, resetGoalActivationsForTest, setGoalRetry } from '@/core/goal/goalActivation';
 import { createConversationGoal, getGoal } from '@/core/goal/goalService';
+import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
 import type { GoalState } from '@/core/goal/goalTypes';
 import { passSettleInterval } from '@/test/dsWindows';
 import GoalBar from './GoalBar';
@@ -48,7 +54,7 @@ function seed(over: Partial<Conversation> = {}): void {
 }
 
 function createGoal(objective = 'Extract every contract into summary.xlsx'): GoalState {
-  const result = createConversationGoal('c1', { objective, maxRounds: 10 });
+  const result = createConversationGoal('c1', { objective, maxRounds: 10, by: 'person' });
   if (!result.ok) throw new Error(result.error);
   return result.goal;
 }
@@ -62,6 +68,7 @@ describe('GoalBar', () => {
   let previousLanguage: ReturnType<typeof getLanguageSetting>;
 
   beforeEach(() => {
+    installDesktopGoalPorts();
     previousLanguage = getLanguageSetting();
     initLanguage('en-US');
     vi.clearAllMocks();
@@ -116,13 +123,17 @@ describe('GoalBar', () => {
       expect(screen.getByTestId('goal-bar-status')).toHaveTextContent('Paused goal');
     });
 
-    it('keeps a failed run as the hover detail of a paused goal', () => {
+    it('shows a failed run beside the resume action of a paused goal', () => {
       const goal = createGoal();
       act(() => disarmGoal('c1', goal.id, 'run-error'));
       render(<GoalBar conversationId="c1" />);
       expect(screen.getByTestId('goal-bar-status')).toHaveTextContent('Paused goal');
       expect(screen.getByText('Extract every contract into summary.xlsx')).toHaveAttribute('title', 'Paused after a run failed');
-      expect(screen.getByRole('button', { name: 'Resume goal' })).toBeInTheDocument();
+      expect(screen.getByText('Paused after a run failed')).toBeVisible();
+      const resume = screen.getByRole('button', { name: 'Resume goal' });
+      expect(resume).toHaveTextContent('Resume goal');
+      fireEvent.click(resume);
+      expect(screen.getByRole('button', { name: 'Pause goal' })).toBeVisible();
     });
 
     it('says when a failed run is retried', () => {
@@ -140,13 +151,14 @@ describe('GoalBar', () => {
       }
     });
 
-    it('offers a plain resume once the automatic work limit is reached', () => {
+    it('shows the reason and a labelled resume button at the automatic work limit', () => {
       createGoal();
       setGoal({ phase: 'blocked', roundsStarted: 10, blockedReason: { code: 'round-limit', message: '' } });
       render(<GoalBar conversationId="c1" />);
       expect(screen.getByTestId('goal-bar-status')).toHaveTextContent('Blocked goal');
       expect(screen.getByText('Extract every contract into summary.xlsx')).toHaveAttribute('title', 'Worked for a long time, stopped for now');
-      expect(screen.getByRole('button', { name: 'Resume goal' })).toBeInTheDocument();
+      expect(screen.getByText('Worked for a long time, stopped for now')).toBeVisible();
+      expect(screen.getByRole('button', { name: 'Resume goal' })).toHaveTextContent('Resume goal');
     });
 
     it('gives the model\'s own reason as the hover detail of a blocked goal', () => {
@@ -154,6 +166,7 @@ describe('GoalBar', () => {
       setGoal({ phase: 'blocked', blockedReason: { code: 'model-reported', message: 'Needs the VPN password' } });
       render(<GoalBar conversationId="c1" />);
       expect(screen.getByText('Extract every contract into summary.xlsx')).toHaveAttribute('title', 'Needs the VPN password');
+      expect(screen.getByText('Needs the VPN password')).toBeVisible();
     });
 
     it('goes away once the goal is complete', () => {
@@ -288,6 +301,131 @@ describe('GoalBar', () => {
       rerender(<Host tick={1}><GoalBar conversationId="c1" /></Host>);
       rerender(<Host tick={2}><GoalBar conversationId="c1" /></Host>);
       expect(iconButtonRenders).toHaveBeenCalledTimes(initial);
+    });
+  });
+
+  describe('a conversation handed to the cloud', () => {
+    let call: ReturnType<typeof fakeRequests>['call'];
+    let on: ReturnType<typeof fakeRequests>['on'];
+    let host: Mock<(action: string, request?: { operations?: unknown[] }) => Promise<{ ok: true; value: unknown }>>;
+    const LINE = { serverId: 's', deviceId: 'd', dataEpoch: 'epoch-1' };
+    const opened = () => host.mock.calls.filter(([action]) => action === 'operations.open').flatMap(([, request]) => request!.operations!);
+    beforeEach(() => {
+      const snapshot = {
+        status: 'connected', revision: 1, dataEpoch: 'epoch-1',
+        server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' },
+      } as const;
+      vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(snapshot);
+      ({ call, on } = fakeRequests());
+      host = vi.fn(async (action: string) => ({ ok: true as const, value: action === 'operations.list' ? [] : null }));
+      vi.stubGlobal('__ABU_SHELL__', { cloud: host });
+      useCloudTaskStore.getState().setConversations([
+        { id: 'c1', title: 't', location: 'cloud', locationCurrent: true, status: 'running', updatedAt: 1, contentRevision: 1 },
+      ], snapshot, [], 'epoch-1');
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+      useCloudTaskStore.setState({ goals: {}, conversations: {}, asking: {}, listedUnder: undefined });
+    });
+
+    it('shows the cloud goal in place of the one the conversation had here, and asks once to pause it', async () => {
+      // The goal as it was when the conversation left this computer.
+      const left = createGoal('Goal as it left');
+      seed({ readOnly: true, goal: left });
+      const cloud = {
+        state: { ...left, revision: left.revision + 3, objective: 'Goal the cloud works on', roundsStarted: 4 },
+        activation: { goalId: left.id, armed: true, armedAt: 1 },
+      };
+      useCloudTaskStore.setState({ goals: { c1: cloud } });
+      render(<GoalBar conversationId="c1" />);
+      expect(screen.getByTestId('goal-bar')).toHaveTextContent('Goal the cloud works on');
+
+      await userEvent.click(screen.getByRole('button', { name: 'Pause goal' }));
+      expect(opened()).toMatchObject([
+        { kind: 'pause', method: 'goals.pause', line: LINE, params: { conversationId: 'c1', goalId: left.id, expectNow: true } },
+      ]);
+
+      // The record waits for its answer.
+      act(() => useCloudTaskStore.setState({ asking: { c1: [{ opId: 'pause-1', kind: 'pause', line: LINE }] } }));
+      const pause = screen.getByRole('button', { name: 'Pause goal' });
+      expect(pause).toHaveAttribute('aria-disabled', 'true');
+      await userEvent.click(pause, { pointerEventsCheck: 0 });
+      expect(opened()).toHaveLength(1);
+
+      act(() => useCloudTaskStore.setState({ asking: {}, goals: { c1: {
+        state: { ...cloud.state, revision: cloud.state.revision + 1, phase: 'paused' }, activation: { goalId: left.id, armed: false },
+      } } }));
+      expect(screen.getByTestId('goal-bar-status')).toHaveTextContent('Paused goal');
+      expect(getGoal('c1')).toEqual(left);
+    });
+
+    it.each([
+      ['connected', { revision: 2, dataEpoch: 'epoch-2' }, 'connecting'],
+      ['offline', { revision: 2 }, 'serverOffline'],
+    ] as const)('changes nothing, and says why, until this connection has read the conversation (%s)', async (status, more, reason) => {
+      const goal = createGoal('Goal before the restore');
+      seed({ readOnly: true, goal });
+      useCloudTaskStore.getState().applyGoal('c1', { state: goal, activation: { goalId: goal.id, armed: true, armedAt: 1 } });
+      vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ ...cloudConnection.getSnapshot(), ...more, status } as never);
+      render(<GoalBar conversationId="c1" />);
+
+      for (const name of ['Pause goal', 'Edit goal', 'Clear goal']) {
+        const button = screen.getByRole('button', { name });
+        expect(button).toHaveAttribute('aria-disabled', 'true');
+        expect(button.closest('[title]')).toHaveAttribute('title', getI18n().cloud[reason]);
+        await userEvent.click(button, { pointerEventsCheck: 0 });
+      }
+      expect(opened()).toEqual([]);
+      expect(on).not.toHaveBeenCalled();
+      expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    });
+
+    it.each([RpcErrorCode.alreadyHandled, RpcErrorCode.notFound, RpcErrorCode.internalError])('shows a cloud refusal (%s) inline and keeps the draft', async (code) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(1_796_860_800_000);
+      try {
+        const goal = createGoal('Cloud goal');
+        seed({ readOnly: true, goal });
+        useCloudTaskStore.getState().applyGoal('c1', { state: goal, activation: null });
+        call.mockRejectedValue(new CloudRpcError(code, 'RPC detail'));
+        render(<GoalBar conversationId="c1" />);
+        fireEvent.click(screen.getByRole('button', { name: 'Edit goal' }));
+        const input = screen.getByRole('textbox', { name: 'Edit goal' });
+        fireEvent.change(input, { target: { value: 'Keep this draft' } });
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })); });
+        expect(input).toHaveValue('Keep this draft');
+        const t = getI18n();
+        const reason = code === RpcErrorCode.alreadyHandled ? t.cloudRun.localDispatchUnavailable
+          : code === RpcErrorCode.notFound ? t.chat.recordUnreadable : t.errorBoundary.appError;
+        expect(screen.getByRole('alert')).toHaveTextContent(format(t.chat.goal.editSaveFailed, { reason }));
+        expect(useCloudTaskStore.getState().goals.c1?.state).toEqual(goal);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('keeps the editor open with the typed draft and shows an InlineMessage when saving a cloud goal edit fails', async () => {
+      const left = createGoal('Goal on cloud');
+      seed({ readOnly: true, goal: left });
+      const cloud = {
+        state: { ...left, objective: 'Goal on cloud' },
+        activation: { goalId: left.id, armed: true, armedAt: 1 },
+      };
+      useCloudTaskStore.setState({ goals: { c1: cloud } });
+      call.mockImplementation((async (method: string) => {
+        if (method === 'goals.edit') return { ok: false, error: 'stale-revision' };
+        throw new Error(`unexpected ${method}`);
+      }) as never);
+      render(<GoalBar conversationId="c1" />);
+
+      await userEvent.click(screen.getByRole('button', { name: 'Edit goal' }));
+      const input = screen.getByRole('textbox', { name: 'Edit goal' });
+      await userEvent.clear(input);
+      await userEvent.type(input, 'Unsaved edited objective');
+      await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+      await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
+      expect(screen.getByRole('textbox', { name: 'Edit goal' })).toHaveValue('Unsaved edited objective');
+      expect(on.mock.calls).toEqual([[LINE]]);
     });
   });
 });

@@ -12,6 +12,7 @@ import { normalizeLexicalPath, normalizeSeparators } from '../../utils/pathUtils
 import { isMacOS, isWindows } from '../../utils/platform';
 import { createLogger } from '../logging/logger';
 import { AUTOSTART_PATHS_MAC, AUTOSTART_PATHS_WIN, LOGIN_SCRIPT_PATHS, isPowerShellProfile } from './autostartPlaces';
+import { SENSITIVE_HOME_PATHS, WINDOWS_SENSITIVE_HOME_PATHS } from './sensitivePaths';
 
 const logger = createLogger('pathSafety');
 
@@ -292,36 +293,8 @@ const PRIVATE_KEY_MARKERS = [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/, /^\s*Priva
 /**
  * Sensitive paths that should NEVER be accessed (relative to home or absolute)
  */
-const BLOCKED_PATHS = [
-  // SSH keys and config
-  '.ssh',
-  // Cloud credentials
-  '.aws',
-  '.config/gcloud',
-  '.azure',
-  '.kube',
-  // API keys and tokens
-  '.netrc',
-  '.npmrc',
-  '.pypirc',
-  '.docker/config.json',
-  // Shell configs (can be used for injection)
-  '.bashrc',
-  '.bash_profile',
-  '.zshrc',
-  '.zprofile',
-  '.profile',
-  '.zshenv',
-  // Git credentials
-  '.git-credentials',
-  '.gitconfig',
-  // Application sensitive data
-  '.gnupg',
-  '.password-store',
-  'Library/Keychains',
-  'Library/Application Support/Google/Chrome/Default/Login Data',
-  'Library/Application Support/Firefox/Profiles',
-  // Environment files: `isEnvSecretFile`.
+const BLOCKED_PATHS: readonly string[] = [
+  ...SENSITIVE_HOME_PATHS,
   // A folder the user granted is read without asking again, so every place a
   // signed-in session or a stored password lives has to be named here. A
   // browser keeps its cookies, saved passwords, card data and the tokens sites
@@ -396,35 +369,8 @@ const ALLOWED_HOME_PATHS = [
 
 // ── Windows-specific paths (only used when isWindows() is true) ──
 
-const WIN_BLOCKED_PATHS = [
-  // Windows credential stores
-  'AppData/Local/Microsoft/Credentials',
-  'AppData/Roaming/Microsoft/Credentials',
-  'AppData/Roaming/Microsoft/Protect',
-  'AppData/Local/Microsoft/Vault',
-  'AppData/Roaming/Microsoft/Vault',
-  // PowerShell profiles (can be used for injection)
-  'Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1',
-  'Documents/PowerShell/Microsoft.PowerShell_profile.ps1',
-  // Browser credentials
-  'AppData/Local/Google/Chrome/User Data/Default/Login Data',
-  'AppData/Local/Google/Chrome/User Data/Default/Cookies',
-  'AppData/Local/Microsoft/Edge/User Data/Default/Login Data',
-  'AppData/Roaming/Mozilla/Firefox/Profiles',
-  // Standard dotfile secrets
-  '.ssh',
-  '.aws',
-  '.azure',
-  '.kube',
-  '.gnupg',
-  '.password-store',
-  '.npmrc',
-  '.netrc',
-  '_netrc',
-  '.pypirc',
-  '.docker/config.json',
-  '.git-credentials',
-  '.gitconfig',
+const WIN_BLOCKED_PATHS: readonly string[] = [
+  ...WINDOWS_SENSITIVE_HOME_PATHS,
   // Windows' own key store for the files DPAPI protects.
   'AppData/Roaming/Microsoft/Crypto',
   // See BLOCKED_PATHS: every store of sessions and passwords is closed by name.
@@ -829,7 +775,7 @@ function normalizeForCompare(path: string): string {
  * rejected before normalization: stripping `\\?\` from an extended UNC path
  * would otherwise turn it into the misleading local-looking `/UNC/...`.
  */
-function isUNCPath(rawPath: string): boolean {
+export function isUNCPath(rawPath: string): boolean {
   const p = rawPath.replace(/\\/g, '/');
   if (/^\/\/\?\/[a-zA-Z]:(?:\/|$)/.test(p)) return false;
   if (p.startsWith('//?/') || p.startsWith('//./')) return true;

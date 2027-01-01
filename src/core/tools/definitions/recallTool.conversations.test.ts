@@ -15,7 +15,6 @@ vi.mock('../../session/conversationStorage', () => ({
   catalogGetCount: mocks.catalogGetCount,
   loadMessages: mocks.loadMessages,
 }));
-vi.mock('../../memdir/scan', () => ({ scanMemoryFiles: async () => [], readMemoryFile: async () => null }));
 vi.mock('../../agent/taskLog', () => ({ readTaskLog: mocks.readTaskLog }));
 
 import { recallTool } from './recallTool';

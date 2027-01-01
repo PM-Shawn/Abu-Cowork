@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"session.hello","params":{"deviceId":"desktop-1","appVersion":"0.63.0","protocolVersion":1,"minServerProtocol":1,"platform":"darwin","capabilities":["tasks","uploads","devices"]}}

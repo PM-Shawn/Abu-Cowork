@@ -22,6 +22,12 @@ function isAbsolutePath(file: string): boolean {
   return /^(?:[a-zA-Z]:[\\/]|[\\/])/.test(file);
 }
 
+/** Which paths one call may present; `release` ends the authorization. */
+export interface ReadAuthorization {
+  allows: (path: string) => Promise<boolean>;
+  release: () => void;
+}
+
 /**
  * Which paths the run of `context` may read, decided by checkReadPath alone.
  *
@@ -32,10 +38,7 @@ function isAbsolutePath(file: string): boolean {
  * listing this run's workspace once the user looks at another conversation.
  * No path is ever granted here and nobody is asked; `release` drops the scope.
  */
-function readAuthorizationOfRun(context: ToolExecutionContext | undefined): {
-  allows: (path: string) => Promise<boolean>;
-  release: () => void;
-} {
+function readAuthorizationOfRun(context: ToolExecutionContext | undefined): ReadAuthorization {
   const runScopeId = context?.authorizationScopeId;
   const workspacePath = context?.workspacePath;
   let workspaceScopeId: AuthorizationScopeId | undefined;
@@ -60,9 +63,10 @@ function readAuthorizationOfRun(context: ToolExecutionContext | undefined): {
  * The declaration is the tool call itself: the chat reads the paths from the
  * result of a call that listed every file it was given, and the descriptions
  * from its input. A call is all-or-nothing, so one bad path fails the whole
- * call and the model resends the full list.
+ * call and the model resends the full list. The place the run works in decides
+ * which paths may be read.
  */
-export const presentFilesTool: ToolDefinition = {
+export const createPresentFilesTool = (authorize: (context: ToolExecutionContext | undefined) => ReadAuthorization): ToolDefinition => ({
   name: TOOL_NAMES.PRESENT_FILES,
   description:
     'Present finished files to the user as the deliverables of this turn. Call it once near the end, after the files exist on disk. List only what the user asked for or will keep — usually the 1-2 most important files; never scripts, drafts, logs or other intermediate files. Skip it when your final reply alone is enough. Each path must be an existing regular file (absolute, or relative to the workspace). The user opens the current file on disk; nothing is copied. Images produced by generate_image or process_image are presented automatically.',
@@ -96,7 +100,7 @@ export const presentFilesTool: ToolDefinition = {
 
     const accepted: string[] = [];
     const rejected: { path: string; reason: RejectionReason }[] = [];
-    const readAuthorization = readAuthorizationOfRun(context);
+    const readAuthorization = authorize(context);
 
     try {
       for (const file of files) {
@@ -141,4 +145,6 @@ export const presentFilesTool: ToolDefinition = {
     return accepted.map((path) => `${PRESENTED_RESULT_PREFIX}${path}`).join('\n');
   },
   isConcurrencySafe: true,
-};
+});
+
+export const presentFilesTool: ToolDefinition = createPresentFilesTool(readAuthorizationOfRun);

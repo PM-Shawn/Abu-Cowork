@@ -449,8 +449,9 @@ export default function McpAppBlock({
    * whenever the HOST takes the app out of fullscreen (`exitFullscreen`: the
    * user left, or a window or an approval took the app's place); an app-driven
    * return to inline must not look like that. `pageOccupied` is read from the
-   * layer registry: while the user has a window, a question or an approval open
-   * or due, the app's request is refused before it can take anything's place.
+   * layer registry and from the page: while the user has a window, a question or
+   * an approval open or due, the card above the message field included, the
+   * app's request is refused before it can take anything's place or cover it.
    */
   const lastUserGestureAtRef = useRef<number | undefined>(undefined);
   const lastUserExitAtRef = useRef<number | undefined>(undefined);
@@ -642,7 +643,8 @@ export default function McpAppBlock({
       setDisplayMode: (mode) => setDisplayMode(mode),
       lastUserGestureAt: () => lastUserGestureAtRef.current,
       lastUserExitAt: () => lastUserExitAtRef.current,
-      pageOccupied: () => displayModeRef.current !== 'fullscreen' && layerRegistry.isOccupied(),
+      pageOccupied: () => displayModeRef.current !== 'fullscreen'
+        && (layerRegistry.isOccupied() || document.querySelector('[data-approval-card]') !== null),
       // Per-kind caps (see `appendAuditRow`): a resource-read storm must not
       // be able to push the tool-call rows out of the trail.
       onAudit: (entry) => setAudit((prev) => appendAuditRow(prev, entry)),

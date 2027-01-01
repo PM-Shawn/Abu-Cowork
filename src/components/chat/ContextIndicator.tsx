@@ -4,7 +4,9 @@ import { Pressable } from '@/components/ds/pressable';
 import { Spinner } from '@/components/ds/spinner';
 import { Tooltip } from '@/components/ds/tooltip';
 import { useI18n, format } from '@/i18n';
+import { useCloudConversationId } from '@/hooks/useConversationMove';
 import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useConversationModel } from '@/hooks/useConversationModel';
 import { calculateWarningLevel, getDisplayPercent } from '@/core/context/autoCompact';
@@ -100,9 +102,15 @@ function isValidBreakdown(
 
 export default function ContextIndicator({ conversationId }: { conversationId: string }) {
   const { t } = useI18n();
-  const publishedUsage = useChatStore((s) => s.conversations[conversationId]?.contextUsage);
+  // A conversation in the cloud runs on the server, which tells what its requests take.
+  const cloudId = useCloudConversationId(conversationId);
+  const cloudUsage = useCloudTaskStore((s) => (cloudId ? s.contextUsage[cloudId] : undefined));
+  const localUsage = useChatStore((s) => s.conversations[conversationId]?.contextUsage);
+  const publishedUsage = cloudUsage ?? localUsage;
   const messages = useChatStore((s) => s.conversations[conversationId]?.messages);
-  const isCompressing = useChatStore((s) => s.conversations[conversationId]?.isCompressing ?? false);
+  const compactingInCloud = useCloudTaskStore((s) => Boolean(cloudId && s.conversations[cloudId]?.compaction?.state === 'running'));
+  const compressingHere = useChatStore((s) => s.conversations[conversationId]?.isCompressing ?? false);
+  const isCompressing = compressingHere || compactingInCloud;
   const userContextWindow = useSettingsStore((s) => s.contextWindowSize);
   const model = useConversationModel(conversationId);
   const providers = useSettingsStore((s) => s.providers);

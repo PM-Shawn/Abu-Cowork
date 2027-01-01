@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"event","params":{"seq":13,"type":"notification","conversationId":"conversation-1","payload":{"notificationId":"notification-1","conversationId":"conversation-1","runId":"run-1","kind":"action","text":"Waiting for your approval: rm -r build","createdAt":1765353600000}}}

@@ -8,9 +8,10 @@
  * relaunch/exit, and deep-link cold-start URL.
  *
  * Exports `desktopDispatch(app, cmd, payload)` — payload is
- * `{args, body, headers, event}` (mirrors fsHost's shape plus the raw
+ * `{args, body, headers, event, picked}` (mirrors fsHost's shape plus the raw
  * ipcMain event, needed here to resolve the calling BrowserWindow for modal
- * dialogs). Returns `DESKTOP_MISS` for any `cmd` it doesn't own, so
+ * dialogs, and `picked`, which keeps what the open dialog gives,
+ * `cloud/pickedLocations.cjs`). Returns `DESKTOP_MISS` for any `cmd` it doesn't own, so
  * tauriHost.cjs's dispatch chain falls through to the next stage. Several
  * handlers here are inherently async (trash, dialogs, opener) — a returned
  * Promise is fine, tauriHost's `ipcMain.handle` callback is itself `async`
@@ -278,8 +279,9 @@ function windowFor(event) {
  * `filters` shape, no translation needed. Tauri's return contract: `null`
  * on cancel, a single path string when `multiple` is falsy, `string[]` when
  * `multiple` is true — translated from Electron's `{canceled, filePaths}`.
+ * `picked` keeps what the person picked.
  */
-async function dialogOpen(event, options) {
+async function dialogOpen(event, options, picked) {
   const opts = options || {};
   const properties = [opts.directory ? 'openDirectory' : 'openFile'];
   if (opts.multiple) properties.push('multiSelections');
@@ -287,6 +289,7 @@ async function dialogOpen(event, options) {
   const win = windowFor(event);
   const result = win ? await dialog.showOpenDialog(win, electronOpts) : await dialog.showOpenDialog(electronOpts);
   if (result.canceled || result.filePaths.length === 0) return null;
+  picked.remember(result.filePaths);
   return opts.multiple ? result.filePaths : result.filePaths[0];
 }
 
@@ -509,7 +512,7 @@ function deepLinkIsRegistered(app) {
  * @param {{ args?: Record<string, unknown>; body?: unknown; headers?: Record<string, string>; event?: import('electron').IpcMainInvokeEvent }} payload
  */
 function desktopDispatch(app, cmd, payload) {
-  const { args, event } = payload || {};
+  const { args, event, picked } = payload || {};
   const a = args || {};
 
   switch (cmd) {
@@ -534,7 +537,7 @@ function desktopDispatch(app, cmd, payload) {
       return readClipboardFilePaths();
 
     case 'plugin:dialog|open':
-      return dialogOpen(event, a.options);
+      return dialogOpen(event, a.options, picked);
     case 'plugin:dialog|save':
       return dialogSave(event, a.options);
     case 'plugin:dialog|message':

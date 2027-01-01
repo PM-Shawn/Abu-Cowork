@@ -5,8 +5,9 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import CloseDialog from '@/components/common/CloseDialog';
-import CommandConfirmDialog from '@/components/common/CommandConfirmDialog';
-import PermissionDialog from '@/components/common/PermissionDialog';
+import CommandApproval from '@/components/chat/CommandApproval';
+import FileApproval from '@/components/chat/FileApproval';
+import FolderApproval from '@/components/chat/FolderApproval';
 import {
   drainConfirmationQueue,
   drainFilePermissionQueue,
@@ -507,9 +508,12 @@ describe('AccountLoginDialog opened from the settings window', () => {
     });
   });
 
+  // The card of the task in view under the sign-in window, on the page or not.
+  const card = () => document.querySelector<HTMLElement>('[data-approval-card]');
+
   // The command approval of the task in view, asked through the real approval queue and drawn
-  // the way the chat view draws it. The window declares its sign-in as work in progress and the
-  // layer registry does the rest: that declaration alone keeps the sign-in going.
+  // the way the chat view draws it: a card on the page, which no window answers and which
+  // leaves the sign-in window alone.
   describe('when the command approval of the task in view arrives', () => {
     const cancel = vi.fn();
     function ChatApprovals() {
@@ -517,7 +521,7 @@ describe('AccountLoginDialog opened from the settings window', () => {
       const inView = useChatStore((state) => state.activeConversationId);
       if (!pending || pending.conversationId !== inView) return null;
       return (
-        <CommandConfirmDialog
+        <CommandApproval
           key={pending.id}
           request={pending.info}
           onConfirm={() => resolveCommandConfirmation(true)}
@@ -561,24 +565,28 @@ describe('AccountLoginDialog opened from the settings window', () => {
       render(<><ChatApprovals /><AccountLoginDialog /></>, { wrapper: DesignSystemProvider });
       expect(shownLoginWindow()).not.toBeNull();
 
+      const window = shownLoginWindow();
       const answers = askCommand();
-      expect(screen.getByRole('alertdialog', { name: '操作确认' })).toBeInTheDocument();
-      expect(shownLoginWindow()).toBeNull();
+      expect(card()).toBeInTheDocument();
+      expect(shownLoginWindow()).toBe(window);
+      expect(window).toContainElement(document.activeElement as HTMLElement);
       expect(cancel).not.toHaveBeenCalled();
       expect(useSettingsStore.getState().accountLoginOpen).toBe(true);
       expect(answers).toEqual([]);
 
-      await userEvent.setup().click(screen.getByRole('button', { name: '取消' }));
+      // The task is stopped meanwhile: its request is refused and the card leaves.
+      act(() => { drainConfirmationQueue(); });
       await act(async () => { await Promise.resolve(); });
       expect(answers).toEqual([false]);
-      expect(shownLoginWindow()).not.toBeNull();
+      expect(card()).toBeNull();
+      expect(shownLoginWindow()).toBe(window);
       expect(screen.getByRole('dialog', { name: '登录 / 注册' })).toBeInTheDocument();
       expect(cancel).not.toHaveBeenCalled();
       expect(useSettingsStore.getState().accountLoginOpen).toBe(true);
       expect(useAccountStore.getState().status).toBe(status);
     });
 
-    it('goes on with a personal sign-in that was asked for while the approval is asked and answered', async () => {
+    it('goes on with a personal sign-in that was asked for when the approval arrives; Escape cancels the sign-in alone, and the approval is answered after it', async () => {
       const user = userEvent.setup();
       const startPersonalLogin = vi.fn(() => new Promise<string | null>(() => undefined));
       useAccountStore.setState({ startPersonalLogin });
@@ -586,55 +594,56 @@ describe('AccountLoginDialog opened from the settings window', () => {
       await user.click(screen.getByRole('button', { name: '个人账号登录' }));
 
       const answers = askCommand();
-      expect(shownLoginWindow()).toBeNull();
-      expect(cancel).not.toHaveBeenCalled();
-
-      await user.click(screen.getByRole('button', { name: '确认执行' }));
-      await act(async () => { await Promise.resolve(); });
-      expect(answers).toEqual([true]);
       expect(shownLoginWindow()).not.toBeNull();
       expect(cancel).not.toHaveBeenCalled();
       expect(useSettingsStore.getState().accountLoginOpen).toBe(true);
-      // Still the same sign-in: closing the window now cancels it.
+
       await user.keyboard('{Escape}');
       expect(cancel).toHaveBeenCalledTimes(1);
-    });
-
-    it('closes for the approval when no sign-in is under way: nothing is cancelled, and it does not come back once the approval is answered', async () => {
-      render(<><ChatApprovals /><AccountLoginDialog /></>, { wrapper: DesignSystemProvider });
-      expect(shownLoginWindow()).not.toBeNull();
-
-      const answers = askCommand();
-      expect(screen.getByRole('alertdialog', { name: '操作确认' })).toBeInTheDocument();
-      expect(useSettingsStore.getState().accountLoginOpen).toBe(false);
-      expect(loginWindow()).toBeNull();
-      expect(cancel).not.toHaveBeenCalled();
+      expect(shownLoginWindow()).toBeNull();
       expect(answers).toEqual([]);
 
-      await userEvent.setup().click(screen.getByRole('button', { name: '取消' }));
+      passSettleInterval();
+      await user.click(screen.getByRole('button', { name: '允许这一次' }));
+      await act(async () => { await Promise.resolve(); });
+      expect(answers).toEqual([true]);
+    });
+
+    it('stays open when the approval arrives with no sign-in under way: nothing is cancelled', async () => {
+      const user = userEvent.setup();
+      render(<><ChatApprovals /><AccountLoginDialog /></>, { wrapper: DesignSystemProvider });
+      const window = shownLoginWindow();
+
+      const answers = askCommand();
+      expect(card()).toBeInTheDocument();
+      expect(shownLoginWindow()).toBe(window);
+      expect(answers).toEqual([]);
+
+      await user.keyboard('{Escape}');
+      expect(loginWindow()).toBeNull();
+      expect(answers).toEqual([]);
+      passSettleInterval();
+      await user.click(screen.getByRole('button', { name: '拒绝' }));
       await act(async () => { await Promise.resolve(); });
       expect(answers).toEqual([false]);
-      expect(loginWindow()).toBeNull();
-      expect(useSettingsStore.getState().accountLoginOpen).toBe(false);
       expect(cancel).not.toHaveBeenCalled();
     });
 
-    it('is turned away when it is opened while the approval is on screen, with nothing cancelled and the approval unanswered', () => {
+    it('opens over the approval, with nothing cancelled and the approval unanswered', () => {
       useSettingsStore.setState({ accountLoginOpen: false });
       render(<><ChatApprovals /><AccountLoginDialog /></>, { wrapper: DesignSystemProvider });
       const answers = askCommand();
 
       act(() => { useSettingsStore.getState().openAccountLogin(); });
-      expect(useSettingsStore.getState().accountLoginOpen).toBe(false);
-      expect(loginWindow()).toBeNull();
+      expect(shownLoginWindow()).not.toBeNull();
       expect(cancel).not.toHaveBeenCalled();
       expect(answers).toEqual([]);
-      expect(screen.getByRole('alertdialog', { name: '操作确认' })).toBeInTheDocument();
+      expect(card()).toBeInTheDocument();
     });
 
-    // The close-window question was asked over the sign-in window. Both step aside for the
-    // approval and return together: the focus belongs to the question on top.
-    it('returns under the close-window question with the focus in the question: Enter minimizes and does not cancel the sign-in', async () => {
+    // The close-window question was asked over the sign-in window when the approval arrives:
+    // both stay, and the focus belongs to the question on top.
+    it('stays under the close-window question with the focus in the question: Enter minimizes and does not cancel the sign-in', async () => {
       const user = userEvent.setup();
       const onMinimize = vi.fn();
       const onQuit = vi.fn();
@@ -659,17 +668,14 @@ describe('AccountLoginDialog opened from the settings window', () => {
         expect(screen.getByRole('button', { name: '最小化到托盘' })).toHaveFocus();
 
         const answers = askCommand();
-        expect(loginWindow()).toHaveAttribute('hidden');
-        await user.click(screen.getByRole('button', { name: '取消' }));
-        await act(async () => { await Promise.resolve(); });
-        expect(answers).toEqual([false]);
-
+        expect(card()).toBeInTheDocument();
         expect(loginWindow()).not.toHaveAttribute('hidden');
         expect(screen.getByRole('alertdialog', { name: '关闭窗口' })).not.toHaveAttribute('hidden');
         await waitFor(() => expect(screen.getByRole('button', { name: '最小化到托盘' })).toHaveFocus());
 
         await user.keyboard('{Enter}');
         expect(onMinimize).toHaveBeenCalledTimes(1);
+        expect(answers).toEqual([]);
         expect(cancel).not.toHaveBeenCalled();
         expect(onQuit).not.toHaveBeenCalled();
         expect(useSettingsStore.getState().accountLoginOpen).toBe(true);
@@ -679,7 +685,7 @@ describe('AccountLoginDialog opened from the settings window', () => {
       }
     });
 
-    it('does not answer the approval when the sign-in finishes behind it', async () => {
+    it('does not answer the approval when the sign-in finishes over it', async () => {
       useAccountStore.setState({ status: 'awaiting_browser' });
       render(<><ChatApprovals /><AccountLoginDialog /></>, { wrapper: DesignSystemProvider });
       const answers = askCommand();
@@ -690,14 +696,13 @@ describe('AccountLoginDialog opened from the settings window', () => {
       await act(async () => { await Promise.resolve(); });
       expect(useSettingsStore.getState().accountLoginOpen).toBe(false);
       expect(answers).toEqual([]);
-      expect(screen.getByRole('alertdialog', { name: '操作确认' })).toBeInTheDocument();
+      expect(card()).toHaveTextContent('操作确认');
       expect(cancel).not.toHaveBeenCalled();
     });
   });
 
   // A file grant and a workspace request of the task in view, asked through the real queues and
-  // drawn the way the chat view draws them. Both are approval layers: the window steps aside for
-  // them with its sign-in going on.
+  // drawn the way the chat view draws them: cards on the page, which leave the window alone.
   describe('when a file grant or a workspace request of the task in view arrives', () => {
     const cancel = vi.fn();
     function ChatGrants() {
@@ -706,10 +711,10 @@ describe('AccountLoginDialog opened from the settings window', () => {
       const inView = useChatStore((state) => state.activeConversationId);
       if (workspace && workspace.conversationId === inView) {
         return (
-          <PermissionDialog
+          <FolderApproval
             key={workspace.id}
-            request={{ type: 'folder-select', reason: workspace.reason, path: workspace.suggestedPath }}
-            onAllow={() => undefined}
+            path={workspace.suggestedPath}
+            onChooseFolder={() => undefined}
             onAuthorize={() => resolveWorkspaceRequest(workspace.suggestedPath ?? null)}
             onDeny={() => resolveWorkspaceRequest(null)}
           />
@@ -717,9 +722,10 @@ describe('AccountLoginDialog opened from the settings window', () => {
       }
       if (!file || file.conversationId !== inView) return null;
       return (
-        <PermissionDialog
+        <FileApproval
           key={file.id}
-          request={{ type: 'file-write', path: file.path }}
+          type="file-write"
+          path={file.path}
           onAllow={(duration) => resolveFilePermission(true, file.path, ['read', 'write', 'execute'], duration)}
           onDeny={() => resolveFilePermission(false)}
         />
@@ -743,7 +749,7 @@ describe('AccountLoginDialog opened from the settings window', () => {
       useChatStore.setState({ activeConversationId: null });
     });
 
-    it.each(['awaiting_browser', 'exchanging'] as const)('goes on with a sign-in that is %s while a file grant is asked and denied', async (status) => {
+    it.each(['awaiting_browser', 'exchanging'] as const)('goes on with a sign-in that is %s while a file grant is asked and refused by a stop', async (status) => {
       useAccountStore.setState({ status });
       render(<><ChatGrants /><AccountLoginDialog /></>, { wrapper: DesignSystemProvider });
       expect(shownLoginWindow()).not.toBeNull();
@@ -756,13 +762,12 @@ describe('AccountLoginDialog opened from the settings window', () => {
         }).then((answer) => { answers.push(answer); });
       });
       await act(async () => { await Promise.resolve(); });
-      expect(screen.getByRole('alertdialog', { name: '文件写入权限' })).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: '拒绝' })).toHaveFocus();
-      expect(shownLoginWindow()).toBeNull();
+      expect(card()).toHaveTextContent('文件写入权限');
+      expect(shownLoginWindow()).toContainElement(document.activeElement as HTMLElement);
       expect(cancel).not.toHaveBeenCalled();
       expect(answers).toEqual([]);
 
-      await userEvent.setup().keyboard('{Enter}');
+      act(() => { drainFilePermissionQueue(); });
       await act(async () => { await Promise.resolve(); });
       expect(answers).toEqual([false]);
       expect(usePermissionStore.getState().hasPermission('/fake/project/notes.txt', 'write')).toBe(false);
@@ -781,12 +786,12 @@ describe('AccountLoginDialog opened from the settings window', () => {
       act(() => {
         void requestWorkspace('needs a folder', 'conversation-in-view', '/fake/project').then((answer) => { answers.push(answer); });
       });
-      expect(screen.getByRole('alertdialog', { name: '工作区访问权限' })).toBeInTheDocument();
-      expect(shownLoginWindow()).toBeNull();
+      expect(card()).toHaveTextContent('工作区访问权限');
+      expect(shownLoginWindow()).not.toBeNull();
 
       await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
       expect(answers).toEqual([null]);
-      expect(screen.queryByRole('alertdialog', { name: '工作区访问权限' })).toBeNull();
+      expect(card()).toBeNull();
       expect(shownLoginWindow()).not.toBeNull();
       expect(cancel).not.toHaveBeenCalled();
       expect(useSettingsStore.getState().accountLoginOpen).toBe(true);

@@ -86,7 +86,8 @@ interface TeamState {
 }
 
 interface TeamActions {
-  createTeam: (input: { name: string; leaderRoleId: string; memberRoleIds: string[]; leaderNote?: string; requirePlanApproval?: boolean; avatar?: string; description?: string; intro?: string; expertise?: string[]; samplePrompts?: string[] }) => Team;
+  /** `id` is given for a team that comes from another computer and keeps its own. */
+  createTeam: (input: { id?: string; name: string; leaderRoleId: string; memberRoleIds: string[]; leaderNote?: string; requirePlanApproval?: boolean; avatar?: string; description?: string; intro?: string; expertise?: string[]; samplePrompts?: string[] }) => Team;
   updateTeam: (id: string, patch: Partial<Pick<Team, 'name' | 'leaderRoleId' | 'memberRoleIds' | 'leaderNote' | 'requirePlanApproval' | 'avatar' | 'lastPlan' | 'description' | 'intro' | 'expertise' | 'samplePrompts'>>) => void;
   deleteTeam: (id: string) => void;
   /**
@@ -135,6 +136,15 @@ export function getVisibleTeams(): Team[] {
 
 export function getVisibleTeamById(id: string): Team | undefined {
   return getVisibleTeams().find(team => team.id === id);
+}
+
+/** `name`, numbered when a team here already has it. */
+export function freeTeamName(name: string): string {
+  const taken = new Set(getVisibleTeams().map(team => team.name));
+  if (!taken.has(name)) return name;
+  let suffix = 2;
+  while (taken.has(`${name} ${suffix}`)) suffix += 1;
+  return `${name} ${suffix}`;
 }
 
 function genId(prefix: string): string {
@@ -254,7 +264,7 @@ export const useTeamStore = create<TeamStore>()(
         if (!input.leaderRoleId) throw new Error('leader required');
         const memberRoleIds = Array.from(new Set([input.leaderRoleId, ...input.memberRoleIds]));
         const team: Team = {
-          id: genId('team'),
+          id: input.id ?? genId('team'),
           name,
           leaderRoleId: input.leaderRoleId,
           memberRoleIds,

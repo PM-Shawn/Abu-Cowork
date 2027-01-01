@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"run.lines","params":{"conversationId":"conv-1","fromLine":4,"lines":[{"id":"msg-5","role":"user","content":"Summarize the report in the folder.","timestamp":1765324800000,"loopId":"run-1"}]}}

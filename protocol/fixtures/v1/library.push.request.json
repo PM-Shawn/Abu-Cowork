@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"library.push","params":{"changes":[{"path":"agents/archived.md","hlc":{"time":1796803300000,"counter":1,"deviceId":"desktop-1"},"deleted":true}],"clientRequestId":"00000000-0000-4000-8000-000000000010"}}

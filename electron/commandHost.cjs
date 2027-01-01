@@ -1307,7 +1307,8 @@ async function commandDispatch(app, cmd, args, internalOptions) {
       requireBackgroundCommands().clear((args || {}).conversationId);
       return null;
     case 'background_command_stop_conversation':
-      requireBackgroundCommands().stopConversation((args || {}).conversationId);
+      // Answers once every process of the conversation has exited.
+      await requireBackgroundCommands().stopConversation((args || {}).conversationId);
       return null;
     case 'background_command_running_count':
       return requireBackgroundCommands().runningCount((args || {}).conversationId);

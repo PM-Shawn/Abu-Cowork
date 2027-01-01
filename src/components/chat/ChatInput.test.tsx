@@ -367,6 +367,16 @@ describe('ChatInput per-conversation drafts', () => {
     await waitFor(() => expect(textarea.value).toBe(''));
   });
 
+  it('keeps read-only runs out of the local input queue without a cloud route', () => {
+    const id = useChatStore.getState().createConversation();
+    useChatStore.setState(s => { s.conversations[id].readOnly = true; s.conversations[id].status = 'running'; });
+    render(<ChatInput variant="chat" onSend={vi.fn()} />);
+    const textarea = screen.getByRole('textbox');
+    fireEvent.change(textarea, { target: { value: 'follow up' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(getQueuedInputs(id)).toHaveLength(0);
+  });
+
   it('keeps a refused /goal command in the composer while the chat is running', async () => {
     const conversationId = useChatStore.getState().createConversation();
     const onSend = vi.fn(() => Promise.resolve(false));

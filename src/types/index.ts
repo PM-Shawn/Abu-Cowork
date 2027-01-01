@@ -136,6 +136,8 @@ export interface ComputerStepReport {
 }
 
 export interface ToolExecutionMetadata {
+  /** recall returned conversation text without searching memory files. */
+  readConversationText?: true;
   /** Trusted host has joined output capture within the original operation. */
   outputSnapshotsHandled?: boolean;
   sandboxRecovery?: SandboxRecoveryPayload;
@@ -162,6 +164,12 @@ export interface ToolExecutionMetadata {
   fileReadOutcome?: FileReadOutcome;
   /** http_fetch: the response status and where the page body sits in the result. */
   httpFetchOutcome?: HttpFetchOutcome;
+  /** The person resolved an uncertain external operation as completed. */
+  userConfirmed?: true;
+  /** ask_user_question: what the person answered. */
+  userQuestionAnswers?: UserQuestionResult;
+  /** The tool's own verdict on its result (MCP `isError`): true for a failure, false for a success. */
+  resultIsError?: boolean;
 }
 
 /** The command a background-command tool call acted on, kept for its tool row. */
@@ -237,8 +245,8 @@ export interface SkillDeletedPayload {
   skillName: string;
   /** Absolute directory that was removed (or moved to trash). */
   skillDir: string;
-  /** The skill's source before delete (workspace-auto | draft). */
-  source: 'workspace-auto' | 'draft';
+  /** The skill's source before delete ('user' only in a cloud task without a project). */
+  source: 'workspace-auto' | 'user' | 'draft';
   /** True when the delete went to trash and can still be recovered. */
   rescuable: boolean;
   /** Workspace captured at delete time. */
@@ -374,6 +382,7 @@ export interface ToolCall {
   fileReadOutcome?: FileReadOutcome;
   /** How an http_fetch call ended (see HttpFetchOutcome). */
   httpFetchOutcome?: HttpFetchOutcome;
+  userConfirmed?: true;
   /**
    * MCP Apps interface for this step (extension `io.modelcontextprotocol/ui`).
    *
@@ -503,7 +512,7 @@ export interface Message {
    * sidecar. The message is appended before any asynchronous preparation so
    * it can never disappear when the sidecar handshake stalls or fails.
    */
-  runState?: 'pending' | 'accepted' | 'running' | 'recovering' | 'completed' | 'failed' | 'connection-failed' | 'interrupted';
+  runState?: 'pending' | 'accepted' | 'running' | 'recovering' | 'completed' | 'failed' | 'connection-failed' | 'interrupted' | 'suspended' | 'stoppedForHandoff';
   /** Persisted wall-clock terminal time for reliable-run status and duration UI. */
   runEndedAt?: number;
   /** Stable correlation ids for Reliable Run Protocol V1. */
@@ -515,8 +524,11 @@ export interface Message {
   runErrorDetails?: UpstreamErrorDetails;
   /** Why a run failed before the sidecar accepted it (#549); drives the failed-row UI. */
   runErrorKind?: 'payload_too_large' | 'sidecar_unavailable' | 'dispatch_failed';
-  /** Set on an interrupted run that the application closed on; a run the user stopped carries none. */
-  runInterruptCause?: 'app_exit';
+  /**
+   * What ended an interrupted run: the application closed on it, or this computer lost the server
+   * that carried it out (`backupRestored`, `connectionLost`). A run the user stopped carries none.
+   */
+  runInterruptCause?: 'app_exit' | 'backupRestored' | 'connectionLost';
   toolCalls?: ToolCall[];
   /** Set on assistant messages created after present_files shipped; file cards read declarations instead of inferring from tool calls. */
   fileCards?: 'declared';
@@ -563,6 +575,8 @@ export interface Message {
   };
   // Tool call context for LLM history (simplified, read-only)
   toolCallsForContext?: ToolCallForContext[];
+  /** The worker assigned provider-safe ids to the tool calls of this turn. */
+  cloudToolIds?: true;
   // Persisted execution steps snapshot (for post-restart rich display)
   executionSteps?: import('./execution').ExecutionStepSnapshot[];
   // Persisted planned steps snapshot (for post-restart plan display in TaskProgressPanel)
@@ -749,6 +763,24 @@ export interface Conversation {
     schemaVersion: number;
     importedAt: number;
   };
+  /**
+   * On a read-only copy of a conversation in the cloud: the server data its messages were read
+   * from. Before other data replaces them, what only this copy has is saved.
+   */
+  shownFrom?: ServerData;
+  /** On a read-only copy: the conversation of this computer that already holds its messages. */
+  savedAs?: string;
+  /** Holds what was unfinished here when the server data changed. It names its origin in the title. */
+  savedCopy?: true;
+  /** Goes on by itself: a server gets it only when the person sends it there. */
+  localOnly?: true;
+}
+
+/** The data of one server as one paired computer knows it. */
+export interface ServerData {
+  serverId: string;
+  deviceId: string;
+  dataEpoch: string;
 }
 
 // --- Agent ---
@@ -806,6 +838,10 @@ export interface ToolParameter {
 
 /** Runtime context passed to tool execute(), e.g. the effective workspace for this conversation */
 export interface ToolExecutionContext {
+  stageMemoryChange?: import('@/core/memdir/write').StageMemoryChange;
+  stageMemoryTouch?: (filePath: string) => void;
+  /** A read requested by a cloud task has a 50 MiB source file limit. */
+  remoteDeviceRead?: boolean;
   /** Trusted host-only access for this invocation; never accepted from the wire. */
   files?: import('@/core/tools/fileOperation').ToolFileAccess;
   /** Process-local authority owner; never accepted from model or wire context. */
@@ -918,6 +954,8 @@ export interface ToolExecutionContext {
   teamRoster?: string[];
   /** Strict team (先确认分工): report_plan must get the user's approval before anything is dispatched. */
   teamRequirePlanApproval?: boolean;
+  /** A run without a window that waits for the user's answer all the same: a cloud run of a conversation. */
+  waitsForUser?: boolean;
   /**
    * Shell-owned team task this call belongs to (teamConfirmationStore's
    * beginTask). Keys the task's hand-off bounds and refusal streak, so a
@@ -985,6 +1023,12 @@ export interface ToolDefinition {
     required?: string[];
   };
   execute: (input: Record<string, unknown>, context?: ToolExecutionContext) => Promise<ToolResult>;
+  /** External operations must be recorded before execution. Defaults to 'none'. */
+  externalEffect?: 'none' | 'always' | 'perCall';
+  /** Where the tool can execute. Defaults to 'server'. */
+  location?: 'server' | 'device';
+  /** Identifies the device selected for a device tool. */
+  deviceId?: string;
   /** Runtime-only contract, not part of the model-facing input schema.
    * Computer-use presentation also requires ordered batch/status handling.
    * Host Gate owns approval-aware time/step limits; the executor adds no timer

@@ -7,6 +7,7 @@ const NO_FILES: PresentedFile[] = [];
 
 interface DiskCheck {
   key: string;
+  revision: number;
   files: PresentedFile[];
 }
 
@@ -29,7 +30,7 @@ function rememberedAnswer(key: string, declared: readonly PresentedFile[]): Pres
 export interface PresentFilesOnDisk {
   /** The files to show: this mount's answer, else the last answer for the list, else `null`. */
   files: PresentedFile[] | null;
-  /** Whether this mount's check of the list has answered. */
+  /** Whether this mount's check of the list has answered for the current `revision`. */
   checked: boolean;
 }
 
@@ -39,10 +40,10 @@ export interface PresentFilesOnDisk {
  * A list checked before shows its last answer at once while this mount checks
  * it again; a list never checked shows `null` until its check answers. While
  * `enabled` is false the files are an empty list and nothing is read from
- * disk. The list is checked when it changes and each time the window regains
- * focus.
+ * disk. The list is checked when it changes, each time the window regains
+ * focus and when `revision` changes: the caller knows that files arrived.
  */
-export function usePresentFilesOnDisk(files: readonly PresentedFile[], enabled: boolean): PresentFilesOnDisk {
+export function usePresentFilesOnDisk(files: readonly PresentedFile[], enabled: boolean, revision = 0): PresentFilesOnDisk {
   // Callers pass a fresh array per render; the serialized list is the identity.
   const serialized = JSON.stringify(files);
   const key = listKey(files);
@@ -61,7 +62,7 @@ export function usePresentFilesOnDisk(files: readonly PresentedFile[], enabled: 
       if (cancelled || runId !== latestRun) return;
       const onDisk = declared.filter((_, index) => present[index]);
       useRenderMemoryStore.getState().rememberPresentFiles(key, onDisk.map((file) => file.path));
-      setCheck({ key: serialized, files: onDisk });
+      setCheck({ key: serialized, revision, files: onDisk });
     };
 
     void run();
@@ -71,9 +72,9 @@ export function usePresentFilesOnDisk(files: readonly PresentedFile[], enabled: 
       cancelled = true;
       window.removeEventListener('focus', onFocus);
     };
-  }, [serialized, key, active]);
+  }, [serialized, key, active, revision]);
 
   if (!active) return { files: NO_FILES, checked: true };
-  if (check !== null && check.key === serialized) return { files: check.files, checked: true };
+  if (check !== null && check.key === serialized) return { files: check.files, checked: check.revision === revision };
   return { files: rememberedAnswer(key, files), checked: false };
 }

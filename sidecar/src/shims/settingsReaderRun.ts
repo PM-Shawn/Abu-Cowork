@@ -24,6 +24,7 @@
  */
 import type { SettingsReader } from '@/core/agent/ports/settingsReader';
 import type { ShimThrowKind } from './shimThrowKind';
+import { currentRuntimeHost } from '../runtimeHostContext';
 
 /**
  * 唯一一处抛出错误在默认 reader 的 `getSnapshot()`。`subagentHost.ts` 每次启动子代理
@@ -44,7 +45,7 @@ function throwingDefault(): SettingsReader {
 let current: SettingsReader = throwingDefault();
 
 export function getSettingsReader(): SettingsReader {
-  return current;
+  return currentRuntimeHost()?.settingsReader ?? current;
 }
 
 export function setSettingsReader(reader: SettingsReader): void {

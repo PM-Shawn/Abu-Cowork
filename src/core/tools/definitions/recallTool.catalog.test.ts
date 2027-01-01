@@ -4,7 +4,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import type { ConversationMeta, SearchHit } from '../../session/conversationStorage';
 
-vi.mock('../../memdir/scan', () => ({ scanMemoryFiles: async () => [], readMemoryFile: async () => null }));
 vi.mock('../../agent/taskLog', () => ({ readTaskLog: async () => [] }));
 
 import { recallTool } from './recallTool';

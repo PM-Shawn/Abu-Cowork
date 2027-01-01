@@ -33,7 +33,7 @@
     "@modelcontextprotocol/sdk": "1.32.1",
     "linkedom": "0.18.13",
     "ses": "2.3.0",
-    "ws": "^8.23.1"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
@@ -46,6 +46,7 @@
     "body-parser": "^2.3.0",
     "express-rate-limit": "^8.2.2",
     "fast-uri": "^3.1.4",
+    "htmlparser2": "^11.0.0",
     "ip-address": "^10.1.1",
     "path-to-regexp": "^8.4.0"
   }

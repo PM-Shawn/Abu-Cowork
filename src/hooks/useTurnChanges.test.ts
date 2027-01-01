@@ -1,11 +1,12 @@
 // @vitest-environment happy-dom
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { TurnChanges, TurnIndex, TurnIndexEntry } from '@/core/session/turnChanges';
 
 import type { TurnUndoPlan, TurnUndoResult } from '@/core/session/turnUndo';
 import type { TurnUndoRecord } from '@/core/session/turnUndoRecord';
 import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { Conversation, Message } from '@/types';
 
 const mocks = vi.hoisted(() => ({
@@ -295,6 +296,7 @@ describe('useTurnChanges', () => {
       expect(mocks.planTurnUndo).toHaveBeenCalledExactlyOnceWith('conv-1', 'loop-1', 'reapply', {
         authorize: expect.any(Function),
         isConversationPresent: expect.any(Function),
+        chooseMovedFolder: true,
       });
     });
 
@@ -381,6 +383,20 @@ describe('useTurnChanges', () => {
       await expect(authorize('/blocked/a.md')).resolves.toBe(false);
       expect(mocks.checkWritePath.mock.calls).toEqual([['/ws/a.md'], ['/elsewhere/a.md'], ['/blocked/a.md']]);
       expect(mocks.canonicalize).not.toHaveBeenCalled();
+    });
+
+    it('honors the explicit folder selection for a relocated file while keeping protected paths blocked', async () => {
+      const { result } = renderHook(() => useTurnUndo('conv-1', 'loop-1'));
+      await result.current.plan('undo');
+      const { authorize } = mocks.planTurnUndo.mock.calls[0][3] as { authorize: (path: string, relocated: boolean) => Promise<boolean> };
+
+      mocks.checkWritePath.mockResolvedValueOnce({ allowed: false, needsPermission: true, permissionPath: '/new' });
+      await expect(authorize('/new/a.md', true)).resolves.toBe(true);
+      mocks.checkWritePath.mockResolvedValueOnce({ allowed: false, denialKind: 'blocked' });
+      await expect(authorize('/blocked/a.md', true)).resolves.toBe(false);
+      expect(mocks.checkWritePath.mock.calls).toEqual([
+        ['/new/a.md', undefined, { followFinalSymlink: false }], ['/blocked/a.md', undefined, { followFinalSymlink: false }],
+      ]);
     });
 
     it('checks a file under the resolved workspace folder in the spelling of the workspace', async () => {
@@ -491,6 +507,29 @@ describe('useTurnChanges', () => {
       } satisfies TurnIndex);
       act(() => saved('conv-1', 'loop-1'));
       await waitFor(() => expect(result.current.files.map((file) => file.display)).toEqual(['new.md']));
+    });
+
+    it('lists what the write-backs of cloud runs changed, each with the message of its run', async () => {
+      onTestFinished(() => { useCloudTaskStore.setState({ writeBackTurns: {} }); });
+      mocks.readTurnIndex.mockResolvedValue({
+        'write-1': indexEntry([{ path: '/ws/a.md', display: 'a.md', status: 'created' }]),
+        'write-2': indexEntry([{ path: '/ws/a.md', display: 'a.md', status: 'modified' }, { path: '/ws/b.md', display: 'b.md', status: 'created' }]),
+        'write-lost': indexEntry([{ path: '/ws/c.md', display: 'c.md', status: 'deleted' }]),
+      } satisfies TurnIndex);
+      const writeBack = { asideNames: {}, keptFiles: [] };
+      useCloudTaskStore.setState({ writeBackTurns: { 'conv-1': [{ ...writeBack, loopId: 'write-1', runId: 'run-1' }] } });
+      setMessages([user('u1', 'write a', 1_000), assistant('a1', 'run-1'), user('u2', 'more', 2_000), assistant('a2', 'run-2')]);
+
+      const { result } = renderHook(() => useConversationChangedFiles('conv-1'));
+      await waitFor(() => expect(result.current.files.map((file) => [file.display, file.status])).toEqual([['a.md', 'created']]));
+
+      act(() => useCloudTaskStore.setState((state) => ({ writeBackTurns: { 'conv-1': [...state.writeBackTurns['conv-1'],
+        { ...writeBack, loopId: 'write-2', runId: 'run-2' }, { ...writeBack, loopId: null, runId: 'run-2' },
+        { ...writeBack, loopId: 'write-lost', runId: 'run-lost' }] } })));
+      const byName = Object.fromEntries(result.current.files.map((file) => [file.display, file]));
+      expect(Object.entries(byName).map(([name, file]) => [name, file.status]).sort()).toEqual([['a.md', 'created'], ['b.md', 'created'], ['c.md', 'deleted']]);
+      expect(byName['a.md'].turns.map(({ loopId, prompt }) => [loopId, prompt])).toEqual([['write-2', 'more'], ['write-1', 'write a']]);
+      expect(byName['c.md'].turns.map(({ loopId, prompt }) => [loopId, prompt])).toEqual([['write-lost', 'more']]);
     });
 
     it('returns the same list while text streams into a reply', async () => {

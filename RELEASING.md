@@ -179,7 +179,7 @@ Consistent with the house voice style — use numbers when you have them:
 
 ### Recommended workflow (avoid duplicate releases)
 
-⚠️ **The official repository's CI owns the complete release transaction.** A stable tag builds all three native packages, prepares one draft Release from `CHANGELOG.md`, uploads and byte-verifies immutable OSS artifacts, publishes the three Electron feed pointers, switches the legacy Tauri pointer last for v0.34, and only then publishes that same Release. Do **not** run `gh release create` manually.
+⚠️ **The official repository's CI owns the complete release transaction.** A stable tag builds all three native packages and the server packages and images, publishes the server files with `server/latest.json` last, prepares one draft Release from `CHANGELOG.md`, uploads and byte-verifies immutable OSS artifacts, publishes the three Electron feed pointers, switches the legacy Tauri pointer last for v0.34, and only then publishes that same Release. Do **not** run `gh release create` manually.
 
 Correct order:
 

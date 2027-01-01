@@ -90,6 +90,15 @@ describe('workflowExtractor', () => {
       expect(steps[0].status).toBe('completed');
     });
 
+    it('takes the status a call recorded before the form of its result text', () => {
+      const steps = extractWorkflowSteps([
+        { id: 'tc1', name: 'abu-browser__extract_text', input: { tabId: 1 }, result: 'Error: invalid field', isError: false },
+        { id: 'tc2', name: 'abu-browser__click', input: { tabId: 1, locator: '{}' }, result: 'Locator must contain one of: ref, css', isError: true },
+        { id: 'tc3', name: 'read_file', input: { path: '/tmp/missing.txt' }, result: 'Error: file not found' },
+      ]);
+      expect(steps.map((step) => step.status)).toEqual(['completed', 'error', 'error']);
+    });
+
     it('maps file write tools correctly', () => {
       const toolCalls: ToolCall[] = [{
         id: 'tc1', name: 'write_file',

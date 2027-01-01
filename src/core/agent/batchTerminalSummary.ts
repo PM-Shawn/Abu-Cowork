@@ -62,6 +62,16 @@ function recomputeCounts(tasks: readonly BatchTerminalTaskSummary[]): Record<Bat
   return counts;
 }
 
+/** The saved record of the tasks of a batch that have ended; none when no task has. */
+export function createBatchTerminalSummary(
+  batch: BatchIdentity,
+  taskCount: number,
+  tasks: BatchTerminalTaskSummary[],
+): BatchTerminalSummary | undefined {
+  if (tasks.length === 0) return undefined;
+  return { version: 1, batch, taskCount, counts: recomputeCounts(tasks), tasks };
+}
+
 export function normalizeBatchTerminalSummary(
   value: unknown,
   expected?: Partial<BatchIdentity>,

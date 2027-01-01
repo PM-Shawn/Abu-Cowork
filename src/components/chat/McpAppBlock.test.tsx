@@ -17,6 +17,7 @@ import { initLanguage } from '@/i18n';
 import { buildAppStyleVariables } from '@/core/mcp/appHost';
 import { useMCPStore } from '@/stores/mcpStore';
 import { useChatStore } from '@/stores/chatStore';
+import { ApprovalCard } from './ApprovalCard';
 import { mergeComposerAppend } from './ChatInput';
 import type { McpAppResource } from '@/core/mcp/appResources';
 import type { AppBridgeSession } from '@/core/mcp/appBridgeSession';
@@ -1057,6 +1058,38 @@ describe('McpAppBlock', () => {
         expect(screen.getByTestId('mcp-app-block')).toHaveAttribute('data-display-mode', 'fullscreen');
         expect(approvalAnswers).toEqual([]);
       });
+    });
+
+    it('is refused fullscreen while an approval card waits on the page, and is honoured once it has been answered', async () => {
+      function Card() {
+        const [shown, setShown] = useState(false);
+        return (
+          <>
+            <Button onClick={() => setShown(true)}>a card arrives</Button>
+            {shown && (
+              <ApprovalCard name="Waiting" title="Run this command?" description="rm notes.txt">
+                <Button data-approval-cancel="" onClick={() => setShown(false)}>Refuse</Button>
+              </ApprovalCard>
+            )}
+          </>
+        );
+      }
+      const sink: SessionSink = {};
+      renderBlock({}, sink, { beside: <Card /> });
+      await settle();
+      fireEvent.click(screen.getByRole('button', { name: 'a card arrives' }));
+      const refuse = screen.getByRole('button', { name: 'Refuse' });
+      expect(refuse).toHaveFocus();
+      const ask = () => sink.handlers!.onrequestdisplaymode!({ mode: 'fullscreen' } as never);
+      await expect(ask()).rejects.toThrow(/while a window, a question or an approval is open/);
+      await act(async () => {});
+      expect(screen.getByTestId('mcp-app-block')).toHaveAttribute('data-display-mode', 'inline');
+      expect(refuse).toHaveFocus();
+
+      fireEvent.click(refuse);
+      let answer: unknown;
+      await act(async () => { answer = await ask(); });
+      expect(answer).toEqual({ mode: 'fullscreen' });
     });
 
     it('asks about a link over the fullscreen app; Escape refuses the link and leaves the app fullscreen', async () => {

@@ -316,7 +316,7 @@ const viewMeta = new Map();
 // exposure and cross-run use for the lifetime of the view.
 const protectedAutomationViews = new Set();
 const activeAutomationViews = new Map();
-const { requestBrowserTabClose, isBrowserTabClosing } = require('./browserTabClose.cjs');
+const { requestBrowserTabClose, tabRetained, isBrowserTabClosing } = require('./browserTabClose.cjs');
 
 
 /** owner key -> webContents.id of that owner's most recently touched tab. */
@@ -2966,6 +2966,8 @@ function clampHostDownloadWait(value) {
 function downloadResult(record) {
   const done = record.state === 'completed';
   return {
+    // A download that ended without its file is a failed action; one still running is not.
+    ...(done || record.state === 'progressing' ? {} : { success: false }),
     started: true,
     complete: done,
     download: publicDownload(record),
@@ -3510,7 +3512,7 @@ async function runBrowserAutomation(action, payload, signal, scope) {
         || protectedAutomationViews.has(match.id) || pendingDialogs.has(match.id)
         || dialogWatchHolders.has(match.id) || activeAutomationViews.has(match.id)
         || conversationIsReclaimed(owner.conversationId) || userIsInteracting(match.id, actualOwner.key)) {
-      return { status: 'requires_user_action', reason: 'This page belongs to the user or is being retained. Leave it open for the user to close.' };
+      return tabRetained('This page belongs to the user or is being retained. Leave it open for the user to close.');
     }
     assertNotAborted(signal);
     assertOriginPin(action, payload, view);

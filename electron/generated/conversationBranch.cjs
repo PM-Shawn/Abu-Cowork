@@ -44,928 +44,6 @@ function getMessageText(content) {
   return content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
 }
 
-// src/core/session/conversationBranchHistory.ts
-var ConversationBranchHistoryError = class extends Error {
-  code;
-  constructor(code) {
-    super(`Cannot build conversation branch: ${code}`);
-    this.name = "ConversationBranchHistoryError";
-    this.code = code;
-  }
-};
-function startsTurn(message) {
-  return message.role === "user" && (!message.isSystem || !!message.isRecoveryNotice || !!message.goalRound);
-}
-function isConversationBranchReply(message) {
-  return message.role === "assistant" && !message.isSystem && !message.introduction && !message.compactBoundary && !message.browserRunReport && !message.maxTurnsNotice && !!(getMessageText(message.content).trim() || message.toolCalls?.length || message.toolCallsForContext?.length || message.thinking || message.mediaArtifacts?.length);
-}
-function getConversationBranchEligibility(messages, targetMessageId, accessAllowed, historySource = "live") {
-  if (!accessAllowed) return { eligible: false, reason: "inaccessible" };
-  const targetIndex = messages.findIndex((message) => message.id === targetMessageId);
-  const target = messages[targetIndex];
-  if (!target || !isConversationBranchReply(target)) {
-    return { eligible: false, reason: "unavailable" };
-  }
-  let turnStartIndex = targetIndex - 1;
-  while (turnStartIndex >= 0 && !startsTurn(messages[turnStartIndex])) turnStartIndex -= 1;
-  if (turnStartIndex < 0) return { eligible: false, reason: "unavailable" };
-  let turnEndIndex = targetIndex + 1;
-  while (turnEndIndex < messages.length && !startsTurn(messages[turnEndIndex])) turnEndIndex += 1;
-  const turn = messages.slice(turnStartIndex, turnEndIndex);
-  const lastAssistant = turn.filter(isConversationBranchReply).at(-1);
-  const user = messages[turnStartIndex];
-  if (lastAssistant !== target) {
-    return { eligible: false, reason: "unavailable" };
-  }
-  if (ACTIVE_RUN_STATES.has(user.runState) || historySource === "live" && user.runState === void 0 && turn.some((message) => message.isStreaming || ACTIVE_RUN_STATES.has(message.runState) || message.toolCalls?.some((tool) => tool.isExecuting || tool.sandboxRecoveryAction === "pending" || tool.sandboxRecoveryAction === "enqueued" || tool.sandboxRecoveryAction === "started"))) {
-    return { eligible: false, reason: "incomplete" };
-  }
-  return { eligible: true, targetIndex, turnStartIndex };
-}
-var MARKER_PREFIXES = ["compact-boundary-", "browser-run-report-", "max-turns-", "expert-introduction:"];
-var ACTIVE_RUN_STATES = /* @__PURE__ */ new Set(["pending", "accepted", "running", "recovering"]);
-var UNKNOWN_TOOL_RESULT = "The inherited history contains no recorded result for this tool call. Its outcome is unknown. Before repeating an operation that changes files or external state, verify its current outcome. Do not automatically replay it.";
-var INTERRUPTED_TOOL_RESULTS = /* @__PURE__ */ new Set(["[Tool execution interrupted by user]", "[Tool execution was interrupted]", "[Cancelled]", "[已取消]"]);
-function needsToolOutcome(result, resultContent, isExecuting = false) {
-  return isExecuting || result === void 0 && resultContent === void 0 || result !== void 0 && INTERRUPTED_TOOL_RESULTS.has(result);
-}
-function withUnknownToolOutcome(result) {
-  return result ? `${result}
-${UNKNOWN_TOOL_RESULT}` : UNKNOWN_TOOL_RESULT;
-}
-function buildConversationBranchHistory(options) {
-  const eligibility = getConversationBranchEligibility(options.messages, options.targetMessageId, options.accessAllowed);
-  if (!eligibility.eligible) throw new ConversationBranchHistoryError(eligibility.reason);
-  if (!options.sourceConversationId || !options.childConversationId || options.sourceConversationId === options.childConversationId) {
-    throw new ConversationBranchHistoryError("invalid-id");
-  }
-  const prefix = options.messages.slice(0, eligibility.targetIndex + 1);
-  const messageIdMap = /* @__PURE__ */ new Map();
-  const sourceIndexes = /* @__PURE__ */ new Map();
-  const usedIds = new Set(options.messages.flatMap((message) => [message.id, ...message.loopId ? [message.loopId] : []]));
-  usedIds.add(options.sourceConversationId);
-  usedIds.add(options.childConversationId);
-  function reserveStepIds(steps) {
-    for (const step of steps) {
-      usedIds.add(step.id);
-      for (const block of step.detailBlocks ?? []) usedIds.add(block.id);
-      reserveStepIds(step.childSteps ?? []);
-    }
-  }
-  for (const message of prefix) reserveStepIds(message.executionSteps ?? []);
-  function newId(kind, markerPrefix = "") {
-    const supplied = options.createId(kind);
-    const id = markerPrefix + supplied;
-    if (!supplied || usedIds.has(supplied) || usedIds.has(id)) throw new ConversationBranchHistoryError("invalid-id");
-    usedIds.add(supplied);
-    usedIds.add(id);
-    return id;
-  }
-  prefix.forEach((message, index) => {
-    if (!message.id || sourceIndexes.has(message.id)) throw new ConversationBranchHistoryError("invalid-history");
-    sourceIndexes.set(message.id, index);
-    const markerPrefix = MARKER_PREFIXES.find((value) => message.id.startsWith(value));
-    messageIdMap.set(message.id, newId("message", markerPrefix));
-  });
-  function mappedMessage(id) {
-    const mapped = messageIdMap.get(id);
-    if (!mapped) throw new ConversationBranchHistoryError("invalid-history");
-    return mapped;
-  }
-  const stepIds = /* @__PURE__ */ new Map();
-  const detailIds = /* @__PURE__ */ new Map();
-  function mappedLocalId(id, kind, map2) {
-    if (!id) throw new ConversationBranchHistoryError("invalid-history");
-    const previous = map2.get(id);
-    if (previous) return previous;
-    const mapped = newId(kind);
-    map2.set(id, mapped);
-    return mapped;
-  }
-  function remapSteps(steps) {
-    for (const step of steps) {
-      step.id = mappedLocalId(step.id, "step", stepIds);
-      for (const block of step.detailBlocks ?? []) block.id = mappedLocalId(block.id, "detail", detailIds);
-      remapSteps(step.childSteps ?? []);
-    }
-  }
-  let loops = /* @__PURE__ */ new Map();
-  let turnLoopId;
-  const mediaIds = /* @__PURE__ */ new Map();
-  function mappedMediaId(id) {
-    const existing = mediaIds.get(id);
-    if (existing) return existing;
-    const mapped = newId("message");
-    mediaIds.set(id, mapped);
-    return mapped;
-  }
-  const messages = prefix.map((original, index) => {
-    const message = structuredClone(original);
-    message.id = mappedMessage(original.id);
-    message.inheritedFromBranch = true;
-    if (message.imageEditRequest) {
-      const request = message.imageEditRequest;
-      request.id = mappedMediaId(request.id);
-      request.conversationId = options.childConversationId;
-      request.messageId = message.id;
-      request.sourceArtifactId = mappedMediaId(request.sourceArtifactId);
-      if (request.retryOf) request.retryOf = mappedMediaId(request.retryOf);
-    }
-    for (const artifact of message.mediaArtifacts ?? []) {
-      artifact.id = mappedMediaId(artifact.id);
-      artifact.conversationId = options.childConversationId;
-      artifact.messageId = message.id;
-      artifact.groupId = mappedMediaId(artifact.groupId);
-      if (artifact.parentArtifactId) artifact.parentArtifactId = mappedMediaId(artifact.parentArtifactId);
-      if (artifact.editRequestId) artifact.editRequestId = mappedMediaId(artifact.editRequestId);
-    }
-    message.isStreaming = false;
-    delete message.runId;
-    delete message.clientMessageId;
-    if (ACTIVE_RUN_STATES.has(message.runState)) message.runState = "interrupted";
-    if (startsTurn(original)) {
-      loops = /* @__PURE__ */ new Map();
-      turnLoopId = newId("loop");
-      if (original.loopId) loops.set(original.loopId, turnLoopId);
-    }
-    if (original.loopId) {
-      let loopId = loops.get(original.loopId);
-      if (!loopId) {
-        loopId = newId("loop");
-        loops.set(original.loopId, loopId);
-      }
-      message.loopId = loopId;
-    } else if (turnLoopId && message.role !== "system" && !message.introduction) {
-      message.loopId = turnLoopId;
-    }
-    const boundary = message.compactBoundary;
-    if (boundary) {
-      if (!original.id.startsWith("compact-boundary-")) throw new ConversationBranchHistoryError("invalid-history");
-      if (boundary.status !== "failed") {
-        const from = sourceIndexes.get(boundary.summarizedFromId);
-        const to = sourceIndexes.get(boundary.summarizedToId);
-        if (from === void 0 || to === void 0 || from > to || to >= index) {
-          throw new ConversationBranchHistoryError("invalid-history");
-        }
-        for (const keptId of boundary.keptUserMessageIds ?? []) {
-          const keptIndex = sourceIndexes.get(keptId);
-          if (keptIndex === void 0 || keptIndex > to || prefix[keptIndex].role !== "user" || prefix[keptIndex].isSystem) {
-            throw new ConversationBranchHistoryError("invalid-history");
-          }
-        }
-        if (boundary.cutUserMessage && !boundary.keptUserMessageIds?.includes(boundary.cutUserMessage.id)) {
-          throw new ConversationBranchHistoryError("invalid-history");
-        }
-      }
-      boundary.summarizedFromId = boundary.status === "failed" && boundary.summarizedFromId === "" ? "" : mappedMessage(boundary.summarizedFromId);
-      boundary.summarizedToId = boundary.status === "failed" && boundary.summarizedToId === "" ? "" : mappedMessage(boundary.summarizedToId);
-      if (boundary.keptUserMessageIds) boundary.keptUserMessageIds = boundary.keptUserMessageIds.map(mappedMessage);
-      if (boundary.cutUserMessage) boundary.cutUserMessage.id = mappedMessage(boundary.cutUserMessage.id);
-    }
-    const unknownCalls = new Set((message.toolCalls ?? []).filter((tool) => needsToolOutcome(tool.result, tool.resultContent, tool.isExecuting)).map((tool) => tool.id));
-    for (const tool of message.toolCalls ?? []) {
-      tool.isExecuting = false;
-      if (unknownCalls.has(tool.id)) {
-        tool.result = withUnknownToolOutcome(tool.result);
-        tool.isError = true;
-      }
-      if (tool.sandboxRecoveryAction === "pending" || tool.sandboxRecoveryAction === "enqueued" || tool.sandboxRecoveryAction === "started") {
-        tool.sandboxRecoveryAction = "stopped";
-      }
-      if (tool.batchTerminalSummary) {
-        const batch = tool.batchTerminalSummary.batch;
-        if (batch.conversationId !== options.sourceConversationId) throw new ConversationBranchHistoryError("invalid-history");
-        batch.conversationId = options.childConversationId;
-        batch.assistantMessageId = batch.assistantMessageId ? mappedMessage(batch.assistantMessageId) : message.id;
-      }
-    }
-    for (const tool of message.toolCallsForContext ?? []) {
-      if (needsToolOutcome(tool.result, tool.resultContent) || tool.id !== void 0 && unknownCalls.has(tool.id)) {
-        tool.result = withUnknownToolOutcome(tool.result);
-        tool.isError = true;
-      } else if (tool.id !== void 0) {
-        const display = message.toolCalls?.find((candidate) => candidate.id === tool.id);
-        if (display?.isError) tool.isError = true;
-      }
-    }
-    const mappedInputs = /* @__PURE__ */ new Set();
-    for (const tool of [...message.toolCalls ?? [], ...message.toolCallsForContext ?? []]) {
-      if (tool.name === "edit_image" && typeof tool.input.request_id === "string" && !mappedInputs.has(tool.input)) {
-        mappedInputs.add(tool.input);
-        tool.input.request_id = mappedMediaId(tool.input.request_id);
-      }
-    }
-    remapSteps(message.executionSteps ?? []);
-    return message;
-  });
-  return {
-    messages,
-    messageIdMap,
-    branchOrigin: {
-      version: 1,
-      sourceConversationId: options.sourceConversationId,
-      sourceMessageId: options.targetMessageId,
-      sourceTitle: options.sourceTitle,
-      inheritedThroughMessageId: mappedMessage(options.targetMessageId)
-    }
-  };
-}
-
-// src/core/session/toolResultFileReference.ts
-var SPILL_NOTE_ENDING = "Read the part you need with read_file using offset and limit, or search it with search_files.]";
-var SPILL_NOTE = /^\[The full output(?: \((\d+) characters\))? is saved at (.+)\. Read the part you need with read_file using offset and limit, or search it with search_files\.\]$/;
-var MISSING_NOTE = "[The full output file is unavailable; only the saved preview remains.]";
-function readToolResultFileReference(result, conversationId) {
-  const line = result.slice(result.lastIndexOf("\n") + 1);
-  const match = SPILL_NOTE.exec(line);
-  if (match) {
-    const normalized = match[2].replace(/\\/g, "/");
-    const prefix = `/conversations/${conversationId}/results/`;
-    const boundary = normalized.lastIndexOf(prefix);
-    if (boundary < 0) return void 0;
-    const filename = normalized.slice(boundary + prefix.length);
-    if (!/^[A-Za-z0-9_-]+\.txt$/.test(filename)) return void 0;
-    return { relPath: `results/${filename}` };
-  }
-  if (result.startsWith("[session-memory:")) {
-    const end = result.indexOf("]");
-    const id = result.slice("[session-memory:".length, end);
-    if (end > 0 && /^[A-Za-z0-9_-]+$/.test(id)) return { relPath: `results/${id}.txt`, legacy: true };
-  }
-  return void 0;
-}
-function rewriteToolResultFileNote(result, childPath, missing) {
-  const replacement = missing ? MISSING_NOTE : `[The full output is saved at ${childPath}. ${SPILL_NOTE_ENDING}`;
-  if (result.startsWith("[session-memory:")) {
-    const end = result.indexOf("]");
-    return `${result.slice(end + 1).trimStart()}
-
-${replacement}`;
-  }
-  const start = result.lastIndexOf("\n") + 1;
-  const line = result.slice(start);
-  if (SPILL_NOTE.test(line) || line === MISSING_NOTE) {
-    return result.slice(0, start) + replacement;
-  }
-  return `${result}
-
-${replacement}`;
-}
-
-// src/core/session/conversationBranchFiles.ts
-function assertBranchRelativePath(value) {
-  if (typeof value !== "string" || !value || value.length > 4096 || value.includes("\\") || value.startsWith("/") || value.includes(":") || [...value].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127) || value.split("/").some((part) => !part || part === "." || part === ".." || /[. ]$/.test(part) || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(part))) {
-    throw new Error("Invalid branch file reference");
-  }
-}
-function buildConversationBranchFilePlan(options) {
-  const messages = structuredClone(options.messages);
-  const files = [];
-  const bySource = /* @__PURE__ */ new Map();
-  const manifest = { version: 1, entries: /* @__PURE__ */ Object.create(null) };
-  const sourceDir = options.sourceDirectory.replace(/\\/g, "/").replace(/\/$/, "");
-  const childDir = options.childDirectory.replace(/\\/g, "/").replace(/\/$/, "");
-  const toolIds = new Set(messages.flatMap((message) => [...message.toolCalls ?? [], ...message.toolCallsForContext ?? []].map((call) => call.id)));
-  const selected = options.entries.filter((entry) => entry.source === "user-upload" ? options.messageIdMap.has(entry.refId) : toolIds.has(entry.refId) || options.messageIdMap.has(entry.refId));
-  const latestByPath = new Map(options.entries.filter((entry) => entry.snapshotRelPath).map((entry) => [entry.snapshotRelPath, entry]));
-  const entryFiles = /* @__PURE__ */ new Map();
-  const mappedCalls = /* @__PURE__ */ new WeakSet();
-  const mappedImages = /* @__PURE__ */ new WeakSet();
-  function copy(sourceRelPath, sourceArea = "conversation", inline, missing = false) {
-    assertBranchRelativePath(sourceRelPath);
-    const validMedia = /^media\/(?:captures\/[a-f0-9]{64}\/[a-f0-9-]{36}\.png|results\/[a-f0-9]{64}\/[a-f0-9]{64}\/image\.png)$/.test(sourceRelPath);
-    if (sourceArea === "media" ? !validMedia : !sourceRelPath.startsWith("outputs/") && !/^results\/[A-Za-z0-9_-]+\.txt$/.test(sourceRelPath)) {
-      throw new Error("Unsupported branch file reference");
-    }
-    const key = `${sourceArea}:${sourceRelPath}:${missing}`;
-    const previous = bySource.get(key);
-    if (previous) {
-      if (inline && previous.inline && inline.data !== previous.inline.data) throw new Error("Conflicting branch attachment bytes");
-      if (inline) previous.inline = inline;
-      return previous;
-    }
-    const number4 = files.length + 1;
-    const targetRelPath = sourceRelPath.startsWith("results/") ? `results/branch-${number4}.txt` : `outputs/inherited/${number4}/${sourceRelPath.split("/").at(-1)}`;
-    const file2 = { sourceArea, sourceRelPath, targetRelPath, ...inline ? { inline } : {}, ...missing ? { missing: true } : {} };
-    bySource.set(key, file2);
-    files.push(file2);
-    return file2;
-  }
-  for (const entry of selected) {
-    if (typeof entry.refId !== "string" || typeof entry.basename !== "string" || !Number.isFinite(entry.size) || entry.size < 0) {
-      throw new Error("Invalid branch attachment metadata");
-    }
-    const latest = latestByPath.get(entry.snapshotRelPath);
-    const missing = !!entry.missing || !!(latest && latest !== entry && (latest.refId !== entry.refId || latest.captureId !== entry.captureId));
-    const file2 = entry.snapshotRelPath ? copy(`outputs/${entry.snapshotRelPath}`, "conversation", void 0, missing) : void 0;
-    if (file2) entryFiles.set(entry, file2);
-    const copied = {
-      ...entry,
-      refId: options.messageIdMap.get(entry.refId) ?? entry.refId,
-      snapshotRelPath: file2?.targetRelPath.slice("outputs/".length) ?? "",
-      inheritedFromBranch: true,
-      ...entry.originalPath.replace(/\\/g, "/").startsWith(`${sourceDir}/outputs/`) ? { inheritedManagedPath: true } : {}
-    };
-    const existing = manifest.entries[copied.originalPath];
-    if (existing && existing.snapshotRelPath !== copied.snapshotRelPath) {
-      const key = `branch-copy://${options.childConversationId}/${Object.keys(manifest.entries).length}`;
-      manifest.entries[key] = { ...existing, originalPath: key };
-    }
-    manifest.entries[copied.originalPath] = copied;
-  }
-  function mapResult(call) {
-    if (mappedCalls.has(call)) return;
-    mappedCalls.add(call);
-    const reference = call.fullResultRef ?? (call.result ? readToolResultFileReference(call.result, options.sourceConversationId) : void 0);
-    if (reference) {
-      if (!/^results\/[A-Za-z0-9_-]+\.txt$/.test(reference.relPath)) throw new Error("Invalid full tool result reference");
-      const file2 = copy(reference.relPath, reference.legacy ? "legacy" : "conversation", void 0, reference.missing);
-      call.fullResultRef = { relPath: file2.targetRelPath, ...reference.missing ? { missing: true } : {} };
-      if (call.result !== void 0) call.result = rewriteToolResultFileNote(call.result, `${childDir}/${file2.targetRelPath}`, !!reference.missing);
-    }
-    for (const [blockIndex, block] of (call.resultContent ?? []).entries()) {
-      if (block.type === "image" && (block.outputRef || block.source.data)) {
-        if (mappedImages.has(block)) continue;
-        mappedImages.add(block);
-        const sourceRelPath = block.outputRef?.relPath ?? `images/inline-${encodeURIComponent(call.id ?? `context-${files.length + 1}`)}-${blockIndex}.image`;
-        const latest = latestByPath.get(sourceRelPath);
-        const independent = latest?.inheritedFromBranch && latest.refKind === "branch-attachment" && latest.refId === "";
-        const superseded = !block.source.data && !!latest && (!!latest.missing || !independent && latest.refId !== call.id);
-        const file2 = copy(`outputs/${sourceRelPath}`, block.outputRef ? "conversation" : "inline", block.source.data ? { data: block.source.data, mediaType: block.source.media_type } : void 0, superseded);
-        block.outputRef = { ...block.outputRef, relPath: file2.targetRelPath.slice("outputs/".length) };
-      }
-    }
-  }
-  function mapSteps(steps) {
-    for (const step of steps) {
-      for (const block of step.detailBlocks ?? []) {
-        if (!block.content) continue;
-        const reference = readToolResultFileReference(block.content, options.sourceConversationId);
-        if (reference) {
-          const file2 = copy(reference.relPath, reference.legacy ? "legacy" : "conversation");
-          block.content = rewriteToolResultFileNote(block.content, `${childDir}/${file2.targetRelPath}`, false);
-        }
-      }
-      mapSteps(step.childSteps ?? []);
-    }
-  }
-  function mapMedia(reference) {
-    const normalized = reference.originalPath.replace(/\\/g, "/");
-    const owned = normalized.startsWith(`${sourceDir}/outputs/`) ? normalized.slice(sourceDir.length + 1) : void 0;
-    const source = options.mediaSources?.find((item) => item.reference.originalPath === reference.originalPath && item.reference.captureId === reference.captureId && item.reference.contentDigest === reference.contentDigest);
-    if (!owned && !source) throw new Error("Media source is unavailable for branching");
-    const entry = !source && owned ? latestByPath.get(owned.slice("outputs/".length)) : void 0;
-    const file2 = copy(source?.sourceRelPath ?? owned, source ? "media" : "conversation", void 0, !!entry?.missing);
-    if (file2.contentDigest && file2.contentDigest !== reference.contentDigest) throw new Error("Conflicting branch media digest");
-    file2.contentDigest = reference.contentDigest;
-    reference.originalPath = `${childDir}/${file2.targetRelPath}`;
-  }
-  for (const message of messages) {
-    for (const attachment of message.imageEditRequest?.attachmentRefs ?? []) mapMedia(attachment.fileRef);
-    for (const artifact of message.mediaArtifacts ?? []) mapMedia(artifact.fileRef);
-    if (Array.isArray(message.content)) {
-      for (const block of message.content) {
-        if (block.type === "document" && block.originConversationId) block.originConversationId = options.childConversationId;
-        if (block.type !== "image") continue;
-        if (mappedImages.has(block)) continue;
-        mappedImages.add(block);
-        const normalized = block.filePath?.replace(/\\/g, "/");
-        const owned = normalized?.startsWith(`${sourceDir}/outputs/`) ? normalized.slice(sourceDir.length + 1) : void 0;
-        const upload = selected.filter((entry) => entry.source === "user-upload" && options.messageIdMap.get(entry.refId) === message.id && entry.originalPath.replace(/\\/g, "/") === normalized).at(-1);
-        const relative = owned ?? (upload?.snapshotRelPath ? `outputs/${upload.snapshotRelPath}` : void 0);
-        const prior = upload ? entryFiles.get(upload) : void 0;
-        const ownedEntry = owned ? latestByPath.get(owned.slice("outputs/".length)) : void 0;
-        const missing = !block.source.data && (!relative || !!prior?.missing || !!ownedEntry?.missing || ownedEntry?.source === "user-upload" && options.messageIdMap.get(ownedEntry.refId) !== message.id);
-        const file2 = prior && !block.source.data && !owned ? prior : copy(relative ?? `outputs/images/${message.id}-${files.length + 1}.image`, relative ? "conversation" : "inline", block.source.data ? { data: block.source.data, mediaType: block.source.media_type } : void 0, missing);
-        block.filePath = `${childDir}/${file2.targetRelPath}`;
-      }
-    }
-    for (const call of message.toolCalls ?? []) mapResult(call);
-    for (const call of message.toolCallsForContext ?? []) mapResult(call);
-    mapSteps(message.executionSteps ?? []);
-  }
-  for (const file2 of files) {
-    if (!file2.targetRelPath.startsWith("outputs/")) continue;
-    const relative = file2.targetRelPath.slice("outputs/".length);
-    if (Object.values(manifest.entries).some((entry) => entry.snapshotRelPath === relative)) continue;
-    const originalPath = `${childDir}/${file2.targetRelPath}`;
-    manifest.entries[originalPath] = {
-      originalPath,
-      basename: file2.sourceRelPath.split("/").at(-1),
-      snapshotRelPath: relative,
-      size: 0,
-      originalMtime: 0,
-      snapshottedAt: 0,
-      source: "tool-output",
-      refId: "",
-      refKind: "branch-attachment",
-      inheritedFromBranch: true
-    };
-  }
-  return { messages, manifest, files };
-}
-function markBranchFilesMissing(plan, childDirectory, missing) {
-  const childDir = childDirectory.replace(/\\/g, "/").replace(/\/$/, "");
-  const childId = childDir.slice(childDir.lastIndexOf("/") + 1);
-  for (const entry of Object.values(plan.manifest.entries)) {
-    if (missing.has(`outputs/${entry.snapshotRelPath}`)) entry.missing = true;
-  }
-  function markResult(call) {
-    if (call.fullResultRef && missing.has(call.fullResultRef.relPath)) {
-      call.fullResultRef.missing = true;
-      if (call.result !== void 0) call.result = rewriteToolResultFileNote(call.result, `${childDir}/${call.fullResultRef.relPath}`, true);
-    }
-  }
-  function markSteps(steps) {
-    for (const step of steps) {
-      for (const block of step.detailBlocks ?? []) {
-        if (!block.content) continue;
-        const reference = readToolResultFileReference(block.content, childId);
-        if (reference && missing.has(reference.relPath)) block.content = rewriteToolResultFileNote(block.content, "", true);
-      }
-      markSteps(step.childSteps ?? []);
-    }
-  }
-  for (const message of plan.messages) {
-    for (const call of message.toolCalls ?? []) markResult(call);
-    for (const call of message.toolCallsForContext ?? []) markResult(call);
-    markSteps(message.executionSteps ?? []);
-  }
-}
-
-// src/core/session/outputManifest.ts
-function isLogRecord(value) {
-  if (typeof value !== "object" || value === null) return false;
-  const record2 = value;
-  if (record2.op === "remove") {
-    return typeof record2.originalPath === "string" && typeof record2.snapshottedAt === "number";
-  }
-  if (record2.op !== "set" || typeof record2.entry !== "object" || record2.entry === null) return false;
-  const entry = record2.entry;
-  return typeof entry.originalPath === "string" && typeof entry.snapshotRelPath === "string" && typeof entry.snapshottedAt === "number";
-}
-function applyOutputManifestRecord(entries, record2) {
-  if (record2.op === "set") {
-    entries[record2.entry.originalPath] = record2.entry;
-    return;
-  }
-  if (entries[record2.originalPath]?.snapshottedAt === record2.snapshottedAt && (record2.captureId === void 0 || entries[record2.originalPath]?.captureId === record2.captureId)) {
-    delete entries[record2.originalPath];
-  }
-}
-function readOutputManifestRecords(text, onInvalid) {
-  const records = [];
-  for (const line of text.split("\n")) {
-    if (line.trim() === "") continue;
-    let record2;
-    if (onInvalid) {
-      try {
-        record2 = JSON.parse(line);
-      } catch (error62) {
-        onInvalid(error62 instanceof Error ? error62.name : "unknown");
-        continue;
-      }
-    } else {
-      record2 = JSON.parse(line);
-    }
-    if (!isLogRecord(record2)) {
-      if (!onInvalid) throw new Error("Unreadable output manifest record");
-      onInvalid("not-a-record");
-      continue;
-    }
-    records.push(record2);
-  }
-  return records;
-}
-
-// src/core/session/conversationPaths.ts
-var CONVERSATION_ID_MAX_LENGTH = 128;
-var ID_CHARSET = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-var WINDOWS_DEVICE_STEM = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
-var INDEX_FILENAME = "index.json";
-var SNAPSHOT_SWEEP_MARKER_FILENAME = ".snapshot-sweep-version";
-var ROOT_RESERVED_NAMES = /* @__PURE__ */ new Set([INDEX_FILENAME, SNAPSHOT_SWEEP_MARKER_FILENAME]);
-function conversationIdRejection(value) {
-  if (typeof value !== "string") return "not_a_string";
-  if (value.length === 0) return "empty";
-  if (value.length > CONVERSATION_ID_MAX_LENGTH) return "too_long";
-  if (!ID_CHARSET.test(value)) return "charset";
-  if (value.includes("..")) return "dot_dot";
-  if (value.endsWith(".")) return "trailing_dot";
-  if (WINDOWS_DEVICE_STEM.test(value.split(".")[0])) return "reserved_device_name";
-  if (ROOT_RESERVED_NAMES.has(value.toLowerCase())) return "reserved_sibling_name";
-  return null;
-}
-var ConversationIdError = class extends Error {
-  code = "conversation_id_invalid";
-  reason;
-  constructor(reason) {
-    super(`Conversation id is not valid (${reason})`);
-    this.name = "ConversationIdError";
-    this.reason = reason;
-  }
-};
-function assertConversationId(value) {
-  const reason = conversationIdRejection(value);
-  if (reason !== null) throw new ConversationIdError(reason);
-}
-
-// src/core/files/fileChangeBudget.ts
-var MAX_FILE_CHANGE_BYTES = 64 * 1024;
-var encoder = new TextEncoder();
-function fileChangeWithoutHunks(change) {
-  const { hunks, ...rest } = change;
-  return hunks === void 0 ? rest : { ...rest, cut: true };
-}
-
-// src/core/session/durableToolResultContent.ts
-var DURABLE_TOOL_RESULT_MAX_BYTES_PER_LIST = 8 * 1024 * 1024;
-var DURABLE_TOOL_RESULT_MAX_IMAGES_PER_LIST = 8;
-var DURABLE_TOOL_RESULT_MAX_BLOCKS_PER_LIST = 64;
-var DURABLE_TOOL_RESULT_MAX_BYTES_PER_BLOCK = 6 * 1024 * 1024;
-var DURABLE_TOOL_RESULT_MAX_RESULT_BYTES = 256 * 1024;
-var DURABLE_TOOL_RESULT_MAX_INPUT_BYTES = 512 * 1024;
-var DEFAULT_LIMITS = {
-  maxBytes: DURABLE_TOOL_RESULT_MAX_BYTES_PER_LIST,
-  maxImages: DURABLE_TOOL_RESULT_MAX_IMAGES_PER_LIST,
-  maxBlocks: DURABLE_TOOL_RESULT_MAX_BLOCKS_PER_LIST,
-  maxBlockBytes: DURABLE_TOOL_RESULT_MAX_BYTES_PER_BLOCK,
-  maxResultBytes: DURABLE_TOOL_RESULT_MAX_RESULT_BYTES,
-  maxInputBytes: DURABLE_TOOL_RESULT_MAX_INPUT_BYTES
-};
-var textEncoder = new TextEncoder();
-var DURABLE_RESULT_OMITTED_NOTE = "[Rich tool result omitted from durable history to stay within the storage budget]";
-var TRUNCATED_INPUT = Object.freeze({ _durableTruncated: true });
-var JSON_ARRAY_ENVELOPE_BYTES = 2;
-function resolveLimits(limits) {
-  return {
-    maxBytes: Math.max(0, Math.floor(limits.maxBytes)),
-    maxImages: Math.max(0, Math.floor(limits.maxImages)),
-    maxBlocks: Math.max(0, Math.floor(limits.maxBlocks ?? DEFAULT_LIMITS.maxBlocks)),
-    maxBlockBytes: Math.max(0, Math.floor(limits.maxBlockBytes ?? DEFAULT_LIMITS.maxBlockBytes)),
-    maxResultBytes: Math.max(0, Math.floor(limits.maxResultBytes ?? DEFAULT_LIMITS.maxResultBytes)),
-    maxInputBytes: Math.max(0, Math.floor(limits.maxInputBytes ?? DEFAULT_LIMITS.maxInputBytes))
-  };
-}
-function utf8ByteLength(text) {
-  return textEncoder.encode(text).byteLength;
-}
-function jsonUtf8ByteLength(value) {
-  try {
-    const serialized = JSON.stringify(value);
-    return serialized === void 0 ? 0 : utf8ByteLength(serialized);
-  } catch {
-    return Number.POSITIVE_INFINITY;
-  }
-}
-function jsonValueFits(value, maxBytes) {
-  if (maxBytes <= 0) return false;
-  const overBudget = /* @__PURE__ */ Symbol("over-budget");
-  let lowerBound = 0;
-  try {
-    const serialized = JSON.stringify(value, (key, current) => {
-      if (key.length > maxBytes) throw overBudget;
-      lowerBound += key.length + 3;
-      if (typeof current === "string") {
-        if (current.length > maxBytes) throw overBudget;
-        lowerBound += current.length + 2;
-      } else if (current === null || typeof current !== "object") {
-        lowerBound += String(current).length;
-      } else {
-        lowerBound += 1;
-      }
-      if (lowerBound > maxBytes) throw overBudget;
-      return current;
-    });
-    return serialized !== void 0 && utf8ByteLength(serialized) <= maxBytes;
-  } catch {
-    return false;
-  }
-}
-function fitJsonString(text, maxSerializedBytes) {
-  if (maxSerializedBytes <= 2) return "";
-  let low = 0;
-  let high = Math.min(text.length, maxSerializedBytes);
-  let best = "";
-  while (low <= high) {
-    const midpoint = Math.floor((low + high) / 2);
-    const prefix = text.slice(0, midpoint);
-    if (jsonUtf8ByteLength(prefix) <= maxSerializedBytes) {
-      best = prefix;
-      low = midpoint + 1;
-    } else {
-      high = midpoint - 1;
-    }
-  }
-  return best;
-}
-function boundedOptionalIdentifier(value) {
-  if (typeof value !== "string") return void 0;
-  return value;
-}
-function boundedToolName(value) {
-  return boundedOptionalIdentifier(value) || "unknown_tool";
-}
-function isRecord(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-function boundedInput(value, maxBytes) {
-  if (!isRecord(value) || !jsonValueFits(value, maxBytes)) return TRUNCATED_INPUT;
-  return value;
-}
-function isBase64Like(value) {
-  if (value.length === 0) return false;
-  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(value)) return false;
-  const unpaddedLength = value.replace(/=+$/, "").length;
-  return unpaddedLength % 4 !== 1;
-}
-function isImageMediaType(value) {
-  return value.length <= 255 && /^image\/[A-Za-z0-9][A-Za-z0-9.+-]*$/.test(value);
-}
-function isOutputReference(value) {
-  return isRecord(value) && typeof value.relPath === "string" && value.relPath.length > 0 && value.relPath.length <= 4096 && (value.basename === void 0 || typeof value.basename === "string" && value.basename.length <= 4096) && (value.sizeBytes === void 0 || typeof value.sizeBytes === "number" && Number.isSafeInteger(value.sizeBytes) && value.sizeBytes >= 0);
-}
-function fitTextBlock(text, maxBytes) {
-  const emptyBlock = { type: "text", text: "" };
-  if (jsonUtf8ByteLength(emptyBlock) > maxBytes) return void 0;
-  let low = 0;
-  let high = Math.min(text.length, maxBytes);
-  let best = "";
-  while (low <= high) {
-    const midpoint = Math.floor((low + high) / 2);
-    const prefix = text.slice(0, midpoint);
-    const candidate = { type: "text", text: prefix };
-    if (jsonUtf8ByteLength(candidate) <= maxBytes) {
-      best = prefix;
-      low = midpoint + 1;
-    } else {
-      high = midpoint - 1;
-    }
-  }
-  return best.length > 0 ? { type: "text", text: best } : void 0;
-}
-function retainContent(rawContent, availableBytes, availableImages, availableBlocks, maxBlockBytes) {
-  if (rawContent === void 0) {
-    return { content: void 0, omitted: false, bytes: 0, images: 0, blocks: 0 };
-  }
-  if (!Array.isArray(rawContent)) {
-    return { content: void 0, omitted: true, bytes: 0, images: 0, blocks: 0 };
-  }
-  if (rawContent.length === 0) {
-    return { content: rawContent, omitted: false, bytes: jsonUtf8ByteLength(rawContent), images: 0, blocks: 0 };
-  }
-  const retained = [];
-  const scanLimit = Math.min(rawContent.length, Math.max(0, availableBlocks));
-  let omitted = rawContent.length > scanLimit;
-  let images = 0;
-  let retainedJsonBytes = 2;
-  for (let index = 0; index < scanLimit; index++) {
-    const commaBytes = retained.length > 0 ? 1 : 0;
-    const availableForBlock = Math.max(0, availableBytes - retainedJsonBytes - commaBytes);
-    if (availableForBlock === 0) {
-      omitted = true;
-      break;
-    }
-    const rawBlock = rawContent[index];
-    if (!isRecord(rawBlock) || typeof rawBlock.type !== "string") {
-      omitted = true;
-      continue;
-    }
-    let candidate;
-    if (rawBlock.type === "text") {
-      if (typeof rawBlock.text !== "string" || rawBlock.text.length === 0) {
-        omitted = true;
-        continue;
-      }
-      candidate = fitTextBlock(rawBlock.text, Math.min(maxBlockBytes, availableForBlock));
-      if (!candidate || candidate.text !== rawBlock.text) omitted = true;
-      else if (Object.keys(rawBlock).length === 2) candidate = rawBlock;
-    } else if (rawBlock.type === "image") {
-      const source = rawBlock.source;
-      const reference = isOutputReference(rawBlock.outputRef) ? rawBlock.outputRef : void 0;
-      if (!isRecord(source) || source.type !== "base64" || typeof source.media_type !== "string" || !isImageMediaType(source.media_type) || typeof source.data !== "string" || source.data.length > maxBlockBytes || rawBlock.outputRef !== void 0 && !reference || (source.data === "" ? !reference : !isBase64Like(source.data))) {
-        omitted = true;
-        continue;
-      }
-      candidate = {
-        type: "image",
-        source: {
-          type: "base64",
-          media_type: source.media_type,
-          data: source.data
-        },
-        ...reference ? { outputRef: {
-          relPath: reference.relPath,
-          ...reference.basename !== void 0 ? { basename: reference.basename } : {},
-          ...reference.sizeBytes !== void 0 ? { sizeBytes: reference.sizeBytes } : {}
-        } } : {}
-      };
-      if (Object.keys(rawBlock).length === 2 && Object.keys(source).length === 3) {
-        candidate = rawBlock;
-      }
-      if (images >= availableImages || jsonUtf8ByteLength(candidate) > maxBlockBytes) {
-        omitted = true;
-        continue;
-      }
-    } else {
-      omitted = true;
-      continue;
-    }
-    if (!candidate) {
-      omitted = true;
-      continue;
-    }
-    const candidateBytes = jsonUtf8ByteLength(candidate);
-    if (candidateBytes > availableForBlock) {
-      omitted = true;
-      continue;
-    }
-    retained.push(candidate);
-    retainedJsonBytes += candidateBytes + commaBytes;
-    if (candidate.type === "image") images++;
-  }
-  const bytes = retained.length > 0 ? retainedJsonBytes : 0;
-  const unchanged = !omitted && retained.length === rawContent.length && retained.every((block, index) => block === rawContent[index]);
-  return {
-    content: retained.length > 0 ? unchanged ? rawContent : retained : void 0,
-    omitted,
-    bytes,
-    images,
-    blocks: retained.length
-  };
-}
-function resultWithOmissionNote(source, maxBytes) {
-  if (source.includes(DURABLE_RESULT_OMITTED_NOTE) && jsonUtf8ByteLength(source) <= maxBytes) return source;
-  const separator = source.length > 0 ? "\n\n" : "";
-  const suffix = `${separator}${DURABLE_RESULT_OMITTED_NOTE}`;
-  if (jsonUtf8ByteLength(suffix) > maxBytes) return fitJsonString(DURABLE_RESULT_OMITTED_NOTE, maxBytes);
-  let low = 0;
-  let high = Math.min(source.length, maxBytes);
-  let best = suffix;
-  while (low <= high) {
-    const midpoint = Math.floor((low + high) / 2);
-    const candidate = `${source.slice(0, midpoint)}${suffix}`;
-    if (jsonUtf8ByteLength(candidate) <= maxBytes) {
-      best = candidate;
-      low = midpoint + 1;
-    } else {
-      high = midpoint - 1;
-    }
-  }
-  return best;
-}
-function boundResult(rawResult, omitted, maxBytes) {
-  const source = typeof rawResult === "string" ? rawResult : "";
-  const valid = rawResult === void 0 || typeof rawResult === "string";
-  const fits = source.length <= maxBytes && jsonUtf8ByteLength(source) <= maxBytes;
-  const mustNote = omitted || !valid || !fits;
-  if (!mustNote) return { result: rawResult, omitted: false };
-  return {
-    result: resultWithOmissionNote(source, maxBytes),
-    omitted: true
-  };
-}
-function withDurableResult(toolCall, result, resultContent) {
-  const next = { ...toolCall };
-  if (result === void 0) delete next.result;
-  else next.result = result;
-  if (resultContent === void 0) delete next.resultContent;
-  else next.resultContent = resultContent;
-  return next;
-}
-function essentialToolCall(toolCall) {
-  const result = {
-    name: boundedToolName(toolCall.name),
-    input: toolCall.input
-  };
-  const id = boundedOptionalIdentifier(toolCall.id);
-  if (id !== void 0) result.id = id;
-  if (toolCall.result !== void 0) result.result = toolCall.result;
-  if (toolCall.resultContent !== void 0) result.resultContent = toolCall.resultContent;
-  if (toolCall.isExecuting !== void 0) result.isExecuting = toolCall.isExecuting;
-  if (toolCall.isError !== void 0) result.isError = toolCall.isError;
-  if (toolCall.startTime !== void 0) result.startTime = toolCall.startTime;
-  if (toolCall.endTime !== void 0) result.endTime = toolCall.endTime;
-  if (toolCall.hidden !== void 0) result.hidden = toolCall.hidden;
-  if (toolCall.hideScreenshot !== void 0) result.hideScreenshot = toolCall.hideScreenshot;
-  if (toolCall.fromSubagent !== void 0) result.fromSubagent = toolCall.fromSubagent;
-  if (toolCall.subagentStopReason !== void 0) result.subagentStopReason = toolCall.subagentStopReason;
-  if (toolCall.batchTerminalSummary !== void 0) result.batchTerminalSummary = toolCall.batchTerminalSummary;
-  if (toolCall.fileChange !== void 0) result.fileChange = fileChangeWithoutHunks(toolCall.fileChange);
-  if (toolCall.backgroundCommand !== void 0) result.backgroundCommand = toolCall.backgroundCommand;
-  if (toolCall.commandOutcome !== void 0) result.commandOutcome = toolCall.commandOutcome;
-  if (toolCall.fileReadOutcome !== void 0) result.fileReadOutcome = toolCall.fileReadOutcome;
-  if (toolCall.httpFetchOutcome !== void 0) result.httpFetchOutcome = toolCall.httpFetchOutcome;
-  return result;
-}
-function countImages(content) {
-  return content?.reduce((count, block) => count + (block.type === "image" ? 1 : 0), 0) ?? 0;
-}
-function fitToolCallToBudget(rawToolCall, availableBytes, availableImages, availableBlocks, limits) {
-  const input2 = boundedInput(rawToolCall.input, Math.min(limits.maxInputBytes, availableBytes));
-  const base = {
-    ...rawToolCall,
-    name: boundedToolName(rawToolCall.name),
-    input: input2
-  };
-  const id = boundedOptionalIdentifier(rawToolCall.id);
-  if (id === void 0) delete base.id;
-  else base.id = id;
-  const retained = retainContent(
-    rawToolCall.resultContent,
-    availableBytes,
-    availableImages,
-    availableBlocks,
-    Math.min(limits.maxBlockBytes, availableBytes)
-  );
-  let boundedResult = boundResult(rawToolCall.result, retained.omitted, limits.maxResultBytes);
-  let candidate = withDurableResult(base, boundedResult.result, retained.content);
-  const initiallyUnchanged = base.id === rawToolCall.id && base.name === rawToolCall.name && input2 === rawToolCall.input && boundedResult.result === rawToolCall.result && retained.content === rawToolCall.resultContent;
-  let reduced = false;
-  const measure = (call) => jsonValueFits(call, availableBytes) ? jsonUtf8ByteLength(call) : Number.POSITIVE_INFINITY;
-  let bytes = measure(candidate);
-  if (bytes > availableBytes && candidate.resultContent?.length) {
-    const content = [...candidate.resultContent];
-    while (bytes > availableBytes && content.length > 0) {
-      reduced = true;
-      content.pop();
-      boundedResult = boundResult(rawToolCall.result, true, limits.maxResultBytes);
-      candidate = withDurableResult(base, boundedResult.result, content.length > 0 ? content : void 0);
-      bytes = measure(candidate);
-    }
-  }
-  if (bytes > availableBytes) {
-    candidate = essentialToolCall(candidate);
-    reduced = true;
-    bytes = measure(candidate);
-  }
-  if (bytes > availableBytes) {
-    candidate = withDurableResult(candidate, resultWithOmissionNote("", limits.maxResultBytes), void 0);
-    reduced = true;
-    bytes = measure(candidate);
-  }
-  if (bytes > availableBytes && candidate.input !== TRUNCATED_INPUT) {
-    candidate = { ...candidate, input: TRUNCATED_INPUT };
-    reduced = true;
-    bytes = measure(candidate);
-  }
-  if (bytes > availableBytes) {
-    return { bytes: 0, images: 0, blocks: 0 };
-  }
-  return {
-    toolCall: initiallyUnchanged && !reduced ? rawToolCall : candidate,
-    bytes,
-    images: countImages(candidate.resultContent),
-    blocks: candidate.resultContent?.length ?? 0
-  };
-}
-function boundToolCallRichContent(toolCalls, limits = DEFAULT_LIMITS, predicate = () => true) {
-  if (!toolCalls?.length) return toolCalls;
-  const resolved = resolveLimits(limits);
-  let remainingBytes = Math.max(0, resolved.maxBytes - JSON_ARRAY_ENVELOPE_BYTES);
-  let remainingImages = resolved.maxImages;
-  let remainingBlocks = resolved.maxBlocks;
-  let selectedRetained = 0;
-  let changed = false;
-  const bounded = [...toolCalls];
-  for (let index = toolCalls.length - 1; index >= 0; index--) {
-    const toolCall = toolCalls[index];
-    if (!predicate(toolCall)) continue;
-    const commaBytes = selectedRetained > 0 ? 1 : 0;
-    const fitted = fitToolCallToBudget(
-      toolCall,
-      Math.max(0, remainingBytes - commaBytes),
-      remainingImages,
-      remainingBlocks,
-      resolved
-    );
-    if (!fitted.toolCall) {
-      bounded[index] = void 0;
-      changed = true;
-      continue;
-    }
-    remainingBytes -= fitted.bytes + commaBytes;
-    remainingImages -= fitted.images;
-    remainingBlocks -= fitted.blocks;
-    selectedRetained++;
-    if (fitted.toolCall !== toolCall) {
-      bounded[index] = fitted.toolCall;
-      changed = true;
-    }
-  }
-  return changed ? bounded.filter((toolCall) => toolCall !== void 0) : toolCalls;
-}
-function boundMessageToolResultContentForDisk(message) {
-  const toolCalls = boundToolCallRichContent(message.toolCalls);
-  const contextCalls = boundToolCallRichContent(message.toolCallsForContext);
-  if (toolCalls === message.toolCalls && contextCalls === message.toolCallsForContext) return message;
-  return {
-    ...message,
-    toolCalls,
-    toolCallsForContext: contextCalls
-  };
-}
-
 // node_modules/zod/v4/classic/external.js
 var external_exports = {};
 __export(external_exports, {
@@ -20776,6 +19854,9 @@ var imageEditRequestSchema = external_exports.object({
     context.addIssue({ code: "custom", message: "A masked edit carries markup in its reference image" });
   }
 });
+function isCloudImageEdit(request) {
+  return request.id === request.messageId;
+}
 var imageEditSubmissionSchema = external_exports.object({
   id: identifier,
   messageId: identifier,
@@ -20819,11 +19900,934 @@ function parseMessageMedia(message, conversationId) {
   }
   if (message.imageEditRequest !== void 0) {
     media.imageEditRequest = imageEditRequestSchema.parse(message.imageEditRequest);
-    if (media.imageEditRequest.messageId !== message.id || conversationId && media.imageEditRequest.conversationId !== conversationId) {
+    if (media.imageEditRequest.messageId !== message.id || conversationId && media.imageEditRequest.conversationId !== conversationId && !isCloudImageEdit(media.imageEditRequest)) {
       throw new Error("Image edit request belongs to another message or conversation");
     }
   }
   return media;
+}
+
+// src/core/session/conversationBranchHistory.ts
+var ConversationBranchHistoryError = class extends Error {
+  code;
+  constructor(code) {
+    super(`Cannot build conversation branch: ${code}`);
+    this.name = "ConversationBranchHistoryError";
+    this.code = code;
+  }
+};
+function startsTurn(message) {
+  return message.role === "user" && (!message.isSystem || !!message.isRecoveryNotice || !!message.goalRound);
+}
+function isConversationBranchReply(message) {
+  return message.role === "assistant" && !message.isSystem && !message.introduction && !message.compactBoundary && !message.browserRunReport && !message.maxTurnsNotice && !!(getMessageText(message.content).trim() || message.toolCalls?.length || message.toolCallsForContext?.length || message.thinking || message.mediaArtifacts?.length);
+}
+function getConversationBranchEligibility(messages, targetMessageId, accessAllowed, historySource = "live") {
+  if (!accessAllowed) return { eligible: false, reason: "inaccessible" };
+  const targetIndex = messages.findIndex((message) => message.id === targetMessageId);
+  const target = messages[targetIndex];
+  if (!target || !isConversationBranchReply(target)) {
+    return { eligible: false, reason: "unavailable" };
+  }
+  let turnStartIndex = targetIndex - 1;
+  while (turnStartIndex >= 0 && !startsTurn(messages[turnStartIndex])) turnStartIndex -= 1;
+  if (turnStartIndex < 0) return { eligible: false, reason: "unavailable" };
+  let turnEndIndex = targetIndex + 1;
+  while (turnEndIndex < messages.length && !startsTurn(messages[turnEndIndex])) turnEndIndex += 1;
+  const turn = messages.slice(turnStartIndex, turnEndIndex);
+  const lastAssistant = turn.filter(isConversationBranchReply).at(-1);
+  const user = messages[turnStartIndex];
+  if (lastAssistant !== target) {
+    return { eligible: false, reason: "unavailable" };
+  }
+  if (ACTIVE_RUN_STATES.has(user.runState) || historySource === "live" && user.runState === void 0 && turn.some((message) => message.isStreaming || ACTIVE_RUN_STATES.has(message.runState) || message.toolCalls?.some((tool) => tool.isExecuting || tool.sandboxRecoveryAction === "pending" || tool.sandboxRecoveryAction === "enqueued" || tool.sandboxRecoveryAction === "started"))) {
+    return { eligible: false, reason: "incomplete" };
+  }
+  return { eligible: true, targetIndex, turnStartIndex };
+}
+var MARKER_PREFIXES = ["compact-boundary-", "browser-run-report-", "max-turns-", "expert-introduction:"];
+var ACTIVE_RUN_STATES = /* @__PURE__ */ new Set(["pending", "accepted", "running", "recovering"]);
+var UNKNOWN_TOOL_RESULT = "The inherited history contains no recorded result for this tool call. Its outcome is unknown. Before repeating an operation that changes files or external state, verify its current outcome. Do not automatically replay it.";
+var INTERRUPTED_TOOL_RESULTS = /* @__PURE__ */ new Set(["[Tool execution interrupted by user]", "[Tool execution was interrupted]", "[Cancelled]", "[已取消]"]);
+function needsToolOutcome(result, resultContent, isExecuting = false) {
+  return isExecuting || result === void 0 && resultContent === void 0 || result !== void 0 && INTERRUPTED_TOOL_RESULTS.has(result);
+}
+function withUnknownToolOutcome(result) {
+  return result ? `${result}
+${UNKNOWN_TOOL_RESULT}` : UNKNOWN_TOOL_RESULT;
+}
+function buildConversationBranchHistory(options) {
+  const eligibility = getConversationBranchEligibility(options.messages, options.targetMessageId, options.accessAllowed);
+  if (!eligibility.eligible) throw new ConversationBranchHistoryError(eligibility.reason);
+  if (!options.sourceConversationId || !options.childConversationId || options.sourceConversationId === options.childConversationId) {
+    throw new ConversationBranchHistoryError("invalid-id");
+  }
+  const prefix = options.messages.slice(0, eligibility.targetIndex + 1);
+  const messageIdMap = /* @__PURE__ */ new Map();
+  const sourceIndexes = /* @__PURE__ */ new Map();
+  const usedIds = new Set(options.messages.flatMap((message) => [message.id, ...message.loopId ? [message.loopId] : []]));
+  usedIds.add(options.sourceConversationId);
+  usedIds.add(options.childConversationId);
+  function reserveStepIds(steps) {
+    for (const step of steps) {
+      usedIds.add(step.id);
+      for (const block of step.detailBlocks ?? []) usedIds.add(block.id);
+      reserveStepIds(step.childSteps ?? []);
+    }
+  }
+  for (const message of prefix) reserveStepIds(message.executionSteps ?? []);
+  function newId(kind, markerPrefix = "") {
+    const supplied = options.createId(kind);
+    const id = markerPrefix + supplied;
+    if (!supplied || usedIds.has(supplied) || usedIds.has(id)) throw new ConversationBranchHistoryError("invalid-id");
+    usedIds.add(supplied);
+    usedIds.add(id);
+    return id;
+  }
+  prefix.forEach((message, index) => {
+    if (!message.id || sourceIndexes.has(message.id)) throw new ConversationBranchHistoryError("invalid-history");
+    sourceIndexes.set(message.id, index);
+    const markerPrefix = MARKER_PREFIXES.find((value) => message.id.startsWith(value));
+    messageIdMap.set(message.id, newId("message", markerPrefix));
+  });
+  function mappedMessage(id) {
+    const mapped = messageIdMap.get(id);
+    if (!mapped) throw new ConversationBranchHistoryError("invalid-history");
+    return mapped;
+  }
+  const stepIds = /* @__PURE__ */ new Map();
+  const detailIds = /* @__PURE__ */ new Map();
+  function mappedLocalId(id, kind, map2) {
+    if (!id) throw new ConversationBranchHistoryError("invalid-history");
+    const previous = map2.get(id);
+    if (previous) return previous;
+    const mapped = newId(kind);
+    map2.set(id, mapped);
+    return mapped;
+  }
+  function remapSteps(steps) {
+    for (const step of steps) {
+      step.id = mappedLocalId(step.id, "step", stepIds);
+      for (const block of step.detailBlocks ?? []) block.id = mappedLocalId(block.id, "detail", detailIds);
+      remapSteps(step.childSteps ?? []);
+    }
+  }
+  let loops = /* @__PURE__ */ new Map();
+  let turnLoopId;
+  const mediaIds = /* @__PURE__ */ new Map();
+  function mappedMediaId(id) {
+    const existing = mediaIds.get(id);
+    if (existing) return existing;
+    const mapped = newId("message");
+    mediaIds.set(id, mapped);
+    return mapped;
+  }
+  const messages = prefix.map((original, index) => {
+    const message = structuredClone(original);
+    message.id = mappedMessage(original.id);
+    message.inheritedFromBranch = true;
+    if (message.imageEditRequest && isCloudImageEdit(message.imageEditRequest)) delete message.imageEditRequest;
+    if (message.imageEditRequest) {
+      const request = message.imageEditRequest;
+      request.id = mappedMediaId(request.id);
+      request.conversationId = options.childConversationId;
+      request.messageId = message.id;
+      request.sourceArtifactId = mappedMediaId(request.sourceArtifactId);
+      if (request.retryOf) request.retryOf = mappedMediaId(request.retryOf);
+    }
+    for (const artifact of message.mediaArtifacts ?? []) {
+      artifact.id = mappedMediaId(artifact.id);
+      artifact.conversationId = options.childConversationId;
+      artifact.messageId = message.id;
+      artifact.groupId = mappedMediaId(artifact.groupId);
+      if (artifact.parentArtifactId) artifact.parentArtifactId = mappedMediaId(artifact.parentArtifactId);
+      if (artifact.editRequestId) artifact.editRequestId = mappedMediaId(artifact.editRequestId);
+    }
+    message.isStreaming = false;
+    delete message.runId;
+    delete message.clientMessageId;
+    if (ACTIVE_RUN_STATES.has(message.runState)) message.runState = "interrupted";
+    if (startsTurn(original)) {
+      loops = /* @__PURE__ */ new Map();
+      turnLoopId = newId("loop");
+      if (original.loopId) loops.set(original.loopId, turnLoopId);
+    }
+    if (original.loopId) {
+      let loopId = loops.get(original.loopId);
+      if (!loopId) {
+        loopId = newId("loop");
+        loops.set(original.loopId, loopId);
+      }
+      message.loopId = loopId;
+    } else if (turnLoopId && message.role !== "system" && !message.introduction) {
+      message.loopId = turnLoopId;
+    }
+    const boundary = message.compactBoundary;
+    if (boundary) {
+      if (!original.id.startsWith("compact-boundary-")) throw new ConversationBranchHistoryError("invalid-history");
+      if (boundary.status !== "failed") {
+        const from = sourceIndexes.get(boundary.summarizedFromId);
+        const to = sourceIndexes.get(boundary.summarizedToId);
+        if (from === void 0 || to === void 0 || from > to || to >= index) {
+          throw new ConversationBranchHistoryError("invalid-history");
+        }
+        for (const keptId of boundary.keptUserMessageIds ?? []) {
+          const keptIndex = sourceIndexes.get(keptId);
+          if (keptIndex === void 0 || keptIndex > to || prefix[keptIndex].role !== "user" || prefix[keptIndex].isSystem) {
+            throw new ConversationBranchHistoryError("invalid-history");
+          }
+        }
+        if (boundary.cutUserMessage && !boundary.keptUserMessageIds?.includes(boundary.cutUserMessage.id)) {
+          throw new ConversationBranchHistoryError("invalid-history");
+        }
+      }
+      boundary.summarizedFromId = boundary.status === "failed" && boundary.summarizedFromId === "" ? "" : mappedMessage(boundary.summarizedFromId);
+      boundary.summarizedToId = boundary.status === "failed" && boundary.summarizedToId === "" ? "" : mappedMessage(boundary.summarizedToId);
+      if (boundary.keptUserMessageIds) boundary.keptUserMessageIds = boundary.keptUserMessageIds.map(mappedMessage);
+      if (boundary.cutUserMessage) boundary.cutUserMessage.id = mappedMessage(boundary.cutUserMessage.id);
+    }
+    const unknownCalls = new Set((message.toolCalls ?? []).filter((tool) => needsToolOutcome(tool.result, tool.resultContent, tool.isExecuting)).map((tool) => tool.id));
+    for (const tool of message.toolCalls ?? []) {
+      tool.isExecuting = false;
+      if (unknownCalls.has(tool.id)) {
+        tool.result = withUnknownToolOutcome(tool.result);
+        tool.isError = true;
+      }
+      if (tool.sandboxRecoveryAction === "pending" || tool.sandboxRecoveryAction === "enqueued" || tool.sandboxRecoveryAction === "started") {
+        tool.sandboxRecoveryAction = "stopped";
+      }
+      if (tool.batchTerminalSummary) {
+        const batch = tool.batchTerminalSummary.batch;
+        if (batch.conversationId !== options.sourceConversationId) throw new ConversationBranchHistoryError("invalid-history");
+        batch.conversationId = options.childConversationId;
+        batch.assistantMessageId = batch.assistantMessageId ? mappedMessage(batch.assistantMessageId) : message.id;
+      }
+    }
+    for (const tool of message.toolCallsForContext ?? []) {
+      if (needsToolOutcome(tool.result, tool.resultContent) || tool.id !== void 0 && unknownCalls.has(tool.id)) {
+        tool.result = withUnknownToolOutcome(tool.result);
+        tool.isError = true;
+      } else if (tool.id !== void 0) {
+        const display = message.toolCalls?.find((candidate) => candidate.id === tool.id);
+        if (display?.isError) tool.isError = true;
+      }
+    }
+    const mappedInputs = /* @__PURE__ */ new Set();
+    for (const tool of [...message.toolCalls ?? [], ...message.toolCallsForContext ?? []]) {
+      if (tool.name === "edit_image" && typeof tool.input.request_id === "string" && !mappedInputs.has(tool.input)) {
+        mappedInputs.add(tool.input);
+        tool.input.request_id = mappedMediaId(tool.input.request_id);
+      }
+    }
+    remapSteps(message.executionSteps ?? []);
+    return message;
+  });
+  return {
+    messages,
+    messageIdMap,
+    branchOrigin: {
+      version: 1,
+      sourceConversationId: options.sourceConversationId,
+      sourceMessageId: options.targetMessageId,
+      sourceTitle: options.sourceTitle,
+      inheritedThroughMessageId: mappedMessage(options.targetMessageId)
+    }
+  };
+}
+
+// src/core/session/toolResultFileReference.ts
+var SPILL_NOTE_ENDING = "Read the part you need with read_file using offset and limit, or search it with search_files.]";
+var SPILL_NOTE = /^\[The full output(?: \((\d+) characters\))? is saved at (.+)\. Read the part you need with read_file using offset and limit, or search it with search_files\.\]$/;
+var MISSING_NOTE = "[The full output file is unavailable; only the saved preview remains.]";
+function readToolResultFileReference(result, conversationId) {
+  const line = result.slice(result.lastIndexOf("\n") + 1);
+  const match = SPILL_NOTE.exec(line);
+  if (match) {
+    const normalized = match[2].replace(/\\/g, "/");
+    const prefix = `/conversations/${conversationId}/results/`;
+    const boundary = normalized.lastIndexOf(prefix);
+    if (boundary < 0) return void 0;
+    const filename = normalized.slice(boundary + prefix.length);
+    if (!/^[A-Za-z0-9_-]+\.txt$/.test(filename)) return void 0;
+    return { relPath: `results/${filename}` };
+  }
+  if (result.startsWith("[session-memory:")) {
+    const end = result.indexOf("]");
+    const id = result.slice("[session-memory:".length, end);
+    if (end > 0 && /^[A-Za-z0-9_-]+$/.test(id)) return { relPath: `results/${id}.txt`, legacy: true };
+  }
+  return void 0;
+}
+function rewriteToolResultFileNote(result, childPath, missing) {
+  const replacement = missing ? MISSING_NOTE : `[The full output is saved at ${childPath}. ${SPILL_NOTE_ENDING}`;
+  if (result.startsWith("[session-memory:")) {
+    const end = result.indexOf("]");
+    return `${result.slice(end + 1).trimStart()}
+
+${replacement}`;
+  }
+  const start = result.lastIndexOf("\n") + 1;
+  const line = result.slice(start);
+  if (SPILL_NOTE.test(line) || line === MISSING_NOTE) {
+    return result.slice(0, start) + replacement;
+  }
+  return `${result}
+
+${replacement}`;
+}
+
+// src/core/session/conversationBranchFiles.ts
+function assertBranchRelativePath(value) {
+  if (typeof value !== "string" || !value || value.length > 4096 || value.includes("\\") || value.startsWith("/") || value.includes(":") || [...value].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127) || value.split("/").some((part) => !part || part === "." || part === ".." || /[. ]$/.test(part) || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(part))) {
+    throw new Error("Invalid branch file reference");
+  }
+}
+function buildConversationBranchFilePlan(options) {
+  const messages = structuredClone(options.messages);
+  const files = [];
+  const bySource = /* @__PURE__ */ new Map();
+  const manifest = { version: 1, entries: /* @__PURE__ */ Object.create(null) };
+  const sourceDir = options.sourceDirectory.replace(/\\/g, "/").replace(/\/$/, "");
+  const childDir = options.childDirectory.replace(/\\/g, "/").replace(/\/$/, "");
+  const toolIds = new Set(messages.flatMap((message) => [...message.toolCalls ?? [], ...message.toolCallsForContext ?? []].map((call) => call.id)));
+  const selected = options.entries.filter((entry) => entry.source === "user-upload" ? options.messageIdMap.has(entry.refId) : toolIds.has(entry.refId) || options.messageIdMap.has(entry.refId));
+  const latestByPath = new Map(options.entries.filter((entry) => entry.snapshotRelPath).map((entry) => [entry.snapshotRelPath, entry]));
+  const entryFiles = /* @__PURE__ */ new Map();
+  const mappedCalls = /* @__PURE__ */ new WeakSet();
+  const mappedImages = /* @__PURE__ */ new WeakSet();
+  function copy(sourceRelPath, sourceArea = "conversation", inline, missing = false) {
+    assertBranchRelativePath(sourceRelPath);
+    const validMedia = /^media\/(?:captures\/[a-f0-9]{64}\/[a-f0-9-]{36}\.png|results\/[a-f0-9]{64}\/[a-f0-9]{64}\/image\.png)$/.test(sourceRelPath);
+    if (sourceArea === "media" ? !validMedia : !sourceRelPath.startsWith("outputs/") && !/^results\/[A-Za-z0-9_-]+\.txt$/.test(sourceRelPath)) {
+      throw new Error("Unsupported branch file reference");
+    }
+    const key = `${sourceArea}:${sourceRelPath}:${missing}`;
+    const previous = bySource.get(key);
+    if (previous) {
+      if (inline && previous.inline && inline.data !== previous.inline.data) throw new Error("Conflicting branch attachment bytes");
+      if (inline) previous.inline = inline;
+      return previous;
+    }
+    const number4 = files.length + 1;
+    const targetRelPath = sourceRelPath.startsWith("results/") ? `results/branch-${number4}.txt` : `outputs/inherited/${number4}/${sourceRelPath.split("/").at(-1)}`;
+    const file2 = { sourceArea, sourceRelPath, targetRelPath, ...inline ? { inline } : {}, ...missing ? { missing: true } : {} };
+    bySource.set(key, file2);
+    files.push(file2);
+    return file2;
+  }
+  for (const entry of selected) {
+    if (typeof entry.refId !== "string" || typeof entry.basename !== "string" || !Number.isFinite(entry.size) || entry.size < 0) {
+      throw new Error("Invalid branch attachment metadata");
+    }
+    const latest = latestByPath.get(entry.snapshotRelPath);
+    const missing = !!entry.missing || !!(latest && latest !== entry && (latest.refId !== entry.refId || latest.captureId !== entry.captureId));
+    const file2 = entry.snapshotRelPath ? copy(`outputs/${entry.snapshotRelPath}`, "conversation", void 0, missing) : void 0;
+    if (file2) entryFiles.set(entry, file2);
+    const copied = {
+      ...entry,
+      refId: options.messageIdMap.get(entry.refId) ?? entry.refId,
+      snapshotRelPath: file2?.targetRelPath.slice("outputs/".length) ?? "",
+      inheritedFromBranch: true,
+      ...entry.originalPath.replace(/\\/g, "/").startsWith(`${sourceDir}/outputs/`) ? { inheritedManagedPath: true } : {}
+    };
+    const existing = manifest.entries[copied.originalPath];
+    if (existing && existing.snapshotRelPath !== copied.snapshotRelPath) {
+      const key = `branch-copy://${options.childConversationId}/${Object.keys(manifest.entries).length}`;
+      manifest.entries[key] = { ...existing, originalPath: key };
+    }
+    manifest.entries[copied.originalPath] = copied;
+  }
+  function mapResult(call) {
+    if (mappedCalls.has(call)) return;
+    mappedCalls.add(call);
+    const reference = call.fullResultRef ?? (call.result ? readToolResultFileReference(call.result, options.sourceConversationId) : void 0);
+    if (reference) {
+      if (!/^results\/[A-Za-z0-9_-]+\.txt$/.test(reference.relPath)) throw new Error("Invalid full tool result reference");
+      const file2 = copy(reference.relPath, reference.legacy ? "legacy" : "conversation", void 0, reference.missing);
+      call.fullResultRef = { relPath: file2.targetRelPath, ...reference.missing ? { missing: true } : {} };
+      if (call.result !== void 0) call.result = rewriteToolResultFileNote(call.result, `${childDir}/${file2.targetRelPath}`, !!reference.missing);
+    }
+    for (const [blockIndex, block] of (call.resultContent ?? []).entries()) {
+      if (block.type === "image" && (block.outputRef || block.source.data)) {
+        if (mappedImages.has(block)) continue;
+        mappedImages.add(block);
+        const sourceRelPath = block.outputRef?.relPath ?? `images/inline-${encodeURIComponent(call.id ?? `context-${files.length + 1}`)}-${blockIndex}.image`;
+        const latest = latestByPath.get(sourceRelPath);
+        const independent = latest?.inheritedFromBranch && latest.refKind === "branch-attachment" && latest.refId === "";
+        const superseded = !block.source.data && !!latest && (!!latest.missing || !independent && latest.refId !== call.id);
+        const file2 = copy(`outputs/${sourceRelPath}`, block.outputRef ? "conversation" : "inline", block.source.data ? { data: block.source.data, mediaType: block.source.media_type } : void 0, superseded);
+        block.outputRef = { ...block.outputRef, relPath: file2.targetRelPath.slice("outputs/".length) };
+      }
+    }
+  }
+  function mapSteps(steps) {
+    for (const step of steps) {
+      for (const block of step.detailBlocks ?? []) {
+        if (!block.content) continue;
+        const reference = readToolResultFileReference(block.content, options.sourceConversationId);
+        if (reference) {
+          const file2 = copy(reference.relPath, reference.legacy ? "legacy" : "conversation");
+          block.content = rewriteToolResultFileNote(block.content, `${childDir}/${file2.targetRelPath}`, false);
+        }
+      }
+      mapSteps(step.childSteps ?? []);
+    }
+  }
+  function mapMedia(reference) {
+    const normalized = reference.originalPath.replace(/\\/g, "/");
+    const owned = normalized.startsWith(`${sourceDir}/outputs/`) ? normalized.slice(sourceDir.length + 1) : void 0;
+    const source = options.mediaSources?.find((item) => item.reference.originalPath === reference.originalPath && item.reference.captureId === reference.captureId && item.reference.contentDigest === reference.contentDigest);
+    if (!owned && !source) throw new Error("Media source is unavailable for branching");
+    const entry = !source && owned ? latestByPath.get(owned.slice("outputs/".length)) : void 0;
+    const file2 = copy(source?.sourceRelPath ?? owned, source ? "media" : "conversation", void 0, !!entry?.missing);
+    if (file2.contentDigest && file2.contentDigest !== reference.contentDigest) throw new Error("Conflicting branch media digest");
+    file2.contentDigest = reference.contentDigest;
+    reference.originalPath = `${childDir}/${file2.targetRelPath}`;
+  }
+  for (const message of messages) {
+    for (const attachment of message.imageEditRequest?.attachmentRefs ?? []) mapMedia(attachment.fileRef);
+    for (const artifact of message.mediaArtifacts ?? []) mapMedia(artifact.fileRef);
+    if (Array.isArray(message.content)) {
+      for (const block of message.content) {
+        if (block.type === "document" && block.originConversationId) block.originConversationId = options.childConversationId;
+        if (block.type !== "image") continue;
+        if (mappedImages.has(block)) continue;
+        mappedImages.add(block);
+        const normalized = block.filePath?.replace(/\\/g, "/");
+        const owned = normalized?.startsWith(`${sourceDir}/outputs/`) ? normalized.slice(sourceDir.length + 1) : void 0;
+        const upload = selected.filter((entry) => entry.source === "user-upload" && options.messageIdMap.get(entry.refId) === message.id && entry.originalPath.replace(/\\/g, "/") === normalized).at(-1);
+        const relative = owned ?? (upload?.snapshotRelPath ? `outputs/${upload.snapshotRelPath}` : void 0);
+        const prior = upload ? entryFiles.get(upload) : void 0;
+        const ownedEntry = owned ? latestByPath.get(owned.slice("outputs/".length)) : void 0;
+        const missing = !block.source.data && (!relative || !!prior?.missing || !!ownedEntry?.missing || ownedEntry?.source === "user-upload" && options.messageIdMap.get(ownedEntry.refId) !== message.id);
+        const file2 = prior && !block.source.data && !owned ? prior : copy(relative ?? `outputs/images/${message.id}-${files.length + 1}.image`, relative ? "conversation" : "inline", block.source.data ? { data: block.source.data, mediaType: block.source.media_type } : void 0, missing);
+        block.filePath = `${childDir}/${file2.targetRelPath}`;
+      }
+    }
+    for (const call of message.toolCalls ?? []) mapResult(call);
+    for (const call of message.toolCallsForContext ?? []) mapResult(call);
+    mapSteps(message.executionSteps ?? []);
+  }
+  for (const file2 of files) {
+    if (!file2.targetRelPath.startsWith("outputs/")) continue;
+    const relative = file2.targetRelPath.slice("outputs/".length);
+    if (Object.values(manifest.entries).some((entry) => entry.snapshotRelPath === relative)) continue;
+    const originalPath = `${childDir}/${file2.targetRelPath}`;
+    manifest.entries[originalPath] = {
+      originalPath,
+      basename: file2.sourceRelPath.split("/").at(-1),
+      snapshotRelPath: relative,
+      size: 0,
+      originalMtime: 0,
+      snapshottedAt: 0,
+      source: "tool-output",
+      refId: "",
+      refKind: "branch-attachment",
+      inheritedFromBranch: true
+    };
+  }
+  return { messages, manifest, files };
+}
+function markBranchFilesMissing(plan, childDirectory, missing) {
+  const childDir = childDirectory.replace(/\\/g, "/").replace(/\/$/, "");
+  const childId = childDir.slice(childDir.lastIndexOf("/") + 1);
+  for (const entry of Object.values(plan.manifest.entries)) {
+    if (missing.has(`outputs/${entry.snapshotRelPath}`)) entry.missing = true;
+  }
+  function markResult(call) {
+    if (call.fullResultRef && missing.has(call.fullResultRef.relPath)) {
+      call.fullResultRef.missing = true;
+      if (call.result !== void 0) call.result = rewriteToolResultFileNote(call.result, `${childDir}/${call.fullResultRef.relPath}`, true);
+    }
+  }
+  function markSteps(steps) {
+    for (const step of steps) {
+      for (const block of step.detailBlocks ?? []) {
+        if (!block.content) continue;
+        const reference = readToolResultFileReference(block.content, childId);
+        if (reference && missing.has(reference.relPath)) block.content = rewriteToolResultFileNote(block.content, "", true);
+      }
+      markSteps(step.childSteps ?? []);
+    }
+  }
+  for (const message of plan.messages) {
+    for (const call of message.toolCalls ?? []) markResult(call);
+    for (const call of message.toolCallsForContext ?? []) markResult(call);
+    markSteps(message.executionSteps ?? []);
+  }
+}
+
+// src/core/session/outputManifest.ts
+function isLogRecord(value) {
+  if (typeof value !== "object" || value === null) return false;
+  const record2 = value;
+  if (record2.op === "remove") {
+    return typeof record2.originalPath === "string" && typeof record2.snapshottedAt === "number";
+  }
+  if (record2.op !== "set" || typeof record2.entry !== "object" || record2.entry === null) return false;
+  const entry = record2.entry;
+  return typeof entry.originalPath === "string" && typeof entry.snapshotRelPath === "string" && typeof entry.snapshottedAt === "number";
+}
+function applyOutputManifestRecord(entries, record2) {
+  if (record2.op === "set") {
+    entries[record2.entry.originalPath] = record2.entry;
+    return;
+  }
+  if (entries[record2.originalPath]?.snapshottedAt === record2.snapshottedAt && (record2.captureId === void 0 || entries[record2.originalPath]?.captureId === record2.captureId)) {
+    delete entries[record2.originalPath];
+  }
+}
+function readOutputManifestRecords(text, onInvalid) {
+  const records = [];
+  for (const line of text.split("\n")) {
+    if (line.trim() === "") continue;
+    let record2;
+    if (onInvalid) {
+      try {
+        record2 = JSON.parse(line);
+      } catch (error62) {
+        onInvalid(error62 instanceof Error ? error62.name : "unknown");
+        continue;
+      }
+    } else {
+      record2 = JSON.parse(line);
+    }
+    if (!isLogRecord(record2)) {
+      if (!onInvalid) throw new Error("Unreadable output manifest record");
+      onInvalid("not-a-record");
+      continue;
+    }
+    records.push(record2);
+  }
+  return records;
+}
+
+// src/core/session/conversationPaths.ts
+var CONVERSATION_ID_MAX_LENGTH = 128;
+var ID_CHARSET = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+var WINDOWS_DEVICE_STEM = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
+var INDEX_FILENAME = "index.json";
+var SNAPSHOT_SWEEP_MARKER_FILENAME = ".snapshot-sweep-version";
+var ROOT_RESERVED_NAMES = /* @__PURE__ */ new Set([INDEX_FILENAME, SNAPSHOT_SWEEP_MARKER_FILENAME]);
+function conversationIdRejection(value) {
+  if (typeof value !== "string") return "not_a_string";
+  if (value.length === 0) return "empty";
+  if (value.length > CONVERSATION_ID_MAX_LENGTH) return "too_long";
+  if (!ID_CHARSET.test(value)) return "charset";
+  if (value.includes("..")) return "dot_dot";
+  if (value.endsWith(".")) return "trailing_dot";
+  if (WINDOWS_DEVICE_STEM.test(value.split(".")[0])) return "reserved_device_name";
+  if (ROOT_RESERVED_NAMES.has(value.toLowerCase())) return "reserved_sibling_name";
+  return null;
+}
+var ConversationIdError = class extends Error {
+  code = "conversation_id_invalid";
+  reason;
+  constructor(reason) {
+    super(`Conversation id is not valid (${reason})`);
+    this.name = "ConversationIdError";
+    this.reason = reason;
+  }
+};
+function assertConversationId(value) {
+  const reason = conversationIdRejection(value);
+  if (reason !== null) throw new ConversationIdError(reason);
+}
+
+// src/core/files/fileChangeBudget.ts
+var MAX_FILE_CHANGE_BYTES = 64 * 1024;
+var encoder = new TextEncoder();
+function fileChangeWithoutHunks(change) {
+  const { hunks, ...rest } = change;
+  return hunks === void 0 ? rest : { ...rest, cut: true };
+}
+
+// src/core/session/durableToolResultContent.ts
+var DURABLE_TOOL_RESULT_MAX_BYTES_PER_LIST = 8 * 1024 * 1024;
+var DURABLE_TOOL_RESULT_MAX_IMAGES_PER_LIST = 8;
+var DURABLE_TOOL_RESULT_MAX_BLOCKS_PER_LIST = 64;
+var DURABLE_TOOL_RESULT_MAX_BYTES_PER_BLOCK = 6 * 1024 * 1024;
+var DURABLE_TOOL_RESULT_MAX_RESULT_BYTES = 256 * 1024;
+var DURABLE_TOOL_RESULT_MAX_INPUT_BYTES = 512 * 1024;
+var DEFAULT_LIMITS = {
+  maxBytes: DURABLE_TOOL_RESULT_MAX_BYTES_PER_LIST,
+  maxImages: DURABLE_TOOL_RESULT_MAX_IMAGES_PER_LIST,
+  maxBlocks: DURABLE_TOOL_RESULT_MAX_BLOCKS_PER_LIST,
+  maxBlockBytes: DURABLE_TOOL_RESULT_MAX_BYTES_PER_BLOCK,
+  maxResultBytes: DURABLE_TOOL_RESULT_MAX_RESULT_BYTES,
+  maxInputBytes: DURABLE_TOOL_RESULT_MAX_INPUT_BYTES
+};
+var textEncoder = new TextEncoder();
+var DURABLE_RESULT_OMITTED_NOTE = "[Rich tool result omitted from durable history to stay within the storage budget]";
+var TRUNCATED_INPUT = Object.freeze({ _durableTruncated: true });
+var JSON_ARRAY_ENVELOPE_BYTES = 2;
+function resolveLimits(limits) {
+  return {
+    maxBytes: Math.max(0, Math.floor(limits.maxBytes)),
+    maxImages: Math.max(0, Math.floor(limits.maxImages)),
+    maxBlocks: Math.max(0, Math.floor(limits.maxBlocks ?? DEFAULT_LIMITS.maxBlocks)),
+    maxBlockBytes: Math.max(0, Math.floor(limits.maxBlockBytes ?? DEFAULT_LIMITS.maxBlockBytes)),
+    maxResultBytes: Math.max(0, Math.floor(limits.maxResultBytes ?? DEFAULT_LIMITS.maxResultBytes)),
+    maxInputBytes: Math.max(0, Math.floor(limits.maxInputBytes ?? DEFAULT_LIMITS.maxInputBytes))
+  };
+}
+function utf8ByteLength(text) {
+  return textEncoder.encode(text).byteLength;
+}
+function jsonUtf8ByteLength(value) {
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized === void 0 ? 0 : utf8ByteLength(serialized);
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
+function jsonValueFits(value, maxBytes) {
+  if (maxBytes <= 0) return false;
+  const overBudget = /* @__PURE__ */ Symbol("over-budget");
+  let lowerBound = 0;
+  try {
+    const serialized = JSON.stringify(value, (key, current) => {
+      if (key.length > maxBytes) throw overBudget;
+      lowerBound += key.length + 3;
+      if (typeof current === "string") {
+        if (current.length > maxBytes) throw overBudget;
+        lowerBound += current.length + 2;
+      } else if (current === null || typeof current !== "object") {
+        lowerBound += String(current).length;
+      } else {
+        lowerBound += 1;
+      }
+      if (lowerBound > maxBytes) throw overBudget;
+      return current;
+    });
+    return serialized !== void 0 && utf8ByteLength(serialized) <= maxBytes;
+  } catch {
+    return false;
+  }
+}
+function fitJsonString(text, maxSerializedBytes) {
+  if (maxSerializedBytes <= 2) return "";
+  let low = 0;
+  let high = Math.min(text.length, maxSerializedBytes);
+  let best = "";
+  while (low <= high) {
+    const midpoint = Math.floor((low + high) / 2);
+    const prefix = text.slice(0, midpoint);
+    if (jsonUtf8ByteLength(prefix) <= maxSerializedBytes) {
+      best = prefix;
+      low = midpoint + 1;
+    } else {
+      high = midpoint - 1;
+    }
+  }
+  return best;
+}
+function boundedOptionalIdentifier(value) {
+  if (typeof value !== "string") return void 0;
+  return value;
+}
+function boundedToolName(value) {
+  return boundedOptionalIdentifier(value) || "unknown_tool";
+}
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function boundedInput(value, maxBytes) {
+  if (!isRecord(value) || !jsonValueFits(value, maxBytes)) return TRUNCATED_INPUT;
+  return value;
+}
+function isBase64Like(value) {
+  if (value.length === 0) return false;
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(value)) return false;
+  const unpaddedLength = value.replace(/=+$/, "").length;
+  return unpaddedLength % 4 !== 1;
+}
+function isImageMediaType(value) {
+  return value.length <= 255 && /^image\/[A-Za-z0-9][A-Za-z0-9.+-]*$/.test(value);
+}
+function isOutputReference(value) {
+  return isRecord(value) && typeof value.relPath === "string" && value.relPath.length > 0 && value.relPath.length <= 4096 && (value.basename === void 0 || typeof value.basename === "string" && value.basename.length <= 4096) && (value.sizeBytes === void 0 || typeof value.sizeBytes === "number" && Number.isSafeInteger(value.sizeBytes) && value.sizeBytes >= 0);
+}
+function fitTextBlock(text, maxBytes) {
+  const emptyBlock = { type: "text", text: "" };
+  if (jsonUtf8ByteLength(emptyBlock) > maxBytes) return void 0;
+  let low = 0;
+  let high = Math.min(text.length, maxBytes);
+  let best = "";
+  while (low <= high) {
+    const midpoint = Math.floor((low + high) / 2);
+    const prefix = text.slice(0, midpoint);
+    const candidate = { type: "text", text: prefix };
+    if (jsonUtf8ByteLength(candidate) <= maxBytes) {
+      best = prefix;
+      low = midpoint + 1;
+    } else {
+      high = midpoint - 1;
+    }
+  }
+  return best.length > 0 ? { type: "text", text: best } : void 0;
+}
+function retainContent(rawContent, availableBytes, availableImages, availableBlocks, maxBlockBytes) {
+  if (rawContent === void 0) {
+    return { content: void 0, omitted: false, bytes: 0, images: 0, blocks: 0 };
+  }
+  if (!Array.isArray(rawContent)) {
+    return { content: void 0, omitted: true, bytes: 0, images: 0, blocks: 0 };
+  }
+  if (rawContent.length === 0) {
+    return { content: rawContent, omitted: false, bytes: jsonUtf8ByteLength(rawContent), images: 0, blocks: 0 };
+  }
+  const retained = [];
+  const scanLimit = Math.min(rawContent.length, Math.max(0, availableBlocks));
+  let omitted = rawContent.length > scanLimit;
+  let images = 0;
+  let retainedJsonBytes = 2;
+  for (let index = 0; index < scanLimit; index++) {
+    const commaBytes = retained.length > 0 ? 1 : 0;
+    const availableForBlock = Math.max(0, availableBytes - retainedJsonBytes - commaBytes);
+    if (availableForBlock === 0) {
+      omitted = true;
+      break;
+    }
+    const rawBlock = rawContent[index];
+    if (!isRecord(rawBlock) || typeof rawBlock.type !== "string") {
+      omitted = true;
+      continue;
+    }
+    let candidate;
+    if (rawBlock.type === "text") {
+      if (typeof rawBlock.text !== "string" || rawBlock.text.length === 0) {
+        omitted = true;
+        continue;
+      }
+      candidate = fitTextBlock(rawBlock.text, Math.min(maxBlockBytes, availableForBlock));
+      if (!candidate || candidate.text !== rawBlock.text) omitted = true;
+      else if (Object.keys(rawBlock).length === 2) candidate = rawBlock;
+    } else if (rawBlock.type === "image") {
+      const source = rawBlock.source;
+      const reference = isOutputReference(rawBlock.outputRef) ? rawBlock.outputRef : void 0;
+      if (!isRecord(source) || source.type !== "base64" || typeof source.media_type !== "string" || !isImageMediaType(source.media_type) || typeof source.data !== "string" || source.data.length > maxBlockBytes || rawBlock.outputRef !== void 0 && !reference || (source.data === "" ? !reference : !isBase64Like(source.data))) {
+        omitted = true;
+        continue;
+      }
+      candidate = {
+        type: "image",
+        source: {
+          type: "base64",
+          media_type: source.media_type,
+          data: source.data
+        },
+        ...reference ? { outputRef: {
+          relPath: reference.relPath,
+          ...reference.basename !== void 0 ? { basename: reference.basename } : {},
+          ...reference.sizeBytes !== void 0 ? { sizeBytes: reference.sizeBytes } : {}
+        } } : {}
+      };
+      if (Object.keys(rawBlock).length === 2 && Object.keys(source).length === 3) {
+        candidate = rawBlock;
+      }
+      if (images >= availableImages || jsonUtf8ByteLength(candidate) > maxBlockBytes) {
+        omitted = true;
+        continue;
+      }
+    } else {
+      omitted = true;
+      continue;
+    }
+    if (!candidate) {
+      omitted = true;
+      continue;
+    }
+    const candidateBytes = jsonUtf8ByteLength(candidate);
+    if (candidateBytes > availableForBlock) {
+      omitted = true;
+      continue;
+    }
+    retained.push(candidate);
+    retainedJsonBytes += candidateBytes + commaBytes;
+    if (candidate.type === "image") images++;
+  }
+  const bytes = retained.length > 0 ? retainedJsonBytes : 0;
+  const unchanged = !omitted && retained.length === rawContent.length && retained.every((block, index) => block === rawContent[index]);
+  return {
+    content: retained.length > 0 ? unchanged ? rawContent : retained : void 0,
+    omitted,
+    bytes,
+    images,
+    blocks: retained.length
+  };
+}
+function resultWithOmissionNote(source, maxBytes) {
+  if (source.includes(DURABLE_RESULT_OMITTED_NOTE) && jsonUtf8ByteLength(source) <= maxBytes) return source;
+  const separator = source.length > 0 ? "\n\n" : "";
+  const suffix = `${separator}${DURABLE_RESULT_OMITTED_NOTE}`;
+  if (jsonUtf8ByteLength(suffix) > maxBytes) return fitJsonString(DURABLE_RESULT_OMITTED_NOTE, maxBytes);
+  let low = 0;
+  let high = Math.min(source.length, maxBytes);
+  let best = suffix;
+  while (low <= high) {
+    const midpoint = Math.floor((low + high) / 2);
+    const candidate = `${source.slice(0, midpoint)}${suffix}`;
+    if (jsonUtf8ByteLength(candidate) <= maxBytes) {
+      best = candidate;
+      low = midpoint + 1;
+    } else {
+      high = midpoint - 1;
+    }
+  }
+  return best;
+}
+function boundResult(rawResult, omitted, maxBytes) {
+  const source = typeof rawResult === "string" ? rawResult : "";
+  const valid = rawResult === void 0 || typeof rawResult === "string";
+  const fits = source.length <= maxBytes && jsonUtf8ByteLength(source) <= maxBytes;
+  const mustNote = omitted || !valid || !fits;
+  if (!mustNote) return { result: rawResult, omitted: false };
+  return {
+    result: resultWithOmissionNote(source, maxBytes),
+    omitted: true
+  };
+}
+function withDurableResult(toolCall, result, resultContent) {
+  const next = { ...toolCall };
+  if (result === void 0) delete next.result;
+  else next.result = result;
+  if (resultContent === void 0) delete next.resultContent;
+  else next.resultContent = resultContent;
+  return next;
+}
+function essentialToolCall(toolCall) {
+  const result = {
+    name: boundedToolName(toolCall.name),
+    input: toolCall.input
+  };
+  const id = boundedOptionalIdentifier(toolCall.id);
+  if (id !== void 0) result.id = id;
+  if (toolCall.result !== void 0) result.result = toolCall.result;
+  if (toolCall.resultContent !== void 0) result.resultContent = toolCall.resultContent;
+  if (toolCall.isExecuting !== void 0) result.isExecuting = toolCall.isExecuting;
+  if (toolCall.isError !== void 0) result.isError = toolCall.isError;
+  if (toolCall.startTime !== void 0) result.startTime = toolCall.startTime;
+  if (toolCall.endTime !== void 0) result.endTime = toolCall.endTime;
+  if (toolCall.hidden !== void 0) result.hidden = toolCall.hidden;
+  if (toolCall.hideScreenshot !== void 0) result.hideScreenshot = toolCall.hideScreenshot;
+  if (toolCall.fromSubagent !== void 0) result.fromSubagent = toolCall.fromSubagent;
+  if (toolCall.subagentStopReason !== void 0) result.subagentStopReason = toolCall.subagentStopReason;
+  if (toolCall.batchTerminalSummary !== void 0) result.batchTerminalSummary = toolCall.batchTerminalSummary;
+  if (toolCall.fileChange !== void 0) result.fileChange = fileChangeWithoutHunks(toolCall.fileChange);
+  if (toolCall.backgroundCommand !== void 0) result.backgroundCommand = toolCall.backgroundCommand;
+  if (toolCall.commandOutcome !== void 0) result.commandOutcome = toolCall.commandOutcome;
+  if (toolCall.fileReadOutcome !== void 0) result.fileReadOutcome = toolCall.fileReadOutcome;
+  if (toolCall.httpFetchOutcome !== void 0) result.httpFetchOutcome = toolCall.httpFetchOutcome;
+  return result;
+}
+function countImages(content) {
+  return content?.reduce((count, block) => count + (block.type === "image" ? 1 : 0), 0) ?? 0;
+}
+function fitToolCallToBudget(rawToolCall, availableBytes, availableImages, availableBlocks, limits) {
+  const input2 = boundedInput(rawToolCall.input, Math.min(limits.maxInputBytes, availableBytes));
+  const base = {
+    ...rawToolCall,
+    name: boundedToolName(rawToolCall.name),
+    input: input2
+  };
+  const id = boundedOptionalIdentifier(rawToolCall.id);
+  if (id === void 0) delete base.id;
+  else base.id = id;
+  const retained = retainContent(
+    rawToolCall.resultContent,
+    availableBytes,
+    availableImages,
+    availableBlocks,
+    Math.min(limits.maxBlockBytes, availableBytes)
+  );
+  let boundedResult = boundResult(rawToolCall.result, retained.omitted, limits.maxResultBytes);
+  let candidate = withDurableResult(base, boundedResult.result, retained.content);
+  const initiallyUnchanged = base.id === rawToolCall.id && base.name === rawToolCall.name && input2 === rawToolCall.input && boundedResult.result === rawToolCall.result && retained.content === rawToolCall.resultContent;
+  let reduced = false;
+  const measure = (call) => jsonValueFits(call, availableBytes) ? jsonUtf8ByteLength(call) : Number.POSITIVE_INFINITY;
+  let bytes = measure(candidate);
+  if (bytes > availableBytes && candidate.resultContent?.length) {
+    const content = [...candidate.resultContent];
+    while (bytes > availableBytes && content.length > 0) {
+      reduced = true;
+      content.pop();
+      boundedResult = boundResult(rawToolCall.result, true, limits.maxResultBytes);
+      candidate = withDurableResult(base, boundedResult.result, content.length > 0 ? content : void 0);
+      bytes = measure(candidate);
+    }
+  }
+  if (bytes > availableBytes) {
+    candidate = essentialToolCall(candidate);
+    reduced = true;
+    bytes = measure(candidate);
+  }
+  if (bytes > availableBytes) {
+    candidate = withDurableResult(candidate, resultWithOmissionNote("", limits.maxResultBytes), void 0);
+    reduced = true;
+    bytes = measure(candidate);
+  }
+  if (bytes > availableBytes && candidate.input !== TRUNCATED_INPUT) {
+    candidate = { ...candidate, input: TRUNCATED_INPUT };
+    reduced = true;
+    bytes = measure(candidate);
+  }
+  if (bytes > availableBytes) {
+    return { bytes: 0, images: 0, blocks: 0 };
+  }
+  return {
+    toolCall: initiallyUnchanged && !reduced ? rawToolCall : candidate,
+    bytes,
+    images: countImages(candidate.resultContent),
+    blocks: candidate.resultContent?.length ?? 0
+  };
+}
+function boundToolCallRichContent(toolCalls, limits = DEFAULT_LIMITS, predicate = () => true) {
+  if (!toolCalls?.length) return toolCalls;
+  const resolved = resolveLimits(limits);
+  let remainingBytes = Math.max(0, resolved.maxBytes - JSON_ARRAY_ENVELOPE_BYTES);
+  let remainingImages = resolved.maxImages;
+  let remainingBlocks = resolved.maxBlocks;
+  let selectedRetained = 0;
+  let changed = false;
+  const bounded = [...toolCalls];
+  for (let index = toolCalls.length - 1; index >= 0; index--) {
+    const toolCall = toolCalls[index];
+    if (!predicate(toolCall)) continue;
+    const commaBytes = selectedRetained > 0 ? 1 : 0;
+    const fitted = fitToolCallToBudget(
+      toolCall,
+      Math.max(0, remainingBytes - commaBytes),
+      remainingImages,
+      remainingBlocks,
+      resolved
+    );
+    if (!fitted.toolCall) {
+      bounded[index] = void 0;
+      changed = true;
+      continue;
+    }
+    remainingBytes -= fitted.bytes + commaBytes;
+    remainingImages -= fitted.images;
+    remainingBlocks -= fitted.blocks;
+    selectedRetained++;
+    if (fitted.toolCall !== toolCall) {
+      bounded[index] = fitted.toolCall;
+      changed = true;
+    }
+  }
+  return changed ? bounded.filter((toolCall) => toolCall !== void 0) : toolCalls;
+}
+function boundMessageToolResultContentForDisk(message) {
+  const toolCalls = boundToolCallRichContent(message.toolCalls);
+  const contextCalls = boundToolCallRichContent(message.toolCallsForContext);
+  if (toolCalls === message.toolCalls && contextCalls === message.toolCallsForContext) return message;
+  return {
+    ...message,
+    toolCalls,
+    toolCallsForContext: contextCalls
+  };
 }
 
 // src/core/session/ledgerLineSerializer.ts
@@ -21082,6 +21086,11 @@ var ACTIVE_RUN_STATES2 = /* @__PURE__ */ new Set([
   "running",
   "recovering"
 ]);
+var UNFINISHED_RUN_STATES = /* @__PURE__ */ new Set([
+  ...ACTIVE_RUN_STATES2,
+  "suspended",
+  "stoppedForHandoff"
+]);
 var RUN_FAILURE_STATES = /* @__PURE__ */ new Set([
   "failed",
   "connection-failed"
@@ -21094,8 +21103,9 @@ var RUN_ERROR_KINDS = /* @__PURE__ */ new Set([
 function sanitizeRunErrorKind(value) {
   return RUN_ERROR_KINDS.has(value) ? value : void 0;
 }
+var RUN_INTERRUPT_CAUSES = /* @__PURE__ */ new Set(["app_exit", "backupRestored", "connectionLost"]);
 function sanitizeRunInterruptCause(value) {
-  return value === "app_exit" ? "app_exit" : void 0;
+  return RUN_INTERRUPT_CAUSES.has(value) ? value : void 0;
 }
 function recoverInterruptedUserRun(msg, options) {
   if (msg.role !== "user" || !ACTIVE_RUN_STATES2.has(msg.runState)) return msg;

@@ -1,6 +1,7 @@
 import { readTextFile, readFile as readBinFile, writeTextFile, readDir, exists, stat } from '../fsBridge';
 import { invoke } from '@tauri-apps/api/core';
-import type { ToolDefinition, ToolResultContent } from '../../../types';
+import type { ToolDefinition, ToolResult, ToolResultContent } from '../../../types';
+import { DEVICE_READ_MAX_BYTES, type ReadFileContext } from '@/core/tools/fileOperationHost';
 import { isWindows } from '../../../utils/platform';
 import { ensureParentDir, normalizeSeparators } from '../../../utils/pathUtils';
 import { isSandboxEnabled, isNetworkIsolationEnabled } from '../../sandbox/config';
@@ -19,7 +20,7 @@ import {
   type CommandOutput,
 } from '../helpers/toolHelpers';
 import { invokeTaskCommand } from '../helpers/scopedCommand';
-import { withDocumentReading } from '../fileRead';
+import { withDocumentReading, type BaseReadFileTool } from '../fileRead';
 import { TOOL_NAMES } from '../toolNames';
 import { getI18n, format } from '../../../i18n';
 import { bindWorkspaceFromWrite } from '../../agent/defaultWorkspace';
@@ -94,12 +95,14 @@ const MAX_TEXT_READ_SIZE = 256 * 1024; // 256 KB
 /** Default number of lines to read when file exceeds size limit. */
 const DEFAULT_LINE_LIMIT = 2000;
 
-// fileRead/ wraps this definition: it reads the kinds of file it knows (its index.ts
-// lists them; a PDF is one, so there is no PDF branch below), sets the description
-// and adds its own parameters.
-export const readFileTool: ToolDefinition = withDocumentReading({
+/**
+ * read_file's own code: text files, whole pictures and archives. `fileRead/` wraps it: it
+ * reads the kinds of file it knows (its index.ts lists them), sets the description the
+ * model gets and adds its own parameters.
+ */
+const baseReadFileTool: BaseReadFileTool = {
   name: TOOL_NAMES.READ_FILE,
-  description: 'Read file contents. Supports text files, images (png/jpg/gif/webp — returns visual content), PDFs (text extraction), Office documents (.docx/.xlsx/.pptx — text extraction), and archives (.zip/.tar.gz — lists contents). Text files support offset (start line) and limit (line count) parameters for paginated reading.',
+  description: 'Read file contents. Supports text files, images (png/jpg/gif/webp — returns visual content), and archives (.zip/.tar.gz — lists contents). Text files support offset (start line) and limit (line count) parameters for paginated reading.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -109,8 +112,15 @@ export const readFileTool: ToolDefinition = withDocumentReading({
     },
     required: ['path'],
   },
-  execute: async (input, context) => {
-    const io = context?.files ?? { readFile: readBinFile, readTextFile, stat, exists };
+  execute: readFileContent,
+  isConcurrencySafe: true,
+};
+
+export const readFileTool: ToolDefinition = withDocumentReading(baseReadFileTool);
+
+async function readFileContent(input: Record<string, unknown>, context?: ReadFileContext): Promise<ToolResult> {
+    const files = context?.files;
+    const io = files ?? { readFile: readBinFile, readTextFile, stat, exists };
     const filePath = input.path as string;
     const ext = getFileExtension(filePath);
     const offset = typeof input.offset === 'number' ? Math.max(0, Math.floor(input.offset)) : undefined;
@@ -141,6 +151,10 @@ export const readFileTool: ToolDefinition = withDocumentReading({
         return `Error reading file: File not found: ${filePath}`;
       }
 
+      if (context?.remoteDeviceRead && (await io.stat(filePath)).size > DEVICE_READ_MAX_BYTES) {
+        return `Error: ${getI18n().cloudRun.deviceFileTooLarge}`;
+      }
+
       // --- Image files: return as vision content ---
       if (IMAGE_EXTENSIONS.has(ext)) {
         const mediaType = IMAGE_MEDIA_TYPES[ext] || 'image/png';
@@ -152,9 +166,9 @@ export const readFileTool: ToolDefinition = withDocumentReading({
           return format(getI18n().toolResult.file.imageSkipNoVision, { path: filePath, mediaType });
         }
         const bytes = new Uint8Array(await io.readFile(filePath));
-        const needsNativeResize = Boolean(context?.files && bytes.length > 2 * 1024 * 1024);
+        const needsNativeResize = Boolean(files && bytes.length > 2 * 1024 * 1024);
         const resizedBytes = needsNativeResize
-          ? await context!.files!.processImage(filePath, null, 'fit-width', { width: 1280 }) : null;
+          ? await files!.processImage(filePath, null, 'fit-width', { width: 1280 }) : null;
         if (needsNativeResize && !(resizedBytes instanceof Uint8Array)) throw new Error('Image processing returned no bytes');
         const { data, resized } = resizedBytes instanceof Uint8Array
           ? { data: uint8ArrayToBase64(resizedBytes), resized: true }
@@ -226,9 +240,7 @@ export const readFileTool: ToolDefinition = withDocumentReading({
     } catch (err) {
       return `Error reading file: ${err instanceof Error ? err.message : String(err)}`;
     }
-  },
-  isConcurrencySafe: true,
-});
+}
 
 /**
  * Ensure an HTML document declares UTF-8 so browsers/webviews don't fall back to a

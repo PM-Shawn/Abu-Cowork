@@ -15,7 +15,7 @@
  *      reply to the user's answer may legitimately stop and ask again);
  *   5. the turn's text does not ask the user something ({@link textAsksUser}).
  *
- * The counter belongs to one run and is not persisted.
+ * The counter belongs to one run and can be restored by a persistent host.
  */
 import type { ToolCall } from '../../types';
 import { TOOL_NAMES } from '../tools/toolNames';
@@ -99,13 +99,21 @@ export interface TextOnlyEndTurnNudge {
   observeTurn(observation: TextOnlyEndTurnObservation): boolean;
   /** How many nudges this run has sent so far. */
   readonly count: number;
+  snapshot(): TextOnlyEndTurnNudgeState;
 }
 
-export function createTextOnlyEndTurnNudge(): TextOnlyEndTurnNudge {
-  let count = 0;
-  let sawToolCall = false;
-  let lastBatchAskedUser = false;
+export interface TextOnlyEndTurnNudgeState {
+  count: number;
+  sawToolCall: boolean;
+  lastBatchAskedUser: boolean;
+}
+
+export function createTextOnlyEndTurnNudge(initial?: TextOnlyEndTurnNudgeState): TextOnlyEndTurnNudge {
+  let count = initial?.count ?? 0;
+  let sawToolCall = initial?.sawToolCall ?? false;
+  let lastBatchAskedUser = initial?.lastBatchAskedUser ?? false;
   return {
+    snapshot: () => ({ count, sawToolCall, lastBatchAskedUser }),
     get count() {
       return count;
     },

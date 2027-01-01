@@ -41,6 +41,7 @@ import { REPO_ROOT } from './electronHelpers';
 const STORE_SOURCES = {
   'abu-projects': 'projectStore.ts',
   'abu-schedule': 'scheduleStore.ts',
+  'abu-team': 'teamStore.ts',
   'abu-triggers': 'triggerStore.ts',
 } as const;
 

@@ -6,6 +6,7 @@ import {
   completeGoal,
   createGoal,
   editGoal,
+  normalizeObjective,
   pauseGoal,
   recordGoalRoundOutcome,
   resumeGoal,
@@ -43,6 +44,12 @@ describe('goalTransitions', () => {
 
     it('rejects an empty objective', () => {
       expect(createGoal(undefined, { id: 'g', objective: '   ', maxRounds: 5, now: 1 })).toEqual({ ok: false, error: 'empty-objective' });
+    });
+
+    it('limits objectives by Unicode code point without splitting a surrogate pair', () => {
+      const boundary = 'a'.repeat(1999) + '🚀';
+      expect(normalizeObjective('  ' + boundary + 'more')).toBe(boundary);
+      expect(normalizeObjective('🚀'.repeat(1500))).toBe('🚀'.repeat(1500));
     });
 
     it('truncates an over-long objective', () => {

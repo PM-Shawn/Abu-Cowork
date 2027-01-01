@@ -1,9 +1,10 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { cloudConnection } from '@/core/cloud/connection';
 import { getI18n, initLanguage } from '@/i18n';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useIMChannelStore } from '@/stores/imChannelStore';
@@ -12,6 +13,7 @@ import { useScheduleStore } from '@/stores/scheduleStore';
 import type { IMChannel } from '@/types/imChannel';
 import type { Project } from '@/types/project';
 import { useTeamStore, type Team } from '@/stores/teamStore';
+import { useToastStore } from '@/stores/toastStore';
 import type { ScheduledTask } from '@/types/schedule';
 import { passSettleInterval } from '@/test/dsWindows';
 import ScheduleEditor from './ScheduleEditor';
@@ -115,18 +117,64 @@ describe('ScheduleEditor', () => {
     useDiscoveryStore.setState({ skills: [] });
     useProjectStore.setState({ projects: {} });
     useIMChannelStore.setState({ channels: {} });
-    useScheduleStore.setState({ tasks: {}, selectedTaskId: null, showEditor: false, editingTaskId: null, createTask, updateTask });
+    useScheduleStore.setState({ tasks: {}, cloudTasks: {}, selectedTaskId: null, showEditor: false, editingTaskId: null, createTask, updateTask });
   });
 
   afterEach(() => {
     cleanup();
-    useScheduleStore.setState({ createTask: realActions.createTask, updateTask: realActions.updateTask });
+    vi.restoreAllMocks();
+    useScheduleStore.setState({ cloudTasks: {}, createTask: realActions.createTask, updateTask: realActions.updateTask });
   });
 
   it('shows nothing until it is opened', () => {
     renderEditor();
     expect(screen.queryByText('新建任务')).toBeNull();
     expect(screen.queryByPlaceholderText('例如：每日晨报')).toBeNull();
+  });
+
+  it('defaults to cloud when connected and disables it after choosing a computer folder', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(cloudConnection, 'automationSession').mockReturnValue({
+      serverId: 'server', capabilities: ['schedules'], call: vi.fn(),
+    });
+    openEditor();
+    renderEditor();
+    const { cloud, schedule } = getI18n();
+    expect(select(cloud.runLocation)).toHaveTextContent(cloud.title);
+    expect(screen.getByText(cloud.automationCloudResults)).toBeVisible();
+    expect(screen.queryByRole('combobox', { name: schedule.outputChannel })).toBeNull();
+
+    fireEvent.change(screen.getByPlaceholderText(schedule.workspacePathPlaceholder), { target: { value: '/local/reports' } });
+    expect(select(cloud.runLocation)).toHaveTextContent(cloud.thisComputer);
+    expect(screen.getByText(cloud.automationNeedsCloudFolder)).toBeVisible();
+    expect(screen.getByText(cloud.computerMustBeOn)).toBeVisible();
+    expect(screen.getByRole('combobox', { name: schedule.outputChannel })).toBeVisible();
+    await user.click(select(cloud.runLocation));
+    expect(screen.getByRole('option', { name: cloud.title })).toHaveAttribute('aria-disabled', 'true');
+  });
+
+  it('keeps a cloud task open with its words when the team works on this computer only, and saves one that has the team already', async () => {
+    const user = userEvent.setup();
+    const session = vi.fn(async (_method: string, params: { schedule: ScheduledTask }) => ({ schedule: params.schedule }));
+    vi.spyOn(cloudConnection, 'automationSession').mockReturnValue({ serverId: 'server', capabilities: ['schedules'], call: session as never });
+    seedChoices();
+    const cloudTask: ScheduledTask = { ...FULL_TASK, location: 'cloud', teamId: undefined, workspacePath: undefined, projectId: undefined, outputChannelId: undefined, skillName: undefined };
+    useScheduleStore.setState({ cloudTasks: { 'task-1': cloudTask } });
+    openEditor('task-1');
+    const { unmount } = renderEditor();
+    await pick(user, '交给专家团（可选）', '研究组');
+    await user.click(saveButton());
+    // The list stands in for the visible teams; the team store has no such team.
+    expect(useToastStore.getState().toasts.at(-1)?.title).toBe(getI18n().cloud.teamMissing);
+    expect(session).not.toHaveBeenCalled();
+    expect(promptField()).toHaveValue('汇总本周进展');
+    unmount();
+
+    useScheduleStore.setState({ cloudTasks: { 'task-1': { ...cloudTask, teamId: 'team-1' } } });
+    openEditor('task-1');
+    renderEditor();
+    await user.click(saveButton());
+    await waitFor(() => expect(session).toHaveBeenCalledWith('schedules.upsert', expect.objectContaining({ schedule: expect.objectContaining({ teamId: 'team-1' }) })));
   });
 
   it('opens empty for a new task and cannot save without a name and a prompt', async () => {

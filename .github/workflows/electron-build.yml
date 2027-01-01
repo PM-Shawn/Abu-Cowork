@@ -179,10 +179,17 @@ jobs:
           echo "ABU_ELECTRON_FEED=https://abu-agent.oss-cn-beijing.aliyuncs.com/electron/${FEED_CHANNEL}/" >> "$GITHUB_ENV"
           echo "ABU_OFFICIAL_BUILD=$OFFICIAL_BUILD" >> "$GITHUB_ENV"
 
+      - name: Install Chromium for cloud browser integration tests
+        working-directory: server
+        run: npx --no-install playwright-core install chromium chromium-headless-shell
+
       - name: Gates
         run: |
+          node node_modules/electron/install.js
+          npm run build:cloud-link
           npm run build
           npm run lint
+          npm run check:chromium-projects
           npm test
           npm run parity:check
           npm run electron:bootstrap-test
@@ -497,8 +504,10 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
+          node node_modules/electron/install.js
           npm run build
           npm run lint
+          npm run check:chromium-projects
           npm test
           npm run parity:check
 

@@ -3,19 +3,16 @@
  * Configured offline tools remain visible with reasons. The policy probe is
  * name-only: actual calls still pass parameter, path, site and approval gates.
  */
-import type { ToolDefinition } from '../../types';
 import type { PermissionMode } from '../permissions/permissionMode';
 import { getToolInventory } from './registry';
-import type { InventorySource as CapabilitySource, InventoryReason } from './toolInventory';
+import { classifyConcurrencySafety, type ConcurrencySafety, type InventorySource as CapabilitySource, type InventoryReason } from './toolInventory';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { getCurrentPolicy } from '../enterprise/policy/enforcer';
 import { checkTool } from '../enterprise/policy/matcher';
 
-export type { InventorySource as CapabilitySource, McpErrorCategory } from './toolInventory';
+export type { ConcurrencySafety, InventorySource as CapabilitySource, McpErrorCategory } from './toolInventory';
 export { classifyMcpErrorCategory, sanitizeMcpError, summarizeMcpConnectionError } from './toolInventory';
 export type UnavailableReason = InventoryReason | { kind: 'policy-denied'; reason?: string };
-
-export type ConcurrencySafety = 'safe' | 'unsafe' | 'input-dependent';
 
 export interface CapabilityEntry {
   name: string;
@@ -33,12 +30,6 @@ export interface CapabilitySnapshot {
   permissionMode: PermissionMode;
   computerUseEnabled: boolean;
   entries: CapabilityEntry[];
-}
-
-function classifyConcurrencySafety(tool: ToolDefinition | undefined): ConcurrencySafety {
-  if (!tool) return 'unsafe';
-  if (typeof tool.isConcurrencySafe === 'function') return 'input-dependent';
-  return tool.isConcurrencySafe === true ? 'safe' : 'unsafe';
 }
 
 function policyProbe(name: string): CapabilityEntry['policy'] {

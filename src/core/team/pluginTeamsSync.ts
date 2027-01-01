@@ -3,6 +3,13 @@ import { useTeamStore } from '@/stores/teamStore';
 import { getLocale, subscribeLanguage } from '@/i18n';
 import { loadPluginTeams } from './pluginTeams';
 
+let latestLoad: Promise<void> | undefined;
+
+/** The latest load of the plugins' teams; undefined until the first one begins. */
+export function pluginTeamsLoad(): Promise<void> | undefined {
+  return latestLoad;
+}
+
 /**
  * Keep the team store's plugin teams in step with the plugin records: a
  * (re)load runs whenever the install records, their activation or the UI
@@ -19,7 +26,7 @@ export function initPluginTeamsSync(): () => void {
     const { installed, activationByKey, activationReady } = usePluginStore.getState();
     if (!activationReady) return;
     const current = ++generation;
-    void loadPluginTeams(installed, activationByKey, getLocale()).then((teams) => {
+    latestLoad = loadPluginTeams(installed, activationByKey, getLocale()).then((teams) => {
       if (current === generation) useTeamStore.getState().setPluginTeams(teams);
     });
   };
@@ -31,5 +38,6 @@ export function initPluginTeamsSync(): () => void {
   return () => {
     unsubscribePlugins();
     unsubscribeLanguage();
+    latestLoad = undefined;
   };
 }

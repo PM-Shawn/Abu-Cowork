@@ -14,7 +14,7 @@
  */
 
 import { llmCall } from '../llm/llmCall';
-import { useChatStore } from '../../stores/chatStore';
+import { getConversationReader } from '@/core/agent/ports/conversationReader';
 
 export type ReviewRisk = 'low' | 'medium' | 'high' | 'critical';
 export type ReviewDecision = 'allow' | 'escalate' | 'deny';
@@ -48,7 +48,7 @@ function mapRiskToDecision(risk: ReviewRisk): ReviewDecision {
 /** Pull the most recent user-message text from the active conversation. */
 function recentUserIntent(conversationId?: string): string {
   if (!conversationId) return '';
-  const conv = useChatStore.getState().conversations[conversationId];
+  const conv = getConversationReader().getConversation(conversationId);
   if (!conv) return '';
   for (let i = conv.messages.length - 1; i >= 0; i--) {
     const m = conv.messages[i];

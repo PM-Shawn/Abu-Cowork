@@ -118,7 +118,6 @@ async function jumpToConversation(id: string): Promise<void> {
     void chat.switchConversation(id);
     useSettingsStore.getState().setViewMode('chat');
     useNoticeBadgeStore.getState().clear(id);
-    chat.clearCompletedStatus(id);
   } catch {
     // Non-critical
   }

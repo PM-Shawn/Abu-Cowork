@@ -1,4 +1,7 @@
-import { useState, useEffect, useId, useMemo } from 'react';
+import { useState, useEffect, useId, useMemo, useRef } from 'react';
+import AutomationFolderField from '@/components/cloud/AutomationFolderField';
+import AutomationLocationField from '@/components/cloud/AutomationLocationField';
+import CloudWebhookAddress from '@/components/cloud/CloudWebhookAddress';
 import { Button, IconButton } from '@/components/ds/button';
 import { Checkbox } from '@/components/ds/checkbox';
 import { Dialog, DialogClose } from '@/components/ds/dialog';
@@ -10,6 +13,9 @@ import { Select } from '@/components/ds/select';
 import { TextArea } from '@/components/ds/text-area';
 import { TextField } from '@/components/ds/text-field';
 import { outputSender } from '@/core/im/outputSender';
+import { reportAutomationError } from '@/core/cloud/automationConnection';
+import { saveCloudTrigger, triggerLocation } from '@/core/cloud/scheduleLocation';
+import { useAutomationSession } from '@/hooks/useCloudConnection';
 import { getOutputPlatformOptions } from '@/core/im/platformLabels';
 import { triggerEngine } from '@/core/trigger/triggerEngine';
 import { normalizeTriggerCapability } from '@/core/trigger/triggerCapability';
@@ -17,10 +23,12 @@ import { useI18n } from '@/i18n';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useIMChannelStore } from '@/stores/imChannelStore';
 import { useProjectStore } from '@/stores/projectStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import { useTriggerStore } from '@/stores/triggerStore';
 import type { EditorTemplateDefaults } from '@/stores/triggerStore';
 import type { Trigger, TriggerCapability, TriggerFilterType, TriggerSourceType, OutputPlatform, OutputExtractMode } from '@/types/trigger';
 import type { IMListenScope } from '@/types/trigger';
+import type { AutomationLocation } from '@/types/schedule';
 
 const SOURCE_TYPES: TriggerSourceType[] = ['http', 'file', 'cron', 'im'];
 const FILTER_TYPES: TriggerFilterType[] = ['always', 'keyword', 'regex'];
@@ -38,6 +46,7 @@ interface Fields {
   prompt: string;
   sourceType: TriggerSourceType;
   fileWatchPath: string;
+  fileFolderId: string;
   fileEvents: string[];
   filePattern: string;
   cronInterval: number;
@@ -52,6 +61,7 @@ interface Fields {
   filterField: string;
   skillName: string;
   workspacePath: string;
+  cloudFolderId: string;
   projectId: string;
   debounceEnabled: boolean;
   debounceSeconds: number;
@@ -83,6 +93,7 @@ function fieldsOf(trigger: Trigger | null, template: EditorTemplateDefaults | nu
     prompt: trigger ? trigger.action.prompt : template?.prompt ?? '',
     sourceType: trigger ? trigger.source.type : template?.sourceType ?? 'http',
     fileWatchPath: file?.path ?? '',
+    fileFolderId: file?.cloudFolderId ?? '',
     fileEvents: file?.events ?? ['create', 'modify'],
     filePattern: file?.pattern ?? '',
     cronInterval: source?.type === 'cron' ? source.intervalSeconds : 60,
@@ -96,6 +107,7 @@ function fieldsOf(trigger: Trigger | null, template: EditorTemplateDefaults | nu
     filterField: trigger?.filter.field ?? '',
     skillName: trigger?.action.skillName ?? '',
     workspacePath: trigger?.action.workspacePath ?? '',
+    cloudFolderId: trigger?.action.cloudFolderId ?? '',
     projectId: trigger?.projectId ?? '',
     debounceEnabled: trigger ? trigger.debounce.enabled : true,
     debounceSeconds: trigger ? trigger.debounce.windowSeconds : 300,
@@ -154,7 +166,9 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
 }) {
   const { t } = useI18n();
   const id = useId();
-  const { showEditor, editingTriggerId, editorTemplateDefaults, closeEditor, createTrigger, updateTrigger, triggers, setSelectedTriggerId } =
+  const session = useAutomationSession();
+  const cloudReady = session?.capabilities.includes('triggers') === true;
+  const { showEditor, editingTriggerId, editorTemplateDefaults, closeEditor, createTrigger, updateTrigger, triggers, cloudTriggers, pendingAdoptions, setSelectedTriggerId } =
     useTriggerStore();
   const skills = useDiscoveryStore((s) => s.skills);
   const channelsMap = useIMChannelStore((s) => s.channels);
@@ -165,7 +179,8 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
     [projectsMap]
   );
 
-  const editingTrigger = editingTriggerId ? triggers[editingTriggerId] : null;
+  const editingTrigger = editingTriggerId ? cloudTriggers[editingTriggerId] ?? triggers[editingTriggerId] : null;
+  const originalLocation = editingTrigger ? editingTrigger.location ?? 'device' : undefined;
   const editingCapability = normalizeTriggerCapability(editingTrigger?.action.capability);
 
   // Form state
@@ -179,11 +194,14 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
   const [testPushStatus, setTestPushStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
   const [testPushError, setTestPushError] = useState('');
   const [copied, setCopied] = useState(false);
+  const [preferredLocation, setPreferredLocation] = useState<AutomationLocation>();
+  const [saving, setSaving] = useState(false);
+  const draftId = useRef<string | null>(null);
 
   const {
-    name, description, prompt, sourceType, fileWatchPath, fileEvents, filePattern, cronInterval,
+    name, description, prompt, sourceType, fileWatchPath, fileFolderId, fileEvents, filePattern, cronInterval,
     imChannelId, imListenScope, imChatId, imSenderMatch, filterType, keywords, regexPattern, filterField,
-    skillName, workspacePath, projectId, debounceEnabled, debounceSeconds, quietHoursEnabled, quietHoursStart,
+    skillName, workspacePath, cloudFolderId, projectId, debounceEnabled, debounceSeconds, quietHoursEnabled, quietHoursStart,
     quietHoursEnd, capability, outputEnabled, outputTarget, outputPlatform, outputWebhookUrl, outputChannelId,
     outputChatIds, outputUserIds, outputExtractMode, outputCustomTemplate, outputCustomHeaders,
   } = fields;
@@ -195,9 +213,8 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
   // is open leaves the form alone: the listener is read from the store here, not subscribed to.
   useEffect(() => {
     if (!showEditor) return;
-    const triggerToEdit = editingTriggerId
-      ? useTriggerStore.getState().triggers[editingTriggerId] ?? null
-      : null;
+    const { triggers, cloudTriggers } = useTriggerStore.getState();
+    const triggerToEdit = editingTriggerId ? cloudTriggers[editingTriggerId] ?? triggers[editingTriggerId] ?? null : null;
     // Apply template defaults if provided, otherwise reset to blank
     const next = fieldsOf(triggerToEdit, triggerToEdit ? null : editorTemplateDefaults);
     setFields(next);
@@ -206,6 +223,8 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
     setTestPushStatus('idle');
     setTestPushError('');
     setCopied(false);
+    setPreferredLocation(undefined);
+    draftId.current = null;
   }, [editingTriggerId, showEditor, editorTemplateDefaults]);
 
   // The listener the window is about: the store's while it is open, the held one while it fades.
@@ -213,7 +232,7 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
   const offersCustom = showEditor ? editingCapability === 'custom' : held.custom;
 
   // P0-3: Duplicate name check
-  const isDuplicateName = name.trim() && Object.values(triggers).some(
+  const isDuplicateName = name.trim() && [...Object.values(triggers), ...Object.values(cloudTriggers)].some(
     (t) => t.name === name.trim() && t.id !== editingId
   );
 
@@ -264,20 +283,26 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
     ? `http://127.0.0.1:${triggerEngine.getServerPort() ?? 18080}/im/${selectedIMChannel.platform}/webhook`
     : '';
 
-  const dirty = showEditor && opened !== null && (Object.keys(opened) as (keyof Fields)[]).some((key) => !same(fields[key], opened[key]));
+  const effectiveWorkspace = (projectsMap[projectId]?.workspacePath || workspacePath).trim();
+  const location = triggerLocation({
+    connected: cloudReady, existing: preferredLocation ?? (sourceType === editingTrigger?.source.type ? originalLocation : undefined),
+    workspacePath: effectiveWorkspace, source: sourceType, cloudFolderId: fileFolderId,
+  });
+  const needsCloud = location === 'cloud' || originalLocation === 'cloud';
+  const localFolder = !!effectiveWorkspace || (sourceType === 'file' && !!fileWatchPath.trim() && !fileFolderId);
+  const dirty = showEditor && opened !== null && ((preferredLocation !== undefined && location !== originalLocation)
+    || (Object.keys(opened) as (keyof Fields)[]).some((key) => !same(fields[key], opened[key])));
 
   const canSave = Boolean(name.trim()) && Boolean(prompt.trim())
-    && !(sourceType === 'file' && !fileWatchPath.trim())
+    && !(sourceType === 'file' && !fileWatchPath.trim() && !fileFolderId)
     && !(sourceType === 'im' && !imChannelId)
-    && !isDuplicateName;
+    && !isDuplicateName && !saving && !(editingTriggerId && pendingAdoptions[editingTriggerId])
+    && (!needsCloud || cloudReady) && !(location === 'cloud' && localFolder);
 
-  const handleSave = () => {
+  const handleSave = async () => {
     // The window stays on the page while it fades out; a key press there saves nothing.
     if (!showEditor) return;
-    if (!name.trim() || !prompt.trim()) return;
-    if (sourceType === 'file' && !fileWatchPath.trim()) return;
-    if (sourceType === 'im' && !imChannelId) return;
-    if (isDuplicateName) return;
+    if (!canSave) return;
 
     const keywordList = keywords
       .split(/[,，]/)
@@ -291,15 +316,12 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
       field: filterField || undefined,
     };
 
-    // Resolve effective workspace: project's path takes priority
-    const effectiveWorkspace = projectId
-      ? useProjectStore.getState().projects[projectId]?.workspacePath || workspacePath
-      : workspacePath;
-
+    const actionFolder = location === 'cloud' ? cloudFolderId || (sourceType === 'file' ? fileFolderId : '') : '';
     const action = {
       prompt: prompt.trim(),
       skillName: skillName || undefined,
       workspacePath: effectiveWorkspace || undefined,
+      ...(actionFolder ? { cloudFolderId: actionFolder } : {}),
       capability,
       permissions: capability === 'custom' ? editingTrigger?.action.permissions : undefined,
     };
@@ -333,7 +355,7 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
 
     const source =
       sourceType === 'file'
-        ? { type: 'file' as const, path: fileWatchPath, events: fileEvents as ('create' | 'modify' | 'delete')[], pattern: filePattern || undefined }
+        ? { type: 'file' as const, path: fileWatchPath.trim() || '.', ...(fileFolderId ? { cloudFolderId: fileFolderId } : {}), events: fileEvents as ('create' | 'modify' | 'delete')[], pattern: filePattern || undefined }
         : sourceType === 'cron'
           ? { type: 'cron' as const, intervalSeconds: Math.max(10, cronInterval) }
           : sourceType === 'im'
@@ -346,6 +368,29 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
               }
             : { type: 'http' as const };
 
+    if (needsCloud && session) {
+      const now = Date.now();
+      const draft: Trigger = {
+        id: editingTriggerId ?? (draftId.current ??= crypto.randomUUID()),
+        status: editingTrigger?.status ?? 'active', createdAt: editingTrigger?.createdAt ?? now,
+        timezone: editingTrigger?.timezone, updatedAt: now, runs: [], totalRuns: 0, location,
+        name: name.trim(), description: description.trim() || undefined, source, filter, action,
+        debounce, quietHours, output, projectId: projectId || undefined,
+      };
+      setSaving(true);
+      void saveCloudTrigger(session, draft).then(() => {
+        setSelectedTriggerId(draft.id);
+        closeEditor();
+      }, reportAutomationError).finally(() => setSaving(false));
+      return;
+    }
+
+    const workspace = effectiveWorkspace || (source.type === 'file' && source.path);
+    if (workspace) {
+      await registerProject(workspace);
+      const editor = useTriggerStore.getState();
+      if (!editor.showEditor || editor.editingTriggerId !== editingTriggerId) return;
+    }
     if (editingTriggerId) {
       updateTrigger(editingTriggerId, {
         name: name.trim(),
@@ -408,7 +453,7 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
   return (
     <Dialog
       open={showEditor}
-      onOpenChange={(next) => { if (!next) closeEditor(); }}
+      onOpenChange={(next) => { if (!next && !saving) closeEditor(); }}
       title={editingId ? t.trigger.editTrigger : t.trigger.newTrigger}
       // Wide enough for the four sources in one row, in English as well; the same width as the task editor.
       size="lg"
@@ -418,7 +463,7 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
       footer={(
         <>
           <DialogClose asChild><Button variant="plain">{t.common.cancel}</Button></DialogClose>
-          <Button variant="primary" disabled={!canSave} onClick={handleSave}>
+          <Button variant="primary" disabled={!canSave} busy={saving} onClick={handleSave}>
             {t.common.save}
           </Button>
         </>
@@ -460,14 +505,28 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
           <SegmentedControl
             label={t.trigger.sourceType}
             value={sourceType}
-            onValueChange={(next) => set('sourceType', next as TriggerSourceType)}
+            onValueChange={(next) => { set('sourceType', next as TriggerSourceType); setPreferredLocation(undefined); }}
             options={SOURCE_TYPES.map((st) => ({ value: st, label: sourceLabels[st] }))}
           />
         </div>
+        <AutomationLocationField value={location} onChange={setPreferredLocation} connected={!!session}
+          cloudDisabled={!cloudReady || localFolder || sourceType === 'im' || (sourceType === 'file' && !fileFolderId)}
+          deviceDisabled={(sourceType === 'file' && !!fileFolderId) || (sourceType === 'http' && cloudReady && originalLocation !== 'device')}
+          localFolder={localFolder && sourceType !== 'im'} />
+        {showEditor && editingTrigger?.location === 'cloud' && editingTrigger.source.type === 'http' && sourceType === 'http' && (
+          <CloudWebhookAddress session={session} triggerId={editingTrigger.id} />
+        )}
 
         {/* File source fields */}
         {sourceType === 'file' && (
           <>
+            {showEditor && cloudReady && session?.capabilities.includes('cloudFolders') && (
+              <AutomationFolderField session={session} value={fileFolderId} onChange={(next) => {
+                set('fileFolderId', next);
+                set('fileWatchPath', '');
+                if (next) { set('workspacePath', ''); set('projectId', ''); }
+              }} />
+            )}
             <div>
               <label htmlFor={`${id}-file-path`} className={FIELD_LABEL}>{t.trigger.filePath}</label>
               <TextField
@@ -750,7 +809,7 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
         </div>
 
         {/* Output config */}
-        <div className="border-t border-separator pt-4">
+        {location !== 'cloud' && <div className="border-t border-separator pt-4">
           <Checkbox
             checked={outputEnabled}
             onCheckedChange={(next) => set('outputEnabled', next)}
@@ -917,7 +976,7 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
               )}
             </div>
           )}
-        </div>
+        </div>}
 
         {/* Skill binding */}
         {skills.length > 0 && (
@@ -971,11 +1030,17 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
           <TextField
             id={`${id}-workspace`}
             value={projectId ? (useProjectStore.getState().projects[projectId]?.workspacePath || workspacePath) : workspacePath}
-            onChange={(e) => set('workspacePath', e.target.value)}
+            onChange={(e) => { set('workspacePath', e.target.value); set('cloudFolderId', ''); }}
             placeholder={t.trigger.workspacePathPlaceholder}
             disabled={!!projectId}
           />
         </div>
+        {showEditor && cloudReady && session?.capabilities.includes('cloudFolders') && sourceType !== 'im' && sourceType !== 'file' && (
+          <AutomationFolderField session={session} value={cloudFolderId} onChange={(next) => {
+            set('cloudFolderId', next);
+            if (next) { set('workspacePath', ''); set('projectId', ''); setPreferredLocation('cloud'); }
+          }} />
+        )}
       </div>
     </Dialog>
   );

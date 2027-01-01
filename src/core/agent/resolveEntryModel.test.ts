@@ -6,6 +6,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { resolveEntryModel } from './resolveEntryModel';
+import { resolveRuntimeModelIdentity } from './runtimeModelIdentity';
 import type { SettingsState } from '@/stores/settingsStore';
 import type { RouteResult } from './orchestrator';
 
@@ -54,6 +55,16 @@ describe('resolveEntryModel', () => {
       settingsForModel,
     );
     expect(effectiveModelId).toBe('model-a');
+  });
+
+  it('gives a team leader its own model in a run that carries the identity of its model, and refuses another identity', () => {
+    const base = makeSettings();
+    const settings = { ...base, providers: base.providers.map(provider => ({ ...provider, baseUrl: 'https://models.test' })) };
+    const identity = resolveRuntimeModelIdentity(settings, settings.activeModel);
+    const leader = makeRoute({ type: 'agent', definition: { model: 'model-b' } as never });
+    expect(resolveEntryModel(leader, settings, identity)).toMatchObject({ effectiveModelId: 'model-b', entryModelDeclared: { supportsTools: false } });
+    expect(resolveEntryModel(makeRoute(), settings, identity).effectiveModelId).toBe('model-a');
+    expect(() => resolveEntryModel(leader, settings, { ...identity, modelId: 'model-b' })).toThrow('does not match');
   });
 
   it("an 'agent' route cannot borrow a model from a different provider", () => {

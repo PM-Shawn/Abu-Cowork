@@ -15,6 +15,14 @@ export interface InventoryCandidate {
   unavailableReasons: InventoryReason[];
 }
 
+export type ConcurrencySafety = 'safe' | 'unsafe' | 'input-dependent';
+
+export function classifyConcurrencySafety(tool: ToolDefinition | undefined): ConcurrencySafety {
+  if (!tool) return 'unsafe';
+  if (typeof tool.isConcurrencySafe === 'function') return 'input-dependent';
+  return tool.isConcurrencySafe === true ? 'safe' : 'unsafe';
+}
+
 /** Merge known and live definitions without losing a disabled gate. Builtins win. */
 export function mergeToolInventory(candidates: readonly InventoryCandidate[]): InventoryCandidate[] {
   const entries = new Map<string, InventoryCandidate>();

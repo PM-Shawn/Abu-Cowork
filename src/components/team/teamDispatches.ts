@@ -3,7 +3,9 @@ import type { ExecutionStep, ExecutionStepSnapshot, TaskExecution } from '@/type
 import type { BatchEntry, BatchTaskStatus } from '@/stores/batchProgressStore';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { MEMBER_INSTRUCTION_STEP } from '@/core/agent/dispatchInput';
+import { cloudTaskStatuses } from '@/core/agent/agentBatch';
 import { normalizeBatchTerminalSummary } from '@/core/agent/batchTerminalSummary';
+import { savedMemberSteps } from '@/components/chat/batchProgressViewModel';
 
 export type DispatchStatus = 'running' | 'completed' | 'error' | 'unknown' | 'interrupted';
 
@@ -22,7 +24,30 @@ export interface MemberDispatch {
   /** Latest child step start/end seen (live source only) — drives the stall hint. */
   lastActivityAt?: number;
   live: boolean;
+  /** How the server knows a hand-off of the run it works on. */
+  cloud?: CloudExpert;
 }
+
+/** One expert of a cloud run. */
+export interface CloudExpert {
+  runId: string;
+  /** The name `tasks.stopExpert` takes. */
+  expert: string;
+}
+
+/** The expert a call of a cloud run started: a batch numbers its experts. */
+export function cloudExpert(runId: string, call: Pick<ToolCall, 'id' | 'name'>, taskIndex: number): CloudExpert {
+  return { runId, expert: call.name === TOOL_NAMES.RUN_AGENT_BATCH ? `${call.id}:${taskIndex}` : call.id };
+}
+
+/** What stops this hand-off alone; undefined for one that has ended or that nobody can stop from here. */
+export function stopTargetOf(dispatch: MemberDispatch): StopTarget | undefined {
+  if (dispatch.status !== 'running') return undefined;
+  return dispatch.cloud ?? (dispatch.live ? { key: dispatch.key } : undefined);
+}
+
+/** A hand-off of this computer by its key, or an expert of a cloud run. */
+export type StopTarget = { key: string } | CloudExpert;
 
 function stepStatus(status: ExecutionStep['status'] | ExecutionStepSnapshot['status']): DispatchStatus {
   if (status === 'running' || status === 'pending') return 'running';
@@ -232,6 +257,46 @@ function fromToolCall(call: ToolCall, conversationId: string, message: Message, 
 }
 
 /**
+ * The hand-offs of a call the server works on, which has no result yet. The saved steps count what
+ * each member did; the call's record names the tasks of a batch that ended.
+ */
+function fromCloudCall(call: ToolCall, conversationId: string, message: Message, runId: string, messages: readonly Message[]): MemberDispatch[] {
+  const identity: BatchIdentity = { conversationId, assistantMessageId: message.id, batchToolCallId: call.id };
+  const steps = savedMemberSteps(messages, call.id).filter((step) => step.toolName !== MEMBER_INSTRUCTION_STEP);
+  const base = { identity, startTime: call.startTime ?? message.timestamp, live: false };
+  if (call.name === TOOL_NAMES.RUN_AGENT_BATCH) {
+    const tasks = batchInputTasks(call.input);
+    const summary = normalizeBatchTerminalSummary(call.batchTerminalSummary, { conversationId, batchToolCallId: call.id });
+    const ended = new Map(summary?.tasks.map((task) => [task.taskIndex, task.status]));
+    const statuses = cloudTaskStatuses(tasks.map((_, index) => ended.get(index)), call.input?.concurrency);
+    return tasks.flatMap((task, taskIndex) => task.agent ? [{
+      ...base,
+      key: `${call.id}:${taskIndex}`,
+      agent: task.agent,
+      kind: 'batch' as const,
+      taskIndex,
+      label: task.label,
+      status: fromBatchTaskStatus(statuses[taskIndex]),
+      stepCount: steps.filter((step) => step.batchTask?.index === taskIndex).length,
+      cloud: cloudExpert(runId, call, taskIndex),
+    }] : []);
+  }
+  const agent = call.input?.agent_name;
+  if (call.name !== TOOL_NAMES.DELEGATE_TO_AGENT || typeof agent !== 'string' || !agent) return [];
+  return [{
+    ...base,
+    key: `${call.id}:0`,
+    agent,
+    kind: 'delegate',
+    taskIndex: 0,
+    label: delegateLabel({ label: agent, toolInput: call.input }),
+    status: 'running',
+    stepCount: steps.length,
+    cloud: cloudExpert(runId, call, 0),
+  }];
+}
+
+/**
  * Every hand-off in a conversation, live first (taskExecutionStore) then the
  * persisted message snapshots, de-duplicated by tool call + task index.
  */
@@ -241,6 +306,8 @@ export function collectMemberDispatches(params: {
   messages: readonly Message[];
   /** Live run_agent_batch progress (batchProgressStore). */
   batches?: readonly BatchEntry[];
+  /** Whether the server works on the turn `loopId` now. */
+  cloudTurnActive?: (loopId: string) => boolean;
 }): MemberDispatch[] {
   const seen = new Map<string, MemberDispatch>();
   const batches = params.batches ?? [];
@@ -257,6 +324,15 @@ export function collectMemberDispatches(params: {
       for (const d of fromStep(step, params.conversationId, undefined, true, step.startTime ?? exec.startTime, sourcesOf(step))) {
         seen.set(d.key, d);
       }
+    }
+  }
+  // The saved steps of a call at work on the server read as completed, so the call itself comes first.
+  for (const message of params.messages) {
+    const { loopId } = message;
+    if (message.role !== 'assistant' || !loopId || !params.cloudTurnActive?.(loopId)) continue;
+    for (const call of message.toolCalls ?? []) {
+      if (call.result !== undefined) continue;
+      for (const d of fromCloudCall(call, params.conversationId, message, loopId, params.messages)) seen.set(d.key, d);
     }
   }
   // Persistence clears isStreaming, but the shell marks the triggering user

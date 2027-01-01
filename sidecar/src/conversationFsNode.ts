@@ -37,7 +37,6 @@ import * as nodeFs from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import type { ConversationFsPrimitives } from '@/core/session/conversationWriter';
-import { exists, mkdir, readDir, remove, stat } from './shims/pluginFsRun';
 
 /** errno values a directory fsync may fail with on a filesystem that has no such operation. */
 export const TOLERATED_DIRECTORY_FSYNC_ERRNOS: readonly string[] = [
@@ -116,11 +115,15 @@ export function createNodeConversationFs(overrides: Partial<NodeConversationFsIo
   }
 
   return {
-    exists: (p) => exists(p),
-    mkdir: (p, options) => mkdir(p, options),
-    remove: (p, options) => remove(p, options),
-    readDir: async (p) => (await readDir(p)).map((entry) => ({ name: entry.name, isDirectory: entry.isDirectory })),
-    stat: async (p) => ({ size: (await stat(p)).size }),
+    exists: target => nodeFs.access(target).then(() => true, (error: unknown) => {
+      if (errnoOf(error) === 'ENOENT') return false;
+      throw error;
+    }),
+    mkdir: async (target, options) => { await nodeFs.mkdir(target, options); },
+    remove: (target, options) => nodeFs.rm(target, options),
+    readDir: async target => (await nodeFs.readdir(target, { withFileTypes: true }))
+      .map(entry => ({ name: entry.name, isDirectory: entry.isDirectory() })),
+    stat: async target => ({ size: (await nodeFs.stat(target)).size }),
 
     async readTextFile(target) {
       await refuseLinkWithoutNoFollow(target);

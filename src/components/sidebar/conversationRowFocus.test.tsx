@@ -17,14 +17,14 @@ function Rows({ start, withNewTask = true, menu = false }: { start: string[]; wi
   useEffect(() => {
     focus = rowFocus;
     leave = (id) => {
-      rowFocus.note(id);
+      rowFocus.capture(id)();
       setIds((current) => current.filter((candidate) => candidate !== id));
     };
   }, [rowFocus]);
   return (
     <>
       {withNewTask && <Button data-sidebar-action="new-task">New task</Button>}
-      {ids.map((id) => <Button key={id} {...conversationRowProps(id)}>{id}</Button>)}
+      {ids.map((id) => <Button key={id} {...conversationRowProps(id, 'recent')}>{id}</Button>)}
       <Button>Elsewhere</Button>
       {menu && <div role="menu"><Button>Delete</Button></div>}
     </>
@@ -190,12 +190,12 @@ describe('useConversationRowFocus, several lists on the page', () => {
       lists[name] = {
         focus: rowFocus,
         leave: (id) => {
-          rowFocus.note(id);
+          rowFocus.capture(id)();
           setIds((current) => current.filter((candidate) => candidate !== id));
         },
       };
     }, [name, rowFocus]);
-    return <div data-row-menus="">{ids.map((id) => <Button key={id} {...conversationRowProps(id)}>{id}</Button>)}</div>;
+    return <div data-row-menus="">{ids.map((id) => <Button key={id} {...conversationRowProps(id, name)}>{id}</Button>)}</div>;
   }
 
   function Sidebar({ project, next = [], recent, menu = false }: { project: string[]; next?: string[]; recent: string[]; menu?: boolean }) {

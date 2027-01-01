@@ -45,6 +45,15 @@ test('setup:electron-dev runs copy-resources so every browser-artifact digest ge
   );
 });
 
+test('setup and desktop packaging build the cloud native module', () => {
+  const setup = readFileSync(path.join(repoRoot, 'scripts', 'setup-electron-dev.mjs'), 'utf8');
+  assert.ok(setup.includes("'build:cloud-link'"));
+  assert.equal(packageJson.scripts['build:cloud-link'], 'node link-native/build.mjs');
+  for (const command of ['prepack:electron', 'predist:electron', 'predist:electron:windows']) {
+    assert.equal(packageJson.scripts[command], 'npm run build:cloud-link');
+  }
+});
+
 test('the host-ui gate provisions the browser automation runtime itself', () => {
   // The DOM-action tests in electron:host-ui-test (dialogs, downloads, frames)
   // reach browserHost.cjs's loadAutomationRuntime(), which reads

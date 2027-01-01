@@ -12,8 +12,8 @@ export interface PresentedFile {
 
 /**
  * The files a turn hands to the user, read from its finished tool calls:
- * what present_files declared, plus the outputs of generate_image and
- * process_image. A present_files call counts when its result lists one
+ * what present_files declared, plus the outputs of generate_image, edit_image
+ * and process_image. A present_files call counts when its result lists one
  * presented path per file it was given; the path comes from the result and
  * the description from the input at the same position. A path keeps the
  * position of its first appearance and takes the description of its latest one.
@@ -46,7 +46,7 @@ export function collectPresentedFiles(toolCalls: readonly ToolCall[]): Presented
       continue;
     }
 
-    if (tc.name === TOOL_NAMES.GENERATE_IMAGE || tc.name === TOOL_NAMES.PROCESS_IMAGE) {
+    if (tc.name === TOOL_NAMES.GENERATE_IMAGE || tc.name === TOOL_NAMES.EDIT_IMAGE || tc.name === TOOL_NAMES.PROCESS_IMAGE) {
       // Only a path the tool announced counts; the requested output_path of a
       // call that did not report success is not a deliverable.
       const outputPath = mediaToolAnnouncedPath(tc);

@@ -74,6 +74,16 @@ bash scripts/enterprise-leak-guard.sh
 
 ## 3. Release
 
+The server packages need this set up once, before the first release that has them:
+
+- [ ] The repository secret `ABU_RELEASE_SIGNING_KEY` holds the Ed25519 private key
+      (PEM) that signs the server's release manifest. Keep a copy offline: an
+      installed server takes updates signed with this key only.
+- [ ] The OSS bucket allows `GET` from any origin (CORS), so the app can read
+      `server/latest.json`.
+- [ ] After the images were pushed for the first time, `abu-server`, `abu-task` and
+      `abu-connector` are public packages on `ghcr.io`.
+
 ```bash
 git push origin dev
 git checkout main && git pull --ff-only origin main
@@ -89,9 +99,10 @@ git rev-list --left-right --count origin/dev...origin/main  # expect 0 0
 ## 4. CI does the rest (automatic, ~40 min)
 
 `Release` workflow: `preflight` → native Electron builds (mac arm64 + mac x64 +
-Windows x64) → macOS sign/notarize + Windows installed smoke → stage and
-byte-verify all artifacts → publish the three Electron self-update feeds →
-switch the Tauri `latest.json` last.
+Windows x64) and the server packages → macOS sign/notarize + Windows installed
+smoke → publish the server images, installers and `server/latest.json` → stage
+and byte-verify all app artifacts → publish the three Electron self-update
+feeds → switch the Tauri `latest.json` last.
 
 - [ ] Confirm the `Release` run started (`gh run list --workflow=release.yml` or GitHub Actions UI).
 - [ ] Do not manually create a second Release. CI prepares a draft, uploads and
@@ -103,6 +114,8 @@ switch the Tauri `latest.json` last.
 - [ ] Confirm the GitHub Release contains the two DMGs and Windows setup EXE.
 - [ ] Confirm all three public Electron feeds reference the release version and
       each feed artifact plus its external `.blockmap` returns HTTP 200.
+- [ ] On a clean Linux server, install with the command the app shows, pair the app,
+      and run one cloud task.
 - [ ] Real-machine smoke the published build (especially Windows / a machine without Node).
 - [ ] Keep v0.33.0 artifacts and the pre-release root `latest.json` available
       throughout the v0.34 transition window.

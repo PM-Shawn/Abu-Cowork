@@ -29,6 +29,8 @@ const fs = require('node:fs');
 const { safeStorage } = require('electron');
 const { abuAppDataDir } = require('./appEnv.cjs');
 const { secretStoreFileName } = require('./devShellIdentity.cjs');
+const { DEVICE_KEY_SECRET } = require('./cloud/deviceKey.cjs');
+const { protectMainDirectory } = require('./fsHost.cjs');
 
 /** @type {string | null} */
 let filePath = null;
@@ -137,6 +139,7 @@ function initSecretStore(app) {
     /* best-effort; write path below will surface a real error if this failed */
   }
   filePath = path.join(dir, secretStoreFileName({ isPackaged: app.isPackaged }));
+  protectMainDirectory(path.join(dir, 'cloud'));
 
   try {
     encryptionAvailable = safeStorage.isEncryptionAvailable() && safeStorage.getSelectedStorageBackend?.() !== 'basic_text';
@@ -154,6 +157,11 @@ function initSecretStore(app) {
   }
 
   loadFromDisk();
+  const devicePath = deviceKeyPath();
+  if (store.has(DEVICE_KEY_SECRET)) {
+    if (!fs.existsSync(devicePath)) writeDeviceCiphertext(Buffer.from(store.get(DEVICE_KEY_SECRET), 'base64'));
+    del(DEVICE_KEY_SECRET);
+  }
 
   if (failedKeys.size > 0) {
     warn(
@@ -249,6 +257,7 @@ const SECRET_CMDS = new Set([
 function secretDispatch(cmd, args) {
   if (!SECRET_CMDS.has(cmd)) return undefined;
   const a = args || {};
+  if (String(a.key) === DEVICE_KEY_SECRET) throw new Error('Device identity is private');
   switch (cmd) {
     case 'secret_get':
       return get(String(a.key));
@@ -272,4 +281,28 @@ function secretDispatch(cmd, args) {
   }
 }
 
-module.exports = { initSecretStore, secretDispatch };
+function deviceKeyPath() {
+  if (!filePath) throw new Error('Secret store is not initialized');
+  return path.join(path.dirname(filePath), 'cloud', path.basename(filePath) + '.device');
+}
+
+function writeDeviceCiphertext(bytes) {
+  const target = deviceKeyPath();
+  fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(target, bytes, { flag: 'wx', mode: 0o600, flush: true });
+}
+
+const deviceSecrets = {
+  get() {
+    const target = deviceKeyPath();
+    if (!fs.lstatSync(target, { throwIfNoEntry: false })) return null;
+    if (!encryptionAvailable) throw new Error('Device identity requires the system keychain');
+    return safeStorage.decryptString(fs.readFileSync(target));
+  },
+  set(_key, value) {
+    if (!encryptionAvailable) throw new Error('Device identity requires the system keychain');
+    writeDeviceCiphertext(safeStorage.encryptString(value));
+  },
+};
+
+module.exports = { initSecretStore, secretDispatch, deviceSecrets };

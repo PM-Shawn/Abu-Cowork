@@ -22,19 +22,21 @@ import { useI18n, format } from '@/i18n';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { useToastStore } from '@/stores/toastStore';
 import { scanMemoryFiles } from '@/core/memdir/scan';
-import { deleteMemory } from '@/core/memdir/write';
+import { confirmMemory, deleteMemory } from '@/core/memdir/write';
 import {
   isCategoryBlock,
   parseCategoryBlock,
   type CategoryBlockEntry,
 } from '@/core/skill/categoryBlocks';
 
+type DisplayedBlock = CategoryBlockEntry & { digest?: string; workspacePath: string };
+
 export default function SkillCategoryBlocksPanel() {
   const { t } = useI18n();
   const workspacePath = useWorkspaceStore((s) => s.currentPath);
   const addToast = useToastStore((s) => s.addToast);
 
-  const [blocks, setBlocks] = useState<CategoryBlockEntry[]>([]);
+  const [blocks, setBlocks] = useState<DisplayedBlock[]>([]);
 
   const loadBlocks = useCallback(async () => {
     if (!workspacePath) {
@@ -45,8 +47,10 @@ export default function SkillCategoryBlocksPanel() {
       const headers = await scanMemoryFiles(workspacePath);
       const entries = headers
         .filter(isCategoryBlock)
-        .map(parseCategoryBlock)
-        .filter((e): e is CategoryBlockEntry => e !== null)
+        .flatMap(header => {
+          const entry = parseCategoryBlock(header);
+          return entry ? [{ ...entry, workspacePath, digest: header.digest }] : [];
+        })
         .sort((a, b) => b.createdAt - a.createdAt);
       setBlocks(entries);
     } catch {
@@ -76,18 +80,22 @@ export default function SkillCategoryBlocksPanel() {
     next?.focus();
   }, [blocks]);
 
-  const handleUnblock = async (entry: CategoryBlockEntry) => {
+  const handleUnblock = async (entry: DisplayedBlock) => {
+    if (workspacePath !== entry.workspacePath) return;
     try {
-      await deleteMemory(entry.filename, workspacePath);
+      const confirmation = await confirmMemory(entry.filename, workspacePath);
+      if (confirmation) {
+        if (entry.digest !== undefined && entry.digest !== confirmation.digest) throw new Error('Memory changed');
+        await deleteMemory(entry.filename, workspacePath, false, confirmation);
+      }
       // Optimistic remove from the list — the memdir write is atomic
       // and already succeeded, so a follow-up scan would just confirm.
       removedAt.current = blocks.findIndex((b) => b.filename === entry.filename);
-      setBlocks((prev) => prev.filter((b) => b.filename !== entry.filename));
-    } catch (err) {
+      setBlocks((prev) => prev.filter((b) => b !== entry));
+    } catch {
       addToast({
         type: 'error',
         title: t.toolbox.categoryBlocksUnblockError,
-        message: err instanceof Error ? err.message : String(err),
       });
     }
   };

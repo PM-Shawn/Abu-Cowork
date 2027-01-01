@@ -3861,6 +3861,8 @@ test('close_tab preserves every previously presented page even after hiding', as
     await host.browserDispatch(null, 'browser_hide', { id });
     const result = await host.performBrowserAutomation('close_tab', { ownerId: OWNER_A, tabId });
     assert.equal(result.status, 'requires_user_action');
+    assert.equal(result.success, false);
+    assert.match(result.message, /requires_user_action/);
     assert.equal(contentsRegistry.get(tabId).isDestroyed(), false);
   } finally { restore(); }
 });

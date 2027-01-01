@@ -1,4 +1,5 @@
 import { getI18n } from '@/i18n';
+import { TOOL_NAMES } from '@/core/tools/toolNames';
 
 /**
  * A single Labs (experimental features) entry.
@@ -92,3 +93,29 @@ export const LABS_EXPERIMENTS: readonly LabsExperiment[] = [
 export function getLabsExperiment(id: string): LabsExperiment | undefined {
   return LABS_EXPERIMENTS.find((e) => e.id === id);
 }
+
+/**
+ * Effective value of a Labs flag: stored user override first, else the
+ * registry default, else `false`. An `id` with no registry entry (an orphan
+ * left behind by a graduated/removed experiment) resolves to `false`.
+ */
+export function resolveLabsFlag(id: string, stored: Record<string, boolean>): boolean {
+  const exp = getLabsExperiment(id);
+  // No registry entry → not a real (or no-longer-a) experiment. Fail safe to
+  // off, ignoring any stale stored value a graduated experiment left behind.
+  if (!exp) return false;
+  // `=== true` enforces the boolean invariant the type claims: a corrupted or
+  // non-boolean persisted value resolves to off rather than truthy-on.
+  if (Object.prototype.hasOwnProperty.call(stored, id)) return stored[id] === true;
+  return exp.defaultEnabled;
+}
+
+/**
+ * Builtin tools whose availability is gated on a Labs experiment, on this
+ * computer and in a cloud task. A gated-off tool must be neither advertised
+ * nor executable, so toggling the flag off fully retracts it.
+ */
+export const LABS_GATED_TOOLS: Readonly<Record<string, string | undefined>> = {
+  [TOOL_NAMES.CREATE_TODO]: LABS_TODOS_INBOX,
+  [TOOL_NAMES.APP_PREPARE]: LABS_APPS,
+};

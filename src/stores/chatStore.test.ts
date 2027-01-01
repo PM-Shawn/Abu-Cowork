@@ -35,6 +35,7 @@ import { makeBatchKey } from '@/types';
 import { createMaxTurnsNoticeMessage, MAX_TURNS_NOTICE_ID_PREFIX } from '../core/agent/maxTurnsNotice';
 import { useSettingsStore } from './settingsStore';
 import { useEnterpriseStore } from './enterpriseStore';
+import { useHandoffStore } from '@/core/cloud/handoffStore';
 import type { EnterpriseBinding } from '@/core/enterprise/types';
 
 // Stable workspace store mock — Task #34 regression tests need to assert
@@ -146,6 +147,7 @@ describe('chatStore', () => {
     mockIsConversationRunningInSidecar.mockReturnValue(false);
     useChatStore.setState({
       conversations: {},
+      unreadResults: {},
       // conversationIndex must reset alongside conversations: deleteConversation
       // now uses the index (not the conversations map) to compute the successor
       // active conv after deleting the active one, so leftover index entries
@@ -316,6 +318,14 @@ describe('chatStore', () => {
       const id = useChatStore.getState().createConversation();
       useChatStore.getState().deleteConversation(id);
       expect(useChatStore.getState().conversations[id]).toBeUndefined();
+    });
+
+    it('forgets the transfer to the cloud of the deleted conversation only', () => {
+      const id = useChatStore.getState().createConversation();
+      const move = { serverId: 's1', deviceId: 'd1', requestId: 'r1', queuedInputs: [], messageCount: 1 };
+      useHandoffStore.setState({ sent: { [id]: move, other: move } });
+      useChatStore.getState().deleteConversation(id);
+      expect(useHandoffStore.getState().sent).toEqual({ other: move });
     });
 
     it('clears the conversation\'s browser-automation observability trackers (fix-wave: prevents an unbounded leak in a long-lived session)', () => {
@@ -2335,6 +2345,57 @@ describe('chatStore', () => {
 
   // ── setConversationStatus ──
   describe('setConversationStatus', () => {
+    describe.each(['completed', 'error'] as const)('unread %s result', (status) => {
+      const chat = useChatStore.getState;
+      beforeEach(() => {
+        vi.useFakeTimers();
+        vi.setSystemTime(1000);
+        const entries = Array.from({ length: 7 }, (_, i) => ({
+          id: String(i), title: 'Report ' + i, createdAt: i, updatedAt: i, messageCount: 1,
+        }));
+        useChatStore.setState({
+          activeConversationId: '6',
+          conversationIndex: Object.fromEntries(entries.map(entry => [entry.id, entry])),
+          conversations: Object.fromEntries(entries.map(entry => [entry.id, { ...entry, messages: [], status: 'idle' }])),
+        });
+        chat().setConversationStatus('0', 'running');
+        chat().setConversationStatus('0', status);
+      });
+      afterEach(() => { vi.useRealTimers(); });
+
+      it('survives eviction and switching before display and stays out of storage', async () => {
+        chat().unloadOldConversations();
+        expect(chat().conversations['0']).toBeUndefined();
+        expect(chat().unreadResults['0']).toBe(status);
+        expect(useChatStore.persist.getOptions().partialize!(chat())).not.toHaveProperty('unreadResults');
+        await chat().switchConversation('0');
+        expect(chat().unreadResults['0']).toBe(status);
+      });
+
+      it('clears an unloaded result when marked read', () => {
+        chat().unloadOldConversations();
+        expect(chat().unreadResults['0']).toBe(status);
+        chat().clearCompletedStatus('0');
+        expect(chat().unreadResults['0']).toBeUndefined();
+      });
+
+      it('clears on a new run', () => {
+        expect(chat().unreadResults['0']).toBe(status);
+        chat().setConversationStatus('0', 'running');
+        expect(chat().unreadResults['0']).toBeUndefined();
+      });
+
+      it('clears on deletion and stays clear after undo', () => {
+        expect(chat().unreadResults['0']).toBe(status);
+        const json = chat().exportConversation('0')!;
+        chat().deleteConversation('0');
+        expect(chat().unreadResults['0']).toBeUndefined();
+        const restored = chat().importConversation(json, { restoringDeleted: true })!;
+        expect(chat().conversations[restored].status).toBe('idle');
+        expect(chat().unreadResults[restored]).toBeUndefined();
+      });
+    });
+
     it('sets status to completed with completedAt', () => {
       const id = useChatStore.getState().createConversation();
       useChatStore.getState().setConversationStatus(id, 'completed');
@@ -3232,6 +3293,12 @@ describe('chatStore', () => {
       expect(tc?.noticeCard?.type).toBe('skill-proposal');
       expect(tc?.noticeCard?.id).toBe('weekly-digest');
       expect(tc?.noticeCard?.skillProposal?.skillName).toBe('weekly-digest');
+    });
+
+    it('records the success a tool stated for a result whose text begins with Error:', () => {
+      const convId = seedToolCall('abu-browser__extract_text');
+      useChatStore.getState().updateToolCall(convId, 'msg-1', 'tc-1', 'Error: invalid field', undefined, false, undefined, { resultIsError: false });
+      expect(getToolCall(convId)).toMatchObject({ result: 'Error: invalid field', isError: false });
     });
 
     it('lifts a skill-patched notice_card (Task #41 card type)', () => {

@@ -211,7 +211,7 @@ export function truncateToBytes(text: string, maxBytes: number): string {
 function matchesDeclaredType(value: unknown, type: string): boolean {
   switch (type) {
     case 'string': return typeof value === 'string';
-    // `client.ts`'s `coerceNumericArgs` turns a numeric string into a number
+    // `coerceNumericArgs` (`toolDefinition.ts`) turns a numeric string into a number
     // for BOTH the model path and the app path, so accepting one here keeps
     // the app from being held to a stricter contract than the model.
     case 'number':

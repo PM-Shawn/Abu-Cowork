@@ -361,6 +361,34 @@ test('capture cleanup keeps ownership checks after the source symlink changes', 
   assert.equal(fs.existsSync(capturedPath), false);
 });
 
+test('a cloud edit writes its pictures for the upload, with their digests, and keeps no job', async t => {
+  const f = await fixture(t);
+  const directory = path.join(f.root, 'cloud-edits', 'edit-1');
+  const region = [{ id: 'region-1', erase: false, width: 0.2, points: [{ x: 0.5, y: 0.5 }] }];
+  const { request, files } = await f.host.prepareCloud({ ...f.input, region }, backend, directory);
+  assert.deepEqual(files, request.attachmentRefs.map(item => path.join(directory, `image-edit-${item.kind}.png`)));
+  assert.deepEqual(fs.readdirSync(directory).sort(), files.map(file => path.basename(file)).sort());
+  assert.ok(request.attachmentRefs.some(item => item.kind === 'mask'));
+  for (const { fileRef, byteLength } of request.attachmentRefs) {
+    const bytes = fs.readFileSync(fileRef.originalPath);
+    assert.equal(bytes.length, byteLength);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), fileRef.contentDigest);
+  }
+  assert.deepEqual(fs.readFileSync(files[0]), f.bytes);
+  assert.deepEqual({ id: request.id, messageId: request.messageId, prompt: request.prompt, region: request.region, backendId: request.backendId },
+    { id: 'edit-1', messageId: 'message-1', prompt: 'Change the background', region, backendId: 'images' });
+  assert.equal(JSON.stringify(request).includes(backend.apiKey), false);
+  assert.equal(f.host.jobs.find('conversation-1', 'edit-1'), undefined);
+});
+
+test('a cloud edit that cannot be written leaves no pictures', async t => {
+  const f = await fixture(t);
+  const directory = path.join(f.root, 'cloud-edits', 'edit-1');
+  fs.mkdirSync(path.join(directory, 'image-edit-source.png', 'occupied'), { recursive: true });
+  await assert.rejects(f.host.prepareCloud(f.input, backend, directory));
+  assert.equal(fs.existsSync(directory), false);
+});
+
 test('unsupported region instructions fail before creating a job or submitting an image', async t => {
   const f = await fixture(t);
   const service = { ...backend, vendor: 'volcengine', model: 'doubao-seedream-5.0-lite', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3/images/generations' };

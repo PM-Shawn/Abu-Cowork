@@ -1,4 +1,4 @@
-import type { ToolExecutionContext } from '@/types';
+import type { ReadFileContext } from '@/core/tools/fileOperationHost';
 import { getBaseName } from '@/utils/pathUtils';
 import { format, getI18n } from '@/i18n';
 import { PICTURE_UNOPENABLE, readerDefect, runDocumentProbe, tooLargeError, type RasterViewProbe } from './documentProbe';
@@ -17,7 +17,7 @@ const VIEW_SIDE = 1600;
 export async function readImageView(
   filePath: string,
   params: DocumentReadParams,
-  context?: ToolExecutionContext,
+  context?: ReadFileContext,
 ): Promise<DocumentReadOutcome> {
   const outcome = await runDocumentProbe<RasterViewProbe>(filePath, 'image-view', {
     region: params.region, rotate: params.rotate, side: VIEW_SIDE,

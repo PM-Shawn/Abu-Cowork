@@ -847,7 +847,7 @@ async function managedPluginChange(kind: 'install' | 'update' | 'uninstall', req
     const options = req ? { ...req, requireAllContributions: true, copyDir: async (from: string, to: string) => { await copyPluginDir(from, to); }, fetchRemote: fetchRemotePluginSource } : undefined;
     const candidate = options ? await prepareInstallRecord(options) : undefined;
     if (previous && Object.values(useChatStore.getState().conversations).some(conversation =>
-      conversation.status === 'running' && conversation.activeSkills?.some(name => {
+      !conversation.readOnly && conversation.status === 'running' && conversation.activeSkills?.some(name => {
         const skill = skillLoader.getSkill(name, { includeDisabledPlugins: true });
         return skill && pluginOwnerForSkill(skill.skillDir) === key;
       }))) throw new Error(getI18n().toolbox.pluginsBusy);

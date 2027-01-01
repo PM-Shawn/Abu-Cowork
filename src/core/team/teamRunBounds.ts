@@ -40,6 +40,8 @@ interface RunBounds {
   consecutiveFailures: Map<string, number>;
   /** Short reason of each member's latest failure, shown when the task stops it. */
   lastFailure: Map<string, string>;
+  /** Calls already counted: a cloud run makes the same call again after it waited for the user or restarted. */
+  admitted: Set<string>;
 }
 
 const runs = new Map<string, RunBounds>();
@@ -47,7 +49,7 @@ const runs = new Map<string, RunBounds>();
 function boundsFor(key: string): RunBounds {
   let entry = runs.get(key);
   if (!entry) {
-    entry = { dispatches: 0, consecutiveFailures: new Map(), lastFailure: new Map() };
+    entry = { dispatches: 0, consecutiveFailures: new Map(), lastFailure: new Map(), admitted: new Set() };
     runs.set(key, entry);
   }
   return entry;
@@ -61,10 +63,12 @@ export type DispatchAdmission = { ok: true } | DispatchRefusal;
 
 /**
  * Check `members` (one entry per hand-off about to start) against the run's
- * bounds and, when admitted, count them. Refusals count nothing.
+ * bounds and, when admitted, count them. Refusals count nothing. `callId`
+ * names a call that can be made again as the same one: it counts once.
  */
-export function admitDispatches(loopId: string, members: readonly string[]): DispatchAdmission {
+export function admitDispatches(loopId: string, members: readonly string[], callId?: string): DispatchAdmission {
   const entry = boundsFor(loopId);
+  if (callId !== undefined && entry.admitted.has(callId)) return { ok: true };
   if (entry.dispatches + members.length > TEAM_MAX_DISPATCHES_PER_RUN) {
     return { ok: false, reason: 'run_cap', max: TEAM_MAX_DISPATCHES_PER_RUN, used: entry.dispatches };
   }
@@ -75,6 +79,7 @@ export function admitDispatches(loopId: string, members: readonly string[]): Dis
     }
   }
   entry.dispatches += members.length;
+  if (callId !== undefined) entry.admitted.add(callId);
   return { ok: true };
 }
 
@@ -105,15 +110,30 @@ export function getRunBounds(key: string): {
   dispatches: number;
   consecutiveFailures: Record<string, number>;
   lastFailure: Record<string, string>;
+  admitted?: string[];
 } {
   const entry = runs.get(key);
   return {
     dispatches: entry?.dispatches ?? 0,
     consecutiveFailures: Object.fromEntries(entry?.consecutiveFailures ?? []),
     lastFailure: Object.fromEntries(entry?.lastFailure ?? []),
+    ...(entry?.admitted.size && { admitted: [...entry.admitted] }),
   };
 }
 
 export function clearRunBounds(loopId: string): void {
   runs.delete(loopId);
+}
+
+export function restoreRunBounds(loopId: string, snapshot: ReturnType<typeof getRunBounds>): void {
+  if (!Number.isSafeInteger(snapshot.dispatches) || snapshot.dispatches < 0
+    || Object.values(snapshot.consecutiveFailures).some(value => !Number.isSafeInteger(value) || value < 0)) {
+    throw new Error('Invalid team execution bounds');
+  }
+  runs.set(loopId, {
+    dispatches: snapshot.dispatches,
+    consecutiveFailures: new Map(Object.entries(snapshot.consecutiveFailures)),
+    lastFailure: new Map(Object.entries(snapshot.lastFailure)),
+    admitted: new Set(snapshot.admitted),
+  });
 }

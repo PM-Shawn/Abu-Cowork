@@ -7,8 +7,7 @@
  * hits — zero-hit cases (including fresh installs with no memories) are
  * silently marked done so the user is never bothered unnecessarily.
  *
- * `hasRunSensitiveAudit_v015` flips to true once the scan found nothing or the
- * user answered with one of the two buttons, so the audit never runs again.
+ * Unfinished items are retried by workspace and filename hash.
  *
  * The dialog is a question asked over the settings window. When the scan ends
  * after the settings window has closed, or the settings window goes away while
@@ -26,16 +25,14 @@ import { Tag } from '@/components/ds/tag';
 import { useI18n, format } from '@/i18n';
 import { cn } from '@/lib/utils';
 import { scanMemoryFiles } from '@/core/memdir/scan';
-import { auditMemories, type SensitiveAuditResult, type SensitivePatternId } from '@/core/memdir/sensitiveScan';
+import { auditMemories, type SensitivePatternId } from '@/core/memdir/sensitiveScan';
+import { failedAuditEntries, retryMemoryAudit, type AuditEntry } from '@/core/memdir/memoryAudit';
+import { waitForProjectStartup } from '@/core/memdir/projectAccess';
+import type { PendingMemoryAudit } from '@/core/memdir/types';
+import { useToastStore } from '@/stores/toastStore';
 import { setMemoryPrivate } from '@/core/memdir/write';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
-
-interface AuditEntry {
-  result: SensitiveAuditResult;
-  workspacePath: string | null;
-  selected: boolean;
-}
 
 function patternLabel(id: SensitivePatternId, t: ReturnType<typeof useI18n>['t']): string {
   switch (id) {
@@ -50,7 +47,9 @@ function patternLabel(id: SensitivePatternId, t: ReturnType<typeof useI18n>['t']
 export default function SensitiveAuditDialog() {
   const { t } = useI18n();
   const hasRun = useSettingsStore((s) => s.hasRunSensitiveAudit_v015);
-  const setHasRun = useSettingsStore((s) => s.setHasRunSensitiveAudit_v015);
+  const saveAudit = useSettingsStore(s => s.saveMemoryAudit);
+  const addToast = useToastStore(s => s.addToast);
+  const [deferred, setDeferred] = useState<PendingMemoryAudit[]>([]);
   const shouldRun = useSettingsStore((s) => s.shouldRunMemoryAudit);
   const setShouldRun = useSettingsStore((s) => s.setShouldRunMemoryAudit);
   const recentPaths = useWorkspaceStore((s) => s.recentPaths);
@@ -71,20 +70,38 @@ export default function SensitiveAuditDialog() {
     (async () => {
       setLoading(true);
       try {
+        await waitForProjectStartup();
+        if (cancelled) return;
+        const { pendingMemoryAudit, hasRunSensitiveAudit_v015 } = useSettingsStore.getState();
+        if (hasRunSensitiveAudit_v015) return;
+        if (pendingMemoryAudit.length) {
+          const retry = await retryMemoryAudit(pendingMemoryAudit);
+          if (cancelled) return;
+          setShouldRun(false);
+          saveAudit(retry.pending);
+          if (!retry.flagged.length || !useSettingsStore.getState().systemSettingsOpen) return;
+          setDeferred(retry.deferred);
+          setEntries(retry.flagged);
+          setOpen(true);
+          return;
+        }
         const buckets: Array<{ path: string | null; headers: Awaited<ReturnType<typeof scanMemoryFiles>> }> = [];
         buckets.push({ path: null, headers: await scanMemoryFiles(null) });
         for (const wsPath of recentPaths) {
           try {
-            buckets.push({ path: wsPath, headers: await scanMemoryFiles(wsPath) });
+            buckets.push({ path: wsPath, headers: await scanMemoryFiles(wsPath, true) });
           } catch {
             // Skip inaccessible workspace
           }
         }
 
         const flagged: AuditEntry[] = [];
+        const seen = new Set<string>();
         for (const { path, headers } of buckets) {
           const audited = await auditMemories(headers);
           for (const result of audited) {
+            if (seen.has(result.header.filePath)) continue;
+            seen.add(result.header.filePath);
             flagged.push({ result, workspacePath: path, selected: true });
           }
         }
@@ -93,7 +110,7 @@ export default function SensitiveAuditDialog() {
         setShouldRun(false);
         if (flagged.length === 0) {
           // No sensitive content found — silently mark done, no dialog needed.
-          setHasRun(true);
+          saveAudit([]);
           return;
         }
         // The question belongs over the settings window (which also keeps a native web
@@ -111,7 +128,7 @@ export default function SensitiveAuditDialog() {
       // Reset the trigger so a future panel open can re-fire the audit.
       setShouldRun(false);
     };
-  }, [shouldRun, hasRun, recentPaths, setShouldRun, setHasRun]);
+  }, [shouldRun, hasRun, recentPaths, setShouldRun, saveAudit]);
 
   // The question follows the settings window: when that window closes, the question is taken
   // back unanswered, whether or not the layer registry knew the two belonged together.
@@ -119,15 +136,11 @@ export default function SensitiveAuditDialog() {
   if (open && !settingsOpen) setOpen(false);
   const shown = open && settingsOpen && !loading && !hasRun;
 
-  const finish = () => {
-    setOpen(false);
-    setHasRun(true);
-  };
-
   // The dialog stays on the page while it fades out; its buttons do nothing by then.
   const handleClose = () => {
-    if (!shown) return;
-    finish();
+    if (!shown || applying) return;
+    setOpen(false);
+    saveAudit([]);
   };
 
   const handleMarkAll = async () => {
@@ -135,16 +148,20 @@ export default function SensitiveAuditDialog() {
     setApplying(true);
     try {
       const targets = entries.filter((e) => e.selected);
+      const failed: AuditEntry[] = [];
       for (const target of targets) {
         try {
           await setMemoryPrivate(target.result.header.filename, true, target.workspacePath);
-        } catch (err) {
-          console.error(`[Audit] failed to mark ${target.result.header.filename} private:`, err);
+        } catch {
+          failed.push(target);
         }
       }
+      const answered = entries.filter(entry => !failed.includes(entry));
+      saveAudit([...deferred, ...await failedAuditEntries(failed, answered)]);
+      if (failed.length) addToast({ type: 'error', title: format(t.memory.auditFailed, { count: failed.length }) });
+      setOpen(false);
     } finally {
       setApplying(false);
-      finish();
     }
   };
 

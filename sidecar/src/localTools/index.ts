@@ -514,6 +514,13 @@ export function hasLocalTool(name: string): boolean {
   return LOCAL_TOOLS.has(name);
 }
 
+/** Hosts select an explicit capability set from the real local tool catalog. */
+export function getLocalToolDefinition(name: string): ToolDefinition {
+  const entry = LOCAL_TOOLS.get(name);
+  if (!entry) throw new Error(`Unknown local tool: ${name}`);
+  return entry.tool;
+}
+
 /**
  * `true` only for tools registered here whose local execution is safe to
  * retry via the reverse `tool.invoke` path on a dispatch-layer failure —
@@ -604,6 +611,7 @@ export async function executeLocalTool(
     result = await entry.tool.execute(input, context);
   } catch (err) {
     if (err instanceof LocalToolUnsupportedError) throw err;
+    if (context?.files) throw err;
     // Parity with the reverse path: there, a thrown error is stringified by
     // toolRegistry.execute and THEN guided by executeAnyTool. Today's file
     // tools catch internally and return an error string (guided below), so

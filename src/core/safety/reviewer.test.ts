@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { reviewAction } from './reviewer';
 import { llmCall } from '../llm/llmCall';
+import { getConversationReader, setConversationReader } from '@/core/agent/ports/conversationReader';
 
 vi.mock('../llm/llmCall', () => ({ llmCall: vi.fn() }));
 
@@ -68,5 +69,24 @@ describe('reviewer', () => {
     mockLlmCall.mockResolvedValue({ text: '{"risk":"low","reason":"ok"}', toolCalls: [] });
     await reviewAction({ ...ctx, conversationId: 'conv-42' });
     expect(mockLlmCall).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'conv-42' }));
+  });
+
+  it('reads the latest user intent through the conversation port', async () => {
+    const reader = getConversationReader();
+    const getConversation = vi.fn(() => ({
+      id: 'conv-42', title: 'Review', status: 'idle' as const, createdAt: 1, updatedAt: 2,
+      messages: [{ id: 'm1', role: 'user' as const, content: 'Organize my notes', timestamp: 2 }],
+    }));
+    setConversationReader({ ...reader, getConversation });
+    mockLlmCall.mockResolvedValue({ text: '{"risk":"low","reason":"ok"}', toolCalls: [] });
+    try {
+      await reviewAction({ ...ctx, conversationId: 'conv-42' });
+      expect(getConversation).toHaveBeenCalledWith('conv-42');
+      expect(mockLlmCall).toHaveBeenCalledWith(expect.objectContaining({
+        messages: [{ role: 'user', content: expect.stringContaining('Organize my notes') }],
+      }));
+    } finally {
+      setConversationReader(reader);
+    }
   });
 });

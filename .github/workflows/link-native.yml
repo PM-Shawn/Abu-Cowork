@@ -1,0 +1,72 @@
+name: Link native
+on:
+  push:
+    paths: ['link-native/**', '.github/workflows/link-native.yml']
+  pull_request:
+    paths: ['link-native/**', '.github/workflows/link-native.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, platform: darwin-arm64 }
+          - { runner: macos-15-intel, platform: darwin-x64 }
+          - { runner: windows-2025, platform: win32-x64 }
+          - { runner: ubuntu-24.04, platform: linux-x64-gnu }
+          - { runner: ubuntu-24.04-arm, platform: linux-arm64-gnu }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install 1.97.1 --component clippy
+      - run: rustup default 1.97.1
+      - run: cargo test --locked
+        working-directory: link-native
+      - run: cargo clippy --locked -- -D warnings
+        working-directory: link-native
+      - run: npm --prefix link-native run build
+      - run: npm ci
+      - run: npx vitest run --config link-native/vitest.config.ts link-native/__test__/link.integration.test.ts
+      - name: Check compatibility with python-spake2
+        shell: bash
+        run: |
+          python -m venv .agent/interop-venv
+          case "$RUNNER_OS" in
+            Windows) export INTEROP_PYTHON=.agent/interop-venv/Scripts/python.exe ;;
+            *) export INTEROP_PYTHON=.agent/interop-venv/bin/python ;;
+          esac
+          "$INTEROP_PYTHON" -m pip install spake2==0.9 cryptography==51.0.1
+          node --test link-native/__test__/interop.test.cjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: link-native-${{ matrix.platform }}
+          path: link-native/abu-link-native.${{ matrix.platform }}.node
+          if-no-files-found: error
+
+  package:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: link-native-*
+          merge-multiple: true
+          path: link-native
+      - run: npm pack
+        working-directory: link-native
+      - uses: actions/upload-artifact@v4
+        with:
+          name: abu-link-native
+          path: link-native/*.tgz

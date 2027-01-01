@@ -1,0 +1,22 @@
+data_dir = "/var/lib/iroh-dns"
+pkarr_put_rate_limit = "simple"
+
+[https]
+bind_addr = "0.0.0.0"
+port = 9443
+domains = ["dns.link.example"]
+cert_mode = "manual"
+
+[dns]
+port = 1053
+bind_addr = "0.0.0.0"
+default_soa = "ns.link.example. hostmaster.link.example. 1 10800 3600 604800 60"
+default_ttl = 30
+origins = ["ids.link.example."]
+rr_ns = "ns.link.example."
+
+[mainline]
+enabled = false
+
+[metrics]
+disabled = true

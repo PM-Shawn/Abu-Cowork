@@ -3,12 +3,16 @@ import type { Message, MessageContent } from '@/types';
 import MarkdownRenderer from './MarkdownRenderer';
 import ToolCallsGroup, { InlineToolResultImages } from './ToolCallsGroup';
 import { useChatStore, useActiveConversation } from '@/stores/chatStore';
+import { useCloudConversationId } from '@/hooks/useConversationMove';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { sendFeedback } from '@/utils/consoleFeedback';
 import { cn } from '@/lib/utils';
 import { Button, IconButton } from '@/components/ds/button';
 import { Pressable } from '@/components/ds/pressable';
+import { copyToField } from '@/core/cloud/messageEdits';
+import { runFailureText, type RunFailureReason } from '@/core/cloud/runFailure';
 import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
 import { InlineMessage } from '@/components/ds/inline-message';
@@ -26,7 +30,9 @@ import { useI18n } from '@/i18n';
 import { getBaseName, loadLocalImage } from '@/utils/pathUtils';
 import { formatRelativeTime } from '@/utils/messageTime';
 import { rebuildImageAttachments } from './imageAttachmentRebuild';
-import { useRedoTurn } from './redoTurn';
+import RunErrorDetails from './RunErrorDetails';
+import { editsImage } from './cloudRedo';
+import { useCanRedoConversation, useRedoTurn, useRunsHere } from './redoTurn';
 import { reattachRoutingPrefix, retryTurn } from './retryTurn';
 import { ConversationBranchButton } from './ConversationBranchButton';
 import { isConversationBranchReply } from '@/core/session/conversationBranchHistory';
@@ -235,6 +241,9 @@ function ThinkingBlock({ thinking }: { thinking: string }) {
 
 // Message action toolbar
 interface MessageActionsProps {
+  readOnly?: boolean;
+  /** Whether the turn can be redone now: edited, or its reply regenerated. */
+  canRedo: boolean;
   message: Message;
   /** Absent: the message offers no edit (a message steered into a run). */
   onEdit?: () => void;
@@ -260,7 +269,7 @@ function MessageTimestamp({ timestamp, className = '' }: { timestamp: number; cl
   );
 }
 
-function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId }: MessageActionsProps) {
+function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId, readOnly, canRedo }: MessageActionsProps) {
   const { t } = useI18n();
   const showTodosInbox = useLabsFlag(LABS_TODOS_INBOX);
   const [copied, setCopied] = useState(false);
@@ -300,17 +309,17 @@ function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId 
       />
 
       {/* Edit button - only for user messages */}
-      {isUser && onEdit && (
+      {canRedo && isUser && onEdit && (
         <IconButton icon={AppIcons.rename} label={t.chat.edit} size="sm" onClick={onEdit} />
       )}
 
       {/* Regenerate button - only for assistant messages */}
-      {!isUser && (
+      {canRedo && !isUser && (
         <IconButton icon={AppIcons.retry} label={t.chat.regenerate} size="sm" onClick={onRegenerate} />
       )}
 
       {/* Feedback buttons - only for assistant messages */}
-      {!isUser && (
+      {!readOnly && !isUser && (
         <>
           <IconButton
             icon={AppIcons.thumbsUp}
@@ -338,7 +347,7 @@ function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId 
       )}
 
       {/* Add to Todos button - only for assistant messages */}
-      {showTodosInbox && !isUser && (
+      {!readOnly && showTodosInbox && !isUser && (
         <IconButton
           icon={addedToTodos ? AppIcons.done : AppIcons.todos}
           label={addedToTodos ? t.todos.addedToTodos : t.todos.addToTodos}
@@ -357,7 +366,7 @@ function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId 
         />
       )}
 
-      {!isUser && conversationId && branchMessageId && <ConversationBranchButton conversationId={conversationId} messageId={branchMessageId} />}
+      {!readOnly && !isUser && conversationId && branchMessageId && <ConversationBranchButton conversationId={conversationId} messageId={branchMessageId} />}
     </div>
   );
 }
@@ -411,10 +420,20 @@ function EditInput({
 
 export default function MessageBubble({
   message,
+  failure,
+  failedRun,
+  readOnly: locked,
+  cloudRunning = false,
   hideAvatar = false,
   actionsOnly = false
 }: {
   message: Message;
+  failure?: React.ReactNode;
+  /** The latest run of the cloud is this message's and failed, for `reason` when the server named one. */
+  failedRun?: { reason?: RunFailureReason };
+  readOnly?: boolean;
+  /** The conversation's cloud task is on its way to the server, queued or running. */
+  cloudRunning?: boolean;
   hideAvatar?: boolean;
   actionsOnly?: boolean;
 }) {
@@ -423,11 +442,25 @@ export default function MessageBubble({
   const [isEditing, setIsEditing] = useState(false);
   const [isTextExpanded, setIsTextExpanded] = useState(false);
   const activeConv = useActiveConversation();
-  const isConvRunning = activeConv?.status === 'running';
-  const hasRunFailure = message.runState === 'failed' || message.runState === 'connection-failed';
+  const redoable = useCanRedoConversation(activeConv?.id);
+  const runsHere = useRunsHere(activeConv?.id);
+  // A message this computer still keeps is no part of the server's conversation.
+  const keptHere = useCloudTaskStore(s => !!activeConv && !!s.messages[activeConv.id]?.some(({ messageId }) => messageId === message.id));
+  const canRedo = !locked && redoable && (runsHere || !(keptHere || editsImage(activeConv?.messages ?? [], message)));
+  // What is typed stays while the connection is away or the server has not answered.
+  const inCloud = useCloudConversationId(activeConv?.id) !== undefined;
+  const readOnly = locked || !runsHere;
+  const isConvRunning = cloudRunning || activeConv?.status === 'running';
+  const hasRunFailure = message.runState === 'failed' || message.runState === 'connection-failed' || failedRun !== undefined;
   // The application closed while this turn was running: what it produced is
   // kept, and the row offers to send the message again.
   const closedMidway = message.runState === 'interrupted' && message.runInterruptCause === 'app_exit';
+  // The cloud went on with this turn where this copy could not follow it.
+  const lostInCloud = message.runState !== 'interrupted' ? undefined
+    : message.runInterruptCause === 'backupRestored' ? t.chat.runLostToBackup
+      : message.runInterruptCause === 'connectionLost' ? t.chat.runLostToDisconnect : undefined;
+  const cloudOriginal = useChatStore(s => (lostInCloud === undefined ? undefined
+    : Object.values(s.conversationIndex).find(entry => entry.savedAs === activeConv?.id)?.id));
   // A team conversation continues from the interrupted row without cutting it
   // (handleTeamResume), so the row keeps its state; the offer belongs only to
   // the last request, and disappears once the continuation is sent.
@@ -477,13 +510,11 @@ export default function MessageBubble({
 
   const handleSaveEdit = async (newContent: string) => {
     if (!convId) return;
-    // Refuse before anything is deleted; the editor stays open so the edit survives.
-    if (!ensureConversationModelUsable(activeConv, t.chat)) return;
     const imageAttachments = rebuildImageAttachments(message.content, `edit-${Date.now()}`);
     // Re-attach the original routing prefix (@expert or /skill) so the
     // edited resend stays on the same agent / skill — otherwise the message
     // falls back to the default `general` route and the expert is lost.
-    const routedContent = reattachRoutingPrefix(newContent, message);
+    const route = (text: string) => reattachRoutingPrefix(text, message);
 
     // The cut is this message: it and every later message go, and the run writes it anew.
     await redo({
@@ -491,6 +522,7 @@ export default function MessageBubble({
       entry: 'edit-resend',
       cutMessageId: message.id,
       messageIds: [message.id],
+      asked: { words: newContent, route, images: imageAttachments },
       // The provider may have been removed while the question was open.
       canProceed: () => ensureConversationModelUsable(useChatStore.getState().conversations[convId], t.chat),
       // The editor closes only now that the edited message is sent. Until then it stays, with
@@ -499,7 +531,7 @@ export default function MessageBubble({
       onCommit: () => setIsEditing(false),
       start: (startHold) => {
         announceChatTurnScrollIntent({ conversationId: convId, source: 'edit-resend' });
-        return runAgentLoopDispatched(convId, routedContent, {
+        return runAgentLoopDispatched(convId, route(newContent), {
           initiatedBy: 'user',
           startHold,
           ...(imageAttachments ? { images: imageAttachments } : {}),
@@ -534,7 +566,6 @@ export default function MessageBubble({
 
   const handleRegenerate = async () => {
     if (!convId || !activeConv) return;
-    if (!ensureConversationModelUsable(activeConv, t.chat)) return;
     const messages = activeConv.messages;
 
     // Find the user message to regenerate from
@@ -569,7 +600,7 @@ export default function MessageBubble({
       // Re-attach the original @expert / /skill prefix so the regenerated
       // turn stays on the same route — the user message stored content is
       // post-routing cleanInput, so the prefix is otherwise lost.
-      const routedContent = reattachRoutingPrefix(userContent, targetUserMsg);
+      const route = (text: string) => reattachRoutingPrefix(text, targetUserMsg);
       const imageAttachments = rebuildImageAttachments(targetUserMsg.content, `regen-${Date.now()}`);
 
       // Delete from the user message onwards and regenerate.
@@ -578,11 +609,12 @@ export default function MessageBubble({
         entry: 'regenerate',
         cutMessageId: targetUserMsg.id,
         messageIds: [message.id, targetUserMsg.id],
+        asked: { words: userContent, route, images: imageAttachments },
         // The provider may have been removed while the question was open.
         canProceed: () => ensureConversationModelUsable(useChatStore.getState().conversations[convId], t.chat),
         start: (startHold) => {
           announceChatTurnScrollIntent({ conversationId: convId, source: 'regenerate' });
-          return runAgentLoopDispatched(convId, routedContent, {
+          return runAgentLoopDispatched(convId, route(userContent), {
             initiatedBy: 'user',
             startHold,
             ...(imageAttachments ? { images: imageAttachments } : {}),
@@ -612,9 +644,12 @@ export default function MessageBubble({
 
   // Actions only mode - just render the action buttons
   if (actionsOnly && !isUser) {
+    if (!textContent.trim() && !message.thinking?.trim() && !message.toolCalls?.length && !message.mediaArtifacts?.length) return null;
     return (
       <div className="flex items-center gap-2">
         <MessageActions
+          readOnly={locked}
+          canRedo={canRedo}
           message={message}
           onEdit={() => {}}
           onRegenerate={handleRegenerate}
@@ -662,7 +697,7 @@ export default function MessageBubble({
               <span className="font-medium">{message.delegateAgent.name}</span>
             </div>
           )}
-          {isEditing ? (
+          {isEditing && !locked && (runsHere || inCloud) ? (
             <EditInput
               // Sending the edit cuts the run's steered messages too: the
               // editor starts from the request and what was steered into it.
@@ -718,11 +753,11 @@ export default function MessageBubble({
               {/* Reliable-run progress is internal (existing ruling, kept for #549):
                   waiting for the sidecar shows only the 「思考中」 activity row, and
                   only actionable failures belong under the user's message. */}
-              {hasRunFailure && (
+              {failure ?? (hasRunFailure && (
                 <div className="max-w-2xl">
                   <InlineMessage
                     tone="danger"
-                    action={!isConvRunning && (isOversizeFailure ? (
+                    action={canRedo && !isConvRunning && (isOversizeFailure ? (
                       <Button variant="secondary" size="sm" icon={AppIcons.newTaskFromMessage} onClick={handleNewConversationWithDraft}>
                         {t.chat.newConversationAction}
                       </Button>
@@ -735,35 +770,37 @@ export default function MessageBubble({
                     <div className="flex flex-col gap-1">
                       <span>
                         {isOversizeFailure && t.chat.payloadTooLarge}
-                        {!isOversizeFailure && message.runState === 'failed' && t.chat.runFailed}
-                        {!isOversizeFailure && message.runState === 'connection-failed' && t.chat.runConnectionFailed}
+                        {!isOversizeFailure && (message.runState === 'connection-failed' ? t.chat.runConnectionFailed : t.chat.runFailed)}
                       </span>
+                      {failedRun?.reason && (
+                        <p className="break-words text-ui-sm text-label-secondary">{runFailureText(failedRun.reason)}</p>
+                      )}
                       {showFailureReason && message.runError && (
                         <p className="break-words text-ui-sm text-label-secondary">
                           {message.runError}
                         </p>
                       )}
-                      {message.runErrorDetails && (
-                        <div className="flex flex-wrap gap-x-3 gap-y-1 font-code text-caption text-label-secondary">
-                          <span>HTTP {message.runErrorDetails.status}</span>
-                          {message.runErrorDetails.error_type && (
-                            <span className="break-all">
-                              error_type: <span>{message.runErrorDetails.error_type}</span>
-                            </span>
-                          )}
-                          {message.runErrorDetails.traceId && (
-                            <span className="break-all">
-                              traceId: <span>{message.runErrorDetails.traceId}</span>
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      {message.runErrorDetails?.summary && (
-                        <p className="break-words text-ui-sm text-label-secondary">
-                          {message.runErrorDetails.summary}
-                        </p>
-                      )}
+                      {message.runErrorDetails && <RunErrorDetails details={message.runErrorDetails} />}
                     </div>
+                  </InlineMessage>
+                </div>
+              ))}
+              {lostInCloud !== undefined && convId && (
+                <div className="max-w-2xl">
+                  <InlineMessage
+                    tone="info"
+                    action={!readOnly && !isConvRunning && (
+                      <Button variant="secondary" size="sm" onClick={() => void copyToField(convId, textContent, message.content)}>
+                        {t.chat.copyToComposer}
+                      </Button>
+                    )}
+                  >
+                    {lostInCloud} {t.chat.runLostSendAgain}
+                    {cloudOriginal !== undefined && (
+                      <Pressable className="ml-1 rounded-control text-link" onClick={() => void useChatStore.getState().switchConversation(cloudOriginal)}>
+                        {t.cloud.openThatConversation}
+                      </Pressable>
+                    )}
                   </InlineMessage>
                 </div>
               )}
@@ -771,7 +808,7 @@ export default function MessageBubble({
                 <div className="max-w-2xl">
                   <InlineMessage
                     tone="info"
-                    action={!isConvRunning && (activeConv?.teamId ? (
+                    action={(activeConv?.teamId ? !readOnly : canRedo) && !isConvRunning && (activeConv?.teamId ? (
                       <Button variant="secondary" size="sm" icon={AppIcons.continue} onClick={handleTeamResume}>
                         {t.team.resumeAfterRestartAction}
                       </Button>
@@ -789,6 +826,9 @@ export default function MessageBubble({
               <div className="flex items-center gap-2">
                 {!isConvRunning && (
                   <MessageActions
+                    readOnly={locked}
+                    canRedo={canRedo}
+                    conversationId={convId}
                     message={message}
                     // A steered message has no edit: the run it joined cannot be
                     // replayed up to that step; edit the run's request instead.
@@ -841,6 +881,8 @@ export default function MessageBubble({
         {!message.isStreaming && !isConvRunning && (
           <div className="mt-2 flex items-center gap-2">
             <MessageActions
+              readOnly={locked}
+              canRedo={canRedo}
               message={message}
               onEdit={() => {}}
               onRegenerate={handleRegenerate}
@@ -896,6 +938,8 @@ export default function MessageBubble({
         {!message.isStreaming && !isConvRunning && (
           <div className="mt-2 flex items-center gap-2">
             <MessageActions
+              readOnly={locked}
+              canRedo={canRedo}
               message={message}
               onEdit={() => {}}
               onRegenerate={handleRegenerate}

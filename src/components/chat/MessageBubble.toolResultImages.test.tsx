@@ -108,7 +108,7 @@ describe('MessageBubble tool-result outputRef images', () => {
 
     render(<MessageBubble message={message} hideAvatar />);
     fireEvent.click(screen.getAllByRole('button')[0]);
-    fireEvent.click(screen.getAllByText('computer').at(-1)!);
+    fireEvent.click(screen.getAllByText('Control this computer').at(-1)!);
 
     const image = await screen.findByRole('img', { name: 'Screenshot' });
     expect(image).toHaveAttribute('src', 'blob:computer.png');

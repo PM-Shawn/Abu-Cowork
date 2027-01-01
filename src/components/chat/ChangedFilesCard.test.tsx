@@ -206,6 +206,7 @@ describe('ChangedFilesCard', () => {
     render(<ChangedFilesCard conversationId={CONVERSATION_ID} loopId={LOOP_ID} />);
 
     const title = await screen.findByRole('button', { name: /^已编辑 方案\.md/ });
+    expect(within(title).getByText('已编辑 方案.md')).toHaveAttribute('title', '方案.md');
     expect(title).toHaveTextContent('+3');
     expect(title).toHaveTextContent('−3');
     expect(rows()).toHaveLength(0);

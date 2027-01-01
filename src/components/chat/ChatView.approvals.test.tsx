@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
-import { act, cleanup, fireEvent, render as renderBare, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render as renderBare, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -27,6 +27,8 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { useChatStore } from '@/stores/chatStore';
 import { usePermissionStore } from '@/stores/permissionStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
+import { usePreviewStore } from '@/stores/previewStore';
+import { useToastStore } from '@/stores/toastStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { getI18n } from '@/i18n';
@@ -75,7 +77,9 @@ vi.mock('@/core/usage/usageLedgerClient', async (importOriginal) => {
   return { ...actual, queryUsageConversation: vi.fn(async () => ({ available: true, totals: actual.emptyUsageAggregate() })) };
 });
 
-const render = (ui: ReactElement) => renderBare(ui, { wrapper: DesignSystemProvider });
+const render = (ui: ReactElement) => renderBare(ui, { wrapper: ({ children }) => (
+  <DesignSystemProvider onModalChange={usePreviewStore.getState().setDsModalOpen}>{children}</DesignSystemProvider>
+) });
 
 const COMMAND = 'echo not-a-real-command';
 const SECOND_COMMAND = 'echo not-a-real-command --again';
@@ -127,7 +131,7 @@ function askWorkspace(conversationId: string, suggestedPath: string | null = FOL
 
 const settle = () => act(async () => { await Promise.resolve(); });
 // An approval takes no pointer press for a moment after it appears; the keyboard is never held.
-// After this the window on the page has been there long enough to be read.
+// After this the card on the page has been there long enough to be read.
 const readable = () => act(() => { vi.advanceTimersByTime(TOAST_SETTLE_MS); });
 const view = (id: string) => act(() => { useChatStore.setState({ activeConversationId: id }); });
 const heading = (name: string) => screen.queryByRole('heading', { name });
@@ -138,11 +142,12 @@ const duration = (name: string) => screen.getByRole('radio', { name });
 // The allowing button of a file grant. With the grant for good chosen, the duration carries
 // nearly the same words.
 const pressAllow = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
-// The corner button is the one button without words.
-const pressCorner = () => {
-  const found = screen.getAllByRole('button').find((candidate) => candidate.textContent === '');
-  if (!found) throw new Error('The window has no corner button');
-  fireEvent.click(found);
+const pressEscape = () => { fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' }); };
+// The card on the page, found by the title it shows.
+const cardOf = (title: string) => {
+  const shown = screen.getByRole('group', { name: getI18n().cloud.waitingApproval });
+  expect(within(shown).getByRole('heading', { name: title })).toBeInTheDocument();
+  return shown;
 };
 const grants = () => {
   const { persistedGrants, sessionGrants } = usePermissionStore.getState();
@@ -165,6 +170,7 @@ describe('ChatView approvals', () => {
     useEnterpriseStore.setState({ mode: { kind: 'personal' }, initialized: true });
     usePermissionStore.setState({ persistedGrants: {}, sessionGrants: {} });
     useWorkspaceStore.setState({ currentPath: null, recentPaths: [] });
+    useToastStore.setState({ toasts: [] });
     vi.mocked(openDialog).mockReset().mockResolvedValue(null);
     composerStandIn.holdsSkillTag = false;
   });
@@ -268,24 +274,66 @@ describe('ChatView approvals', () => {
     expect(heading(t().commandConfirm.title)).toBeNull();
   });
 
-  it('cancels the approval on Escape, and that one press answers nothing else', async () => {
+  it('leaves the approval waiting on Escape', async () => {
     const id = conversation();
     render(<ChatView />);
     const first = askCommand(id);
     const second = askCommand(id, SECOND_COMMAND);
 
-    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+    pressEscape();
     await settle();
-    expect(first).toEqual([false]);
+    expect(first).toEqual([]);
     expect(second).toEqual([]);
-    expect(screen.getByText(SECOND_COMMAND)).toBeInTheDocument();
+    expect(screen.getByText(COMMAND)).toBeInTheDocument();
+  });
+
+  it('takes the approval off the page when the task is stopped, and the command is refused', async () => {
+    const id = conversation();
+    render(<ChatView />);
+    const command = askCommand(id);
+    const file = askFile(id);
+    const workspace = askWorkspace(id);
+    await settle();
+    act(() => {
+      drainConfirmationQueue();
+      drainFilePermissionQueue();
+      drainWorkspaceRequest();
+    });
+    await settle();
+    expect(screen.queryByRole('group', { name: t().cloud.waitingApproval })).toBeNull();
+    expect(command).toEqual([false]);
+    expect(file).toEqual([false]);
+    expect(workspace).toEqual([null]);
+    expect(grants()).toEqual(NO_GRANTS);
+  });
+
+  // The page stays in use while a task waits, so the user can be writing when a request arrives.
+  it('leaves the focus with a user who is writing a message, and says what it asks in the live element', async () => {
+    const id = conversation();
+    render(<ChatView />);
+    const field = screen.getByRole('textbox', { name: 'Message' });
+    const live = document.querySelector<HTMLElement>('[aria-live="polite"][aria-atomic="true"]');
+    act(() => { field.focus(); });
+    noteComposerKey();
+    const answers = askCommand(id);
+    await settle();
+    expect(cardOf(t().commandConfirm.title)).toBeInTheDocument();
+    expect(field).toHaveFocus();
+    expect(live).toHaveTextContent(t().commandConfirm.title);
+    expect(live).toHaveTextContent(COMMAND);
+
+    press(t().commandConfirm.cancel);
+    await settle();
+    expect(answers).toEqual([false]);
+    expect(live).toBeEmptyDOMElement();
   });
 
   describe('focus after an approval is answered', () => {
     const messageField = () => screen.getByRole('textbox', { name: 'Message' });
     const left = () => act(() => { vi.advanceTimersByTime(TOAST_SETTLE_MS); });
 
-    it('goes to the message field when the command approval is refused with Escape and the Send button that was pressed has left the page', async () => {
+    it('goes to the message field when the command approval is refused and the Send button that was pressed has left the page', async () => {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       const id = conversation();
       render(<ChatView />);
       const send = screen.getByRole('button', { name: 'Send' });
@@ -296,7 +344,7 @@ describe('ChatView approvals', () => {
       await settle();
       expect(screen.getByRole('button', { name: t().commandConfirm.cancel })).toHaveFocus();
 
-      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+      await user.keyboard('{Enter}');
       await settle();
       left();
       expect(answers).toEqual([false]);
@@ -304,7 +352,8 @@ describe('ChatView approvals', () => {
       expect(screen.getByRole('button', { name: 'Stop' })).not.toHaveFocus();
     });
 
-    it('goes to the message field when the command approval is refused with Escape while the field holds a skill tag', async () => {
+    it('goes to the message field when the command approval is refused while the field holds a skill tag', async () => {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       composerStandIn.holdsSkillTag = true;
       const id = conversation();
       render(<ChatView />);
@@ -316,7 +365,7 @@ describe('ChatView approvals', () => {
       await settle();
       expect(screen.getByRole('button', { name: t().commandConfirm.cancel })).toHaveFocus();
 
-      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+      await user.keyboard('{Enter}');
       await settle();
       left();
       expect(answers).toEqual([false]);
@@ -369,7 +418,7 @@ describe('ChatView approvals', () => {
       expect(messageField()).toHaveFocus();
     });
 
-    it('returns to the control that had the focus while it is still on the page', async () => {
+    it('goes to the message field also when the control that had the focus before is still on the page', async () => {
       const id = conversation();
       render(<ChatView />);
       const send = screen.getByRole('button', { name: 'Send' });
@@ -381,6 +430,19 @@ describe('ChatView approvals', () => {
       await settle();
       left();
       expect(answers).toEqual([false]);
+      expect(messageField()).toHaveFocus();
+    });
+
+    it('stays where the user put it when they moved on before the approval left', async () => {
+      const id = conversation();
+      render(<ChatView />);
+      askCommand(id);
+      await settle();
+      const send = screen.getByRole('button', { name: 'Send' });
+      send.focus();
+      act(() => { drainConfirmationQueue(); });
+      await settle();
+      left();
       expect(send).toHaveFocus();
     });
   });
@@ -406,7 +468,7 @@ describe('ChatView approvals', () => {
     expect(second).toEqual([false]);
   });
 
-  // The window of the next request appears where the one just answered was, its buttons at the
+  // The card of the next request appears where the one just answered was, its buttons at the
   // same spots. The second press of a double press lands there before anyone could read it.
   describe('a double press with two approvals due', () => {
     // A pointer press as the browser reports it: it begins on the button and its click says detail 1.
@@ -567,17 +629,19 @@ describe('ChatView approvals', () => {
       expect(grants().persisted[FILE]).toEqual(expect.objectContaining({ duration: 'always', expiresAt: null, capabilities: ['read', 'write', 'execute'] }));
     });
 
-    it.each([
-      ['Deny', () => press(t().permission.deny)],
-      ['the corner button', () => pressCorner()],
-      ['Escape', () => { fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' }); }],
-    ] as const)('answers no and records nothing on %s', async (_name, answer) => {
+    it('stays unanswered on Escape, and answers no and records nothing on Deny', async () => {
       const id = conversation();
       render(<ChatView />);
       const answers = askFile(id);
       await settle();
 
-      answer();
+      pressEscape();
+      await settle();
+      expect(answers).toEqual([]);
+      expect(heading(t().permission.fileWrite.title)).toBeInTheDocument();
+      expect(grants()).toEqual(NO_GRANTS);
+
+      press(t().permission.deny);
       await settle();
       expect(answers).toEqual([false]);
       expect(getPendingFilePermission()).toBeNull();
@@ -642,7 +706,7 @@ describe('ChatView approvals', () => {
       expect(grants()).toEqual(NO_GRANTS);
     });
 
-    it('answers a waiting request for a path the grant just given already covers, with no window', async () => {
+    it('answers a waiting request for a path the grant just given already covers, with no card', async () => {
       const id = conversation();
       render(<ChatView />);
       const first = askFile(id);
@@ -737,7 +801,9 @@ describe('ChatView approvals', () => {
       const answers = askWorkspace(id, null);
       await settle();
       expect(heading(t().permission.folderSelect?.title ?? '')).toBeInTheDocument();
-      expect(screen.queryByRole('button', { name: t().permission.deny })).toBeNull();
+      expect(screen.getAllByRole('button').map((button) => button.textContent)).toEqual(expect.arrayContaining([
+        t().permission.deny, t().permission.folderSelect?.selectButton,
+      ]));
       expect(answers).toEqual([]);
 
       press(t().permission.folderSelect?.selectButton ?? '');
@@ -749,21 +815,26 @@ describe('ChatView approvals', () => {
     });
 
     it.each([
-      ['Deny', () => press(t().permission.deny)],
-      ['the corner button', () => pressCorner()],
-      ['Escape', () => { fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' }); }],
-    ] as const)('answers with no folder and sets nothing on %s', async (_name, answer) => {
+      ['that names a folder', FOLDER, () => t().permission.folderSelect?.authorizeTitle],
+      ['that names none', null, () => t().permission.folderSelect?.title],
+    ] as const)('for a request %s, Escape answers nothing and Deny answers with no folder and sets nothing', async (_name, path, title) => {
       const id = conversation();
       render(<ChatView />);
-      const answers = askWorkspace(id);
+      const answers = askWorkspace(id, path);
       await settle();
 
-      answer();
+      pressEscape();
+      await settle();
+      expect(answers).toEqual([]);
+      expect(heading(title() ?? '')).toBeInTheDocument();
+
+      press(t().permission.deny);
       await settle();
       expect(answers).toEqual([null]);
+      expect(openDialog).not.toHaveBeenCalled();
       expect(useWorkspaceStore.getState().currentPath).toBeNull();
       expect(workspaceOf(id)).toBeNull();
-      expect(heading(t().permission.folderSelect?.authorizeTitle ?? '')).toBeNull();
+      expect(heading(title() ?? '')).toBeNull();
     });
 
     it('answers itself with no folder 60 seconds after it was asked, and leaves the page', async () => {
@@ -854,7 +925,7 @@ describe('ChatView approvals', () => {
       expect(headings()).toEqual([]);
     });
 
-    it('answers nothing that waits behind the approval on screen when Escape is pressed', async () => {
+    it('answers neither the approval on screen nor what waits behind it when Escape is pressed', async () => {
       const id = conversation();
       render(<ChatView />);
       const file = askFile(id);
@@ -862,12 +933,12 @@ describe('ChatView approvals', () => {
       await settle();
       expect(headings()).toEqual([t().commandConfirm.title]);
 
-      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+      pressEscape();
       await settle();
-      expect(command).toEqual([false]);
+      expect(command).toEqual([]);
       expect(file).toEqual([]);
       expect(getPendingFilePermission()).not.toBeNull();
-      expect(headings()).toEqual([t().permission.fileWrite.title]);
+      expect(headings()).toEqual([t().commandConfirm.title]);
     });
 
     it('shows a workspace request that arrives while a command approval is on screen, and brings the command approval back unanswered', async () => {
@@ -892,10 +963,9 @@ describe('ChatView approvals', () => {
     });
   });
 
-  // The grant window is an approval layer like the command approval: each request is a new
-  // window that opens with the focus on Deny, so a key pressed for one request never allows
-  // the next.
-  describe('file grants and workspace requests: a new window per request', () => {
+  // Each request is a new card that opens with the focus on Deny, so a key pressed for one
+  // request never allows the next.
+  describe('file grants and workspace requests: a new card per request', () => {
     const deny = () => screen.getByRole('button', { name: t().permission.deny });
     const allowSession = () => screen.getByRole('button', { name: t().permission.allowSessionButton });
 
@@ -905,7 +975,7 @@ describe('ChatView approvals', () => {
       render(<ChatView />);
       const answers = askFile(id);
       await settle();
-      expect(screen.getByRole('alertdialog', { name: t().permission.fileWrite.title })).toBeInTheDocument();
+      expect(cardOf(t().permission.fileWrite.title)).toBeInTheDocument();
       expect(deny()).toHaveFocus();
 
       await user.keyboard('{Enter}');
@@ -948,7 +1018,7 @@ describe('ChatView approvals', () => {
       readable();
       await user.click(screen.getByRole('radio', { name: t().permission.durationAlways }));
       await user.click(screen.getByRole('button', { name: t().permission.allowAlwaysButton }));
-      // The allowing button now reads Confirm: the window holds pointer presses again for a moment.
+      // The allowing button now reads Confirm: the card holds pointer presses again for a moment.
       readable();
       await user.click(screen.getByRole('button', { name: t().common.confirm }));
       await settle();
@@ -964,7 +1034,7 @@ describe('ChatView approvals', () => {
       expect(Object.keys(grants().persisted)).toEqual([FILE]);
     });
 
-    it('starts a second request for the same path from the default too: the question about a grant for good is not left open for it', async () => {
+    it('starts a second request for the same path from the default too: the duration chosen for the first is not kept for it', async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       const id = conversation();
       render(<ChatView />);
@@ -979,8 +1049,13 @@ describe('ChatView approvals', () => {
       await user.tab();
       expect(screen.getByRole('button', { name: t().common.confirm })).toHaveFocus();
 
-      // The first is denied from the keyboard; the second, for the same path, takes its place.
-      await user.keyboard('{Escape}');
+      // The first is denied from the keyboard, Cancel and then Deny; the second, for the same path, takes its place.
+      await user.tab({ shift: true });
+      await user.keyboard('{Enter}');
+      expect(deny()).toHaveFocus();
+      expect(first).toEqual([]);
+      expect(screen.getByRole('radio', { name: t().permission.durationAlways })).toHaveAttribute('aria-checked', 'true');
+      await user.keyboard('{Enter}');
       await settle();
       expect(first).toEqual([false]);
       expect(heading(t().permission.fileWrite.title)).toBeInTheDocument();
@@ -1111,7 +1186,7 @@ describe('ChatView approvals', () => {
       expect(grants()).toEqual(NO_GRANTS);
     });
 
-    it('opens a request that names no folder on Select Folder: Enter opens the picker, and nothing is set until it returns a folder', async () => {
+    it('opens a request that names no folder on Deny: Enter on Select Folder opens the picker, and nothing is set until it returns a folder', async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       const id = conversation();
       let pick!: (folder: string | null) => void;
@@ -1119,6 +1194,8 @@ describe('ChatView approvals', () => {
       render(<ChatView />);
       const answers = askWorkspace(id, null);
       await settle();
+      expect(deny()).toHaveFocus();
+      await user.tab();
       expect(screen.getByRole('button', { name: t().permission.folderSelect?.selectButton ?? '' })).toHaveFocus();
 
       await user.keyboard('{Enter}');
@@ -1133,37 +1210,10 @@ describe('ChatView approvals', () => {
       expect(useWorkspaceStore.getState().currentPath).toBeNull();
     });
 
-    it('turns away a window that opens while a file grant is on screen, and the grant stays unanswered', async () => {
-      const id = conversation();
-      const onSearch = vi.fn();
-      const page = (search: boolean) => (
-        <>
-          <ChatView />
-          <Dialog open={search} onOpenChange={onSearch} title="Search" />
-        </>
-      );
-      const shown = render(page(false));
-      const answers = askFile(id);
-      await settle();
-
-      shown.rerender(page(true));
-      await settle();
-      expect(onSearch.mock.calls).toEqual([[false]]);
-      expect(screen.queryByRole('dialog', { name: 'Search' })).toBeNull();
-      expect(heading(t().permission.fileWrite.title)).toBeInTheDocument();
-      expect(answers).toEqual([]);
-      expect(grants()).toEqual(NO_GRANTS);
-
-      shown.rerender(page(false));
-      await settle();
-      expect(answers).toEqual([]);
-      expect(getPendingFilePermission()).not.toBeNull();
-    });
   });
 
-  // The workspace panel asks for access to a folder the user picks there, in the same window.
-  // It is another request, held in the panel's own state; the chat view's requests and it are
-  // on the page one at a time, and an answer to one is no answer to the other.
+  // The workspace panel asks for access to a folder the user picks there, in a window. It is
+  // another request, held in the panel's own state, and an answer to one is no answer to the other.
   describe('with the workspace panel asking about a folder of its own', () => {
     const PANEL_FOLDER = '/fake/alpha';
     const PICKED = '/fake/gamma';
@@ -1193,7 +1243,7 @@ describe('ChatView approvals', () => {
       await settle();
     }
 
-    it('keeps a file grant of the task off the page while the panel asks; Escape answers the panel alone', async () => {
+    it('shows a file grant of the task under the window the panel asks in; Escape answers the panel alone', async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       const id = conversationInFolder();
       render(page());
@@ -1204,6 +1254,8 @@ describe('ChatView approvals', () => {
       const answers = askFile(id);
       await settle();
       expect(windows()).toEqual([panelTitle()]);
+      expect(document.querySelector('[data-approval-card]')).toBeInTheDocument();
+      expect(useToastStore.getState().toasts.map((toast) => toast.title)).toEqual([t().chat.needsConfirmation]);
       expect(answers).toEqual([]);
 
       await user.keyboard('{Escape}');
@@ -1212,17 +1264,17 @@ describe('ChatView approvals', () => {
       expect(getPendingFilePermission()).not.toBeNull();
       expect(grants()).toEqual(NO_GRANTS);
       expect(useWorkspaceStore.getState().currentPath).toBe(PANEL_FOLDER);
-      expect(windows()).toEqual([fileTitle()]);
-      expect(screen.getByRole('button', { name: t().permission.deny })).toHaveFocus();
+      expect(windows()).toEqual([]);
+      expect(cardOf(fileTitle())).toBeInTheDocument();
 
-      await user.keyboard('{Escape}');
+      press(t().permission.deny);
       await settle();
       expect(answers).toEqual([false]);
       expect(grants()).toEqual(NO_GRANTS);
-      expect(windows()).toEqual([]);
+      expect(headings()).not.toContain(fileTitle());
     });
 
-    it('keeps the panel\'s question off the page while a file grant of the task is on screen; allowing the grant allows nothing for the folder', async () => {
+    it('opens the panel\'s question over a file grant of the task; refusing the folder and allowing the grant are two answers', async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       const id = conversationInFolder();
       let pick!: (folder: string | null) => void;
@@ -1239,34 +1291,38 @@ describe('ChatView approvals', () => {
 
       const answers = askFile(id);
       await settle();
-      expect(windows()).toEqual([fileTitle()]);
+      expect(cardOf(fileTitle())).toBeInTheDocument();
 
       await act(async () => { pick(PICKED); });
       await settle();
-      expect(windows()).toEqual([fileTitle()]);
-      expect(screen.queryByText(PICKED)).toBeNull();
-
-      readable();
-      await user.click(screen.getByRole('button', { name: t().permission.allowSessionButton }));
-      await settle();
-      expect(answers).toEqual([true]);
-      expect(Object.keys(grants().session)).toEqual([FILE]);
-      expect(useWorkspaceStore.getState().currentPath).toBe(PANEL_FOLDER);
-
-      // The panel's question is shown now, from its default, with the focus on Deny.
       expect(windows()).toEqual([panelTitle()]);
       expect(screen.getByText(PICKED)).toBeInTheDocument();
+      expect(answers).toEqual([]);
+
+      // The window opens on its own Deny.
       expect(screen.getByRole('button', { name: t().permission.deny })).toHaveFocus();
       await user.keyboard('{Enter}');
       await settle();
       expect(windows()).toEqual([]);
+      expect(answers).toEqual([]);
+      expect(grants()).toEqual(NO_GRANTS);
+      expect(useWorkspaceStore.getState().currentPath).toBe(PANEL_FOLDER);
+
+      readable();
+      await user.click(within(cardOf(fileTitle())).getByRole('button', { name: t().permission.allowSessionButton }));
+      await settle();
+      expect(answers).toEqual([true]);
       expect(Object.keys(grants().session)).toEqual([FILE]);
       expect(useWorkspaceStore.getState().currentPath).toBe(PANEL_FOLDER);
     });
   });
 
   describe('other windows', () => {
-    it('turns away a window that opens while the command approval is on screen, and the approval stays unanswered', async () => {
+    it.each([
+      ['command approval', askCommand, () => t().commandConfirm.title, getPendingCommandConfirmation],
+      ['file grant', askFile, () => t().permission.fileWrite.title, getPendingFilePermission],
+      ['workspace request', askWorkspace, () => t().permission.folderSelect!.authorizeTitle, getPendingWorkspaceRequest],
+    ] as const)('open over the %s and close again, and it stays on the page unanswered', async (_name, ask, title, pending) => {
       const id = conversation();
       const onSearch = vi.fn();
       const page = (search: boolean) => (
@@ -1276,20 +1332,24 @@ describe('ChatView approvals', () => {
         </>
       );
       const shown = render(page(false));
-      const answers = askCommand(id);
+      const answers = ask(id);
       await settle();
+      const request = pending();
 
       shown.rerender(page(true));
       await settle();
-      expect(onSearch.mock.calls).toEqual([[false]]);
-      expect(screen.queryByRole('dialog', { name: 'Search' })).toBeNull();
-      expect(heading(t().commandConfirm.title)).toBeInTheDocument();
+      expect(screen.getByRole('dialog', { name: 'Search' })).toBeInTheDocument();
+      expect(onSearch).not.toHaveBeenCalled();
       expect(answers).toEqual([]);
+      pressEscape();
+      expect(onSearch.mock.calls).toEqual([[false]]);
 
       shown.rerender(page(false));
       await settle();
+      expect(cardOf(title())).toBeInTheDocument();
       expect(answers).toEqual([]);
-      expect(getPendingCommandConfirmation()?.conversationId).toBe(id);
+      expect(pending()).toBe(request);
+      expect(grants()).toEqual(NO_GRANTS);
     });
   });
 

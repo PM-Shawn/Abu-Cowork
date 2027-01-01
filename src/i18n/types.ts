@@ -89,6 +89,12 @@ export interface TranslationDict {
     privateDescSkip: string;
     /** Onboarding audit dialog */
     auditTitle: string;
+    deleteFailed: string;
+    bulkDeleteFailed: string;
+    clearFailed: string;
+    privacyFailed: string;
+    descriptionFailed: string;
+    auditFailed: string;
     auditIntro: string;
     auditMarkAll: string;
     auditCancel: string;
@@ -391,6 +397,7 @@ export interface TranslationDict {
     /** What undoing does to one file: a modified, a created and a deleted one. */
     undoActionWriteBefore: string;
     undoActionTrash: string;
+    undoActionDelete: string;
     undoActionPutBack: string;
     /** Heading of the files undoing leaves as they are. */
     undoWontRestore: string;
@@ -410,6 +417,8 @@ export interface TranslationDict {
     undoReasonTooLarge: string;
     undoReasonFolderGone: string;
     undoReasonNotAuthorized: string;
+    undoReasonNotOnServer: string;
+    undoReasonWrittenTogether: string;
     /** Notice after an undo or a put-back in which files failed; `{done}` and `{notDone}` are counts. */
     undoPartialNotice: string;
     reapplyPartialNotice: string;
@@ -447,6 +456,12 @@ export interface TranslationDict {
     /** Notice under a turn the application closed on. */
     runClosedMidway: string;
     runResend: string;
+    runLostToBackup: string;
+    runLostToDisconnect: string;
+    runLostSendAgain: string;
+    copyToComposer: string;
+    savedCopyNote: string;
+    savedCopyTag: string;
     runRetry: string;
     /** Escape hatch on an oversize failure row — opens a new conversation carrying the text (#549). */
     newConversationAction: string;
@@ -455,6 +470,8 @@ export interface TranslationDict {
     compressingContext: string;
     retrying: string;
     resuming: string;
+    /** Notice for an approval that arrives while a window covers the conversation. */
+    needsConfirmation: string;
     codeBlockExpand: string;
     codeBlockCollapse: string;
     codeBlockSaveAs: string;
@@ -916,6 +933,8 @@ export interface TranslationDict {
       actionSave: string;
       actionCancel: string;
       editPlaceholder: string;
+      /** Shown inline in the goal bar when saving an edited cloud goal fails. {reason} */
+      editSaveFailed: string;
       clearConfirmTitle: string;
       clearConfirmBody: string;
       /** Asked when /goal names a new objective while another goal is unfinished. */
@@ -931,6 +950,7 @@ export interface TranslationDict {
       roundFailed: string;
       /** OS notification when the round driver stops a goal. {objective} */
       notifyBlockedTitle: string;
+      notifyRetrying: string;
       /** Shown on the max-turns card instead of Continue while goal mode drives the rounds. */
       maxTurnsAutoContinue: string;
     };
@@ -3308,6 +3328,7 @@ export interface TranslationDict {
     passwordProtectedFile: string;
     fileNotFound: string;
     keptCopyNotice: string;
+    cloudFileNotice: string;
     // Editable preview (P2): autosave + external-change conflict notices
     saveFailedTitle: string;
     externalChangeTitle: string;
@@ -3589,6 +3610,7 @@ export interface TranslationDict {
     status: string;
     totalRuns: string;
     taskCompleted: string;
+    catchupTaskName: string;
     taskError: string;
     onlyRunWhileAwake: string;
     askAbuToCreate: string;
@@ -4275,12 +4297,32 @@ export interface TranslationDict {
 
   // Mid-task queued-message staging strip above the composer
   queueStrip: {
+    /** Button of a message that waits in the cloud: it runs after the ones already in the queue. */
+    send: string;
+    /** The same button for a message that may have run already. */
+    sendAgain: string;
+    /** A message's run could not be prepared; the reason and `retryAt` follow. */
+    notReady: string;
+    /** {time} {count} */
+    retryAt: string;
+    /** The same two for a round of the goal. */
+    goalNotReady: string;
+    /** {time} {count} */
+    goalRetryAt: string;
+    retryNow: string;
+    /** After the reason why a message did not run. */
+    conversationPaused: string;
+    goalPausedToo: string;
+    /** Messages in the queue wait until the person has decided about the ones that may have run. */
+    waitsForDecision: string;
     /** Tooltip of a pill that waits for the end of the task */
     queuedHint: string;
     /** aria-label / tooltip of the cancel button */
     cancel: string;
-    /** Explains why queued messages did not auto-run after Stop. */
+    /** The messages in the queue wait for 「继续队列」, after a stop for one. */
     paused: string;
+    /** The same line when the cloud could not start the first of them. */
+    notStarted: string;
     /** Resumes the paused FIFO queue. */
     resume: string;
     /** Pill label: the running task reads this message after its current step. */
@@ -4345,6 +4387,12 @@ export interface TranslationDict {
     skippedMarker: string;
     /** Keyboard / interaction hint shown at the bottom of the dock */
     navHint: string;
+    collapseQuestion: string;
+    expandQuestion: string;
+    collapsed: string;
+    singleNavHint: string;
+    singleChoiceKeys: string;
+    multipleChoiceKeys: string;
     /** Label prefix for the question line in the settled bubble */
     qLabel: string;
     /** Label prefix for the answer line in the settled bubble */
@@ -4673,6 +4721,484 @@ export interface TranslationDict {
     modeUnknown: string;
   };
 
+  // Cloud server: the 「连接服务器」 page, 「设置 → 云端」 and its device list, the run
+  // location under the composer. Words come from the cloud PRD's concept table.
+  cloud: {
+    title: string;
+    migrationTitle: string;
+    migrationMemory: string;
+    migrationSkillsAndAgents: string;
+    migrationModels: string;
+    migrationConnectors: string;
+    migrationWebsitePermissions: string;
+    migrationLocalOnly: string;
+    migrationConfirm: string;
+    migrationRetry: string;
+    /** The list of 「要带到云端的东西」 could not be read; 「重试」 reads it again. */
+    migrationReadFailed: string;
+    libraryFileError: string;
+    uploadHardLink: string;
+    thisComputer: string;
+    runLocation: string;
+    computerMustBeOn: string;
+    automationNeedsCloudFolder: string;
+    automationCloudResults: string;
+    automationConnect: string;
+    automationNoFolders: string;
+    folder: string;
+    connectServer: string;
+    installTitle: string;
+    showRequirements: string;
+    loadingCommands: string;
+    commandsUnavailable: string;
+    pairFailed: string;
+    connectHint: string;
+    offlineLocation: string;
+    serverStatus: string;
+    migrationDescription: string;
+    migrationBusy: string;
+    migrationFailed: string;
+    requirements: string;
+    commandUnix: string;
+    commandWindows: string;
+    dockerUsage: string;
+    copy: string;
+    copied: string;
+    routeNote: string;
+    routeUnavailable: string;
+    ownAddress: string;
+    ownAddressWindowsNote: string;
+    address: string;
+    addressPlaceholder: string;
+    codeTitle: string;
+    code: string;
+    codePlaceholder: string;
+    connect: string;
+    connecting: string;
+    done: string;
+    connectedTo: string;
+    codeExpired: string;
+    codeExpiredHint: string;
+    codeInvalid: string;
+    addressInvalid: string;
+    serverOffline: string;
+    serverOfflineHint: string;
+    serverTooOld: string;
+    serverTooOldHint: string;
+    clientTooOld: string;
+    checkForUpdates: string;
+    server: string;
+    statusConnected: string;
+    statusConnecting: string;
+    statusDisconnected: string;
+    autoRetrying: string;
+    offlineSettings: string;
+    unreachable: string;
+    notConnectedHint: string;
+    reconnect: string;
+    notConnected: string;
+    devices: string;
+    deviceName: string;
+    deviceType: string;
+    lastSeen: string;
+    pairedAt: string;
+    deviceTypeDesktop: string;
+    deviceTypeMobile: string;
+    deviceTypeWeb: string;
+    never: string;
+    rename: string;
+    renameLabel: string;
+    renameFailed: Record<'readFailed' | 'connectionChanged' | 'targetChanged', string>;
+    remove: string;
+    removeConfirmTitle: string;
+    removeConfirmMessage: string;
+    removeThisComputerMessage: string;
+    removeOthers: string;
+    removeOthersConfirmTitle: string;
+    removeOthersConfirmMessage: string;
+    devicesReadFailed: string;
+    staleList: string;
+    runFailedSettingsNotSynced: string;
+    writableLimit: string;
+    workspaceUnreadable: string;
+    runFailedNoModelConfigured: string;
+    noModelConfiguredToSend: string;
+    modelNotInCloud: string;
+    settingsAfterSend: string;
+    runFailedEventTooLarge: string;
+    runFailedEventQueueFull: string;
+    runFailedWatchPermissionDenied: string;
+    runFailedWatchLimitReached: string;
+    runFailedWatchTooLarge: string;
+    runStoppedRestoredElsewhere: string;
+    runFailedEnvironmentLost: string;
+    runFailedTeamUnavailable: string;
+    management: {
+      storage: string;
+      folders: string;
+      backups: string;
+      available: string;
+      deleteConversation: string;
+      deleteConversationTitle: string;
+      deleteConversationMessage: string;
+      low: string;
+      concurrency: string;
+      concurrencyHelp: string;
+      concurrencySaved: string;
+      autoUpdate: string;
+      startUpdate: string;
+      now: string;
+      status: Record<'available' | 'waitingForTasks' | 'rolledBack', string>;
+      // Shown when the newest release information the server confirmed is more than 30 days old.
+      stale: string;
+      updateErrors: Record<
+        'signatureInvalid' | 'manifestOutdated' | 'downloadFailed' | 'artifactMismatch' | 'notEnoughSpace' | 'installFailed' | 'healthCheckFailed'
+        | 'installCommandRequired',
+        string
+      >;
+      autoBackupFailed: string;
+      copyFailed: string;
+      copyRetry: Record<'space' | 'folder' | 'permission' | 'other', string>;
+      // The app closed before the file of a manual backup was in its place.
+      backupNotSaved: string;
+      // Told once on each other computer: {device} is the computer the change was made on.
+      passwordChangedElsewhere: string;
+      autoBackupMovedElsewhere: string;
+      // {time} is when the change was made.
+      changedAt: string;
+      password: string;
+      passwordHelp: string;
+      passwordRemaining: string;
+      passwordSet: string;
+      changePassword: string;
+      passwordSaved: string;
+      passwordChangeCancelled: string;
+      passwordSetupCancelled: string;
+      passwordVerificationExpired: string;
+      passwordChangedDuringVerification: string;
+      passwordSaveFailed: string;
+      passwordChangeFailed: string;
+      backupFailed: string;
+      autoBackupSettingFailed: string;
+      restoreFailed: string;
+      settingsFailed: string;
+      updateFailed: string;
+      showPassword: string;
+      hidePassword: string;
+      wrongPassword: string;
+      invalidBackup: string;
+      backupChecksumFailed: string;
+      backupDatabaseTooNew: string;
+      backupDatabaseInvalid: string;
+      backupDecryptionFailed: string;
+      backupSpaceInsufficient: string;
+      backupBusy: string;
+      backupFolderBusy: string;
+      restoreUnconfirmed: string;
+      restoreReconnect: string;
+      currentPassword: string;
+      createBackup: string;
+      autoBackup: string;
+      localBackup: string;
+      restore: string;
+      undoRestore: string;
+      undoRestoreTitle: string;
+      // {date}: when the data the undo returns to was taken.
+      undoRestoreMessage: string;
+    };
+    cloudFolders: string;
+    newCloudFolder: string;
+    createFolderAction: string;
+    cloudFolderName: string;
+    cloudFolderNamePlaceholder: string;
+    noCloudFolders: string;
+    cloudFolderEmpty: string;
+    /** `{reason}`: why the list of cloud folders could not be read. */
+    cloudFoldersReadFailed: string;
+    /** `{reason}`: why the files of a cloud folder could not be read. */
+    cloudFolderFilesReadFailed: string;
+    cloudFolderGone: string;
+    uploadFiles: string;
+    downloadToComputer: string;
+    deleteCloudFolderTitle: string;
+    deleteCloudFolderMessage: string;
+    deleteCloudFileTitle: string;
+    deleteCloudFileMessage: string;
+    cloudFolderInUse: string;
+    cloudFileExcluded: string;
+    wordsOnlyMessage: string;
+    imageEditNeedsUpdate: string;
+    teamMissing: string;
+    teamOfOrganization: string;
+    teamLeaderMissing: string;
+    teamNeedsUpdate: string;
+    moveTeamLeaderMissing: string;
+    savedFileNotice: string;
+    scanFailed: string;
+    scanFolderNotPicked: string;
+    scanFolderNoAccess: string;
+    scanFolderChanged: string;
+    rescanFolder: string;
+    estimatedSeconds: string;
+    estimatedMinutes: string;
+    /** Why a file of 「不上传的文件」 is left out when another file differs from it only in letter case or spelling. */
+    excludedNameConflict: string;
+    nameTakenByFolder: string;
+    /** Why an upload into a cloud folder stopped when a file holds the name of a folder on its way. */
+    nameTakenByFile: string;
+    notEnoughSpace: string;
+    attachmentsNotEnoughSpace: string;
+    localOnlyConnectorsNotice: string;
+    sendScanning: string;
+    sendNoSpace: string;
+    sendEmpty: string;
+    sendUnavailable: string;
+    useThisComputer: string;
+    uploading: string;
+    preparingFiles: string;
+    waitingToStart: string;
+    reconnectingReply: string;
+    stoppingTask: string;
+    resendStop: string;
+    mayHaveRun: string;
+    mayHaveRunInCloud: string;
+    mayHaveRunElsewhere: string;
+    openThatConversation: string;
+    handedToDevice: string;
+    serverSpaceLow: string;
+    switchLocation: string;
+    runRetrying: string;
+    runCompleted: string;
+    saveAll: string;
+    savedResults: string;
+    automationReadFailed: string;
+    automationRetryHint: string;
+    automationRefusedHint: string;
+    certificateFailed: string;
+    /** A failed run of a conversation in the cloud; the reason is in the conversation. */
+    runFailed: string;
+    /** Why a move of a conversation between this computer and the cloud did not happen (`moveFailureText`). */
+    moveNotEnoughSpace: string;
+    moveServerSpaceLow: string;
+    moveConversationGone: string;
+    moveInProgress: string;
+    moveFileChangesUnfinished: string;
+    moveUnavailable: string;
+    moveFailed: string;
+    /** Why a conversation is still in the cloud after 「移回这台电脑」. `{device}` is `moveBackByDevice`, or nothing. */
+    moveBackNoSpace: string;
+    moveBackElsewhere: string;
+    moveBackMessageDecided: string;
+    moveBackStopped: string;
+    moveBackContinued: string;
+    moveBackExpired: string;
+    moveBackReclaimed: string;
+    moveBackDeleted: string;
+    moveBackByDevice: string;
+    queuedShort: string;
+    uploadFailed: string;
+    uploadSourceChanged: string;
+    /** A new task on its way to a server this computer is not connected to, and what became of it. */
+    sendsOnceConnected: string;
+    sendContinuesOnceConnected: string;
+    runNotConfirmed: string;
+    runNotConfirmedYet: string;
+    tooManyUploads: string;
+    taskOfOtherServer: string;
+    uploadAgain: string;
+    taskNotRun: string;
+    sendMessage: string;
+    cancelSending: string;
+    messageNotSent: string;
+    messageNotReturned: string;
+    messageSending: string;
+    messageSendsOnceConnected: string;
+    messageCheckedOnceConnected: string;
+    messageWaitsForRun: string;
+    messageReturning: string;
+    messageReturnUnconfirmed: string;
+    messageNotRun: string;
+    messageUnsent: string;
+    messageFilesMissing: string;
+    editAndSend: string;
+    messageReceived: string;
+    messageStateChanged: string;
+    rerunChanged: string;
+    rerunFilesChanged: string;
+    rerunFilesGone: string;
+    taskLeftCloud: string;
+    stoppedRunHadEnded: string;
+    moveUnsentMessages: string;
+    runOnThisComputer: string;
+    putBackInComposer: string;
+    otherConversationKept: string;
+    otherConversationNotDeleted: string;
+    ranTaskNotDeleted: string;
+    taskContinuedElsewhere: string;
+    taskRanThenDeleted: string;
+    handedOverThenDeleted: string;
+    runHereConfirmTitle: string;
+    runHereConfirmMessage: string;
+    runHereOfflineTitle: string;
+    runHereOfflineMessage: string;
+    runHereAnyway: string;
+    keepWaitingForServer: string;
+    failedUnexpected: string;
+    requestStopped: string;
+    requestStoppedIn: string;
+    cloudFileGone: string;
+    waitingApproval: string;
+    waitingLocalStep: string;
+    waitingLogin: string;
+    waitingLoginSite: string;
+    waitingVerification: string;
+    waitingVerificationSite: string;
+    waitingPayment: string;
+    waitingOutcome: string;
+    waitingQuestion: string;
+    allowOnce: string;
+    approvalOffline: string;
+    waitReading: string;
+    waitUnavailable: string;
+    approvalPath: string;
+    approvalSite: string;
+    approvalTopSite: string;
+    approvalFrameSite: string;
+    approvalBrowserAction: Record<
+      'click' | 'fill' | 'select' | 'keyboard' | 'navigate' | 'upload_file' | 'batch' | 'execute_js'
+      | 'handle_dialog' | 'download' | 'request_user_verification' | 'retain_tab' | 'close_tab' | 'create_tab'
+      | 'list_tabs' | 'get_tabs' | 'snapshot' | 'find' | 'get_dialog' | 'wait_for' | 'extract_text' | 'extract_table'
+      | 'scroll' | 'query_js' | 'screenshot' | 'screenshot_full_page' | 'connection_status' | 'get_downloads'
+      | 'start_recording' | 'stop_recording', string
+    >;
+    approvalFolder: string;
+    approvalOverwrite: string;
+    approvalDelete: string;
+    waitingOutcomeHint: string;
+    outcomeStopHint: string;
+    externalRequest: string;
+    externalAction: string;
+    viewTechDetails: string;
+    retryStepConfirmTitle: string;
+    retryStepConfirmMessage: string;
+    localStepHint: string;
+    readDeviceFile: string;
+    controlComputer: string;
+    deny: string;
+    alreadyHandled: string;
+    taskListFailed: string;
+    deleteConversationUnreachable: string;
+    deleteConversationElsewhere: string;
+    deleteConversationOffline: string;
+    renameOffline: string;
+    renameWhileMoving: string;
+    deletingConversation: string;
+    /** The delete waits for the messages of the conversation that are on their way to this computer. */
+    deletingConversationWaits: string;
+    cancelDeleteConversation: string;
+    conversationDeletedElsewhere: string;
+    confirmCompleted: string;
+    retryStep: string;
+    stopTask: string;
+    needsActionSection: string;
+    loadingConversationName: string;
+    conversationNameUnavailable: string;
+    needsActionCount: string;
+    needsActionExpandMore: string;
+    needsActionCollapse: string;
+    waitingGoalBlocked: string;
+    waitingSaveLocation: string;
+    missingFolderPath: string;
+    runningShort: string;
+    locationCloudTooltip: string;
+    locationCloudOfflineTooltip: string;
+    allLocations: string;
+    otherDeviceMenuDisabled: string;
+    otherDeviceLocation: string;
+    otherComputer: string;
+    otherDeviceDisabled: string;
+    otherDeviceUnknown: string;
+    otherDeviceOffline: string;
+    savedAsideNotice: string;
+    keptFileNotice: string;
+    missingFolderPrompt: string;
+    chooseSaveLocation: string;
+    saveToComputer: string;
+    /** The title of the files a write-back left in the cloud. */
+    notWrittenBackCount: string;
+    moveToCloud: string;
+    moveToDevice: string;
+    /** Shown while a move waits for the step in progress to finish; the move can be cancelled. */
+    waitingToMoveToCloud: string;
+    waitingToMoveToDevice: string;
+    cancellingMoveToDevice: string;
+    takeBackToDevice: string;
+    /** Above the composer of a conversation that nobody writes, beside 「取回到这台电脑」. */
+    takeBackAfterRestore: string;
+    takeBackAfterRestoreInCloud: string;
+    takeBackFromDevice: string;
+    /** The conversation changed between the page and the request. */
+    takeBackChanged: string;
+    takeBackDeleted: string;
+    allowRemoteControl: string;
+    allowRemoteControlHelp: string;
+    accessibilityRequired: string;
+    takeoverAction: string;
+    takeoverDone: string;
+    takeoverHint: string;
+    takeoverLoading: string;
+    reloginLoading: string;
+    takeoverDonePending: string;
+    takeoverSwitchFocus: string;
+    takeoverScreenAlt: string;
+    takeoverInputLabel: string;
+    takeoverFailed: string;
+    browserLogins: string;
+    browserLoginsEmpty: string;
+    browserLoginsReadFailed: string;
+    browserLoginSite: string;
+    browserLoginSavedAt: string;
+    browserLoginClear: string;
+    browserLoginClearConfirmTitle: string;
+    browserLoginInvalid: string;
+    browserLoginRelogin: string;
+  };
+
+  // Written by the server: tool results it records for a run and the texts
+  // of its notifications to the person.
+  cloudRun: {
+    commandInterrupted: string;
+    commandOutputBefore: string;
+    commandNoOutput: string;
+    toolInterrupted: string;
+    browserPageClosed: string;
+    outcomeConfirmed: string;
+    notifyDone: string;
+    notifyFailed: string;
+    notifyGoalPaused: string;
+    notifyApproval: string;
+    notifyQuestion: string;
+    notifyLocalStep: string;
+    handoffConversationTooLarge: string;
+    handoffQueuedDeviceInput: string;
+    deviceOutcomeUnknown: string;
+    movedToCloud: string;
+    movedToDevice: string;
+    takenToDevice: string;
+    localCopyTitle: string;
+    stepNotExecuted: string;
+    expertUnfinished: string;
+    expertWrote: string;
+    expertStepsDone: string;
+    expertStepsLeft: string;
+    localDispatchUnavailable: string;
+    deviceFileTooLarge: string;
+    notifyLogin: string;
+    notifyVerification: string;
+    notifyPayment: string;
+    notifyOutcome: string;
+  };
+
   // Tool runtime result strings (execute() returns/success/error messages).
   // These are UI-facing: rendered in ToolCallsGroup and also fed back to the
   // LLM, so they go through i18n (resolved at execution time by the current
@@ -4791,6 +5317,8 @@ export interface TranslationDict {
       /** {phase} */
       invalidTransition: string;
       staleRevision: string;
+      /** The person changed or replaced the goal after the calling run started. */
+      replacedByPerson: string;
       /** {objective} */
       created: string;
       /** {objective} */
@@ -4820,6 +5348,10 @@ export interface TranslationDict {
       planAwaitingUser: string;
       /** User rejected the plan. */
       planRejected: string;
+      /** A tool that changes something was called before the user approved the plan. */
+      planGateBlocked: string;
+      /** The plan has a step without text; nothing was recorded. */
+      planStepsInvalid: string;
       /** Plan recorded (no steps). */
       planRecorded: string;
       /** Plan recorded with N steps. {count} */
@@ -4845,20 +5377,28 @@ export interface TranslationDict {
       memoryClearedCount: string;
       /** Error: delete requires filename. */
       errDeleteNeedsFilename: string;
-      /** Memory deleted. {filename} */
       memoryDeleted: string;
+      updateFailed: string;
       /** Error: edit requires filename. */
       errEditNeedsFilename: string;
       /** Error: edit requires content. */
       errEditNeedsContent: string;
-      /** Error: filename not found. {filename} */
+      /** Error: memory not found. */
       errFilenameNotFound: string;
+      unreadable: string;
+      invalid: string;
+      invalidFilename: string;
+      invalidMemoryType: string;
+      memoryBlocked: string;
+      memoryUpdateError: string;
+      memoryConflict: string;
       /** Memory updated. {type}, {name}, {filename}, optional {lock} */
       memoryUpdated: string;
       /** Error: append content cannot be empty. */
       errAppendContentEmpty: string;
       /** Memory saved. {type}, {name}, {filename}, optional {lock} */
       memorySaved: string;
+      privateMemoryName: string;
       /** Security note appended when credential-shaped content was redacted before saving. {labels} */
       memoryRedactionNote: string;
       // todoWriteTool
@@ -4947,6 +5487,10 @@ export interface TranslationDict {
       pollIntervalLine: string;
       /** {endpoint} */
       httpEndpointLine: string;
+      /** For a trigger on the server: its address is copied on the automation page. */
+      httpEndpointOnPage: string;
+      /** A cloud task was given a folder outside its cloud folder. */
+      cloudFolderOnly: string;
       externalTriggerCmd: string;
       sampleMessage: string;
       capReadTools: string;
@@ -5024,6 +5568,15 @@ export interface TranslationDict {
       // use_skill
       /** use_skill / skill_view: the organization's skill blacklist names this skill, so it cannot be used. {skillName} */
       skillBlockedByPolicy: string;
+      skillMissing: string;
+      skillUnavailable: string;
+      skillSample: string;
+      skillInvalidPath: string;
+      skillInvalidViewPath: string;
+      skillFileMissing: string;
+      skillFileUnknown: string;
+      skillViewEmpty: string;
+      skillViewMissing: string;
       /** Skill loaded. {name}, {description} */
       skillLoaded: string;
       /** Context line appended after skillLoaded. {context} */
@@ -5146,16 +5699,19 @@ export interface TranslationDict {
     };
     // recall / read_memory
     recall: {
+      memoryReadFailed: string;
       /** Restraint note appended to private memory content. */
       privateMemoryNote: string;
       /** Suffix on a private-memory recall line. */
       privateMemorySuffix: string;
       /** {count} */
+      invalidQuery: string;
       sectionMemories: string;
       /** {count} */
       sectionTasks: string;
       /** {title}, {id}, {count}, {time} */
       convLine: string;
+      /** {title}, {count}, {time} */
       untitled: string;
       /** {count} */
       sectionConversations: string;
@@ -5192,7 +5748,6 @@ export interface TranslationDict {
       noResultsQuery: string;
       noResultsEmpty: string;
       errFilenameEmpty: string;
-      /** {filename} */
       notFound: string;
     };
     // test_skill_trigger / improve_skill_description (eval tools)
@@ -5352,6 +5907,7 @@ export interface TranslationDict {
     // web_search / http_fetch
     web: {
       /** No API key configured (non-SearXNG). */
+      invalidSearch: string;
       errNoApiKey: string;
       /** No SearXNG URL configured. */
       errNoSearxngUrl: string;
@@ -5368,6 +5924,8 @@ export interface TranslationDict {
       errNoImageBackend: string;
       /** API returned no image data. */
       errNoImageData: string;
+      /** edit_image: another call sent this edit and its result is not known here. */
+      editSubmitted: string;
       /** Image saved. {path} */
       imageSaved: string;
       /** Revised prompt suffix. {prompt} */
@@ -5406,6 +5964,12 @@ export interface TranslationDict {
       errTitleEmpty: string;
       /** Todo proposal placed in inbox. {title} */
       proposalAdded: string;
+    };
+    // skill_manage, save_agent and update_soul in a cloud task
+    library: {
+      skillsFromNextMessage: string;
+      /** The files kept changing while the tool ran, so nothing was written. */
+      conflict: string;
     };
     // tool_search
     toolSearch: {
@@ -5539,6 +6103,8 @@ export interface TranslationDict {
       trashFailed: string;
       /** delete_file hard-refused a catastrophic target (filesystem root / home dir) — fail-closed, nothing was deleted. {path} */
       deleteRefusedCatastrophic: string;
+      /** Why a delete in a cloud task was refused: the path is a folder the task itself runs in. {path} */
+      deleteEnvRoot: string;
     };
     // apply_patch
     patch: {

@@ -25,6 +25,7 @@ import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
 import { Pressable } from '@/components/ds/pressable';
 import { Settling } from '@/components/ds/settling';
+import { BUSY } from '@/components/ds/styles';
 import { Tag } from '@/components/ds/tag';
 import { TextField } from '@/components/ds/text-field';
 import { cn } from '@/lib/utils';
@@ -58,6 +59,14 @@ interface QuestionState {
   skipped: boolean;
 }
 
+function isAnswered(state: QuestionState): boolean {
+  return state.skipped || state.selected.size > 0 || (state.otherChecked && state.otherText.trim().length > 0);
+}
+
+function canSubmitAnswers(states: QuestionState[]): boolean {
+  return states.every(isAnswered) && states.some((state) => !state.skipped);
+}
+
 function initQuestionStates(count: number): QuestionState[] {
   return Array.from({ length: count }, () => ({
     selected: new Set<string>(),
@@ -68,9 +77,26 @@ function initQuestionStates(count: number): QuestionState[] {
 }
 
 function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSubmitted, onArrivedWithoutFocus }: Props) {
+  const setAnswers = useChatStore((s) => s.setToolCallUserQuestionAnswers);
+  const answer = useCallback((result: UserQuestionResult) => {
+    setAnswers(conversationId, messageId, toolCallId, result);
+    resolveUserQuestion(toolCallId, result);
+    onSubmitted?.();
+  }, [conversationId, messageId, toolCallId, setAnswers, onSubmitted]);
+
+  return <QuestionDock payload={payload} onAnswer={answer} onCancel={() => resolveUserQuestion(toolCallId, null)}
+    onArrivedWithoutFocus={onArrivedWithoutFocus} />;
+}
+
+export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocus, busy = false }: {
+  payload: UserQuestionPayload;
+  onAnswer: (result: UserQuestionResult) => void;
+  onCancel: () => void;
+  onArrivedWithoutFocus?: Props['onArrivedWithoutFocus'];
+  busy?: boolean;
+}) {
   const { t, format } = useI18n();
   const questionId = useId();
-  const setAnswers = useChatStore((s) => s.setToolCallUserQuestionAnswers);
 
   const questions = useMemo(() => payload?.questions ?? [], [payload]);
   const total = questions.length;
@@ -80,6 +106,7 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
   const confirmMode = !!payload?.confirm;
 
   const [page, setPage] = useState(0);
+  const [collapsed, setCollapsed] = useState(false);
   const [questionStates, setQuestionStates] = useState<QuestionState[]>(() =>
     initQuestionStates(total),
   );
@@ -161,23 +188,8 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
 
   // ── Validity ────────────────────────────────────────────────────────────
 
-  const isAnswered = useCallback((idx: number): boolean => {
-    const st = questionStates[idx];
-    if (!st) return false;
-    if (st.skipped) return true;
-    const hasRegular = st.selected.size > 0;
-    const hasOther = st.otherChecked && st.otherText.trim().length > 0;
-    return hasRegular || hasOther;
-  }, [questionStates]);
-
-  const currentAnswered = isAnswered(page);
-  // Submit allowed unless every question is empty (all-skip is also blocked).
-  const anyRealAnswer = questions.some((_, i) => {
-    const st = questionStates[i];
-    return !st.skipped && (st.selected.size > 0 || (st.otherChecked && st.otherText.trim().length > 0));
-  });
-  const allResolved = questions.every((_, i) => isAnswered(i));
-  const canSubmit = total > 0 && allResolved && anyRealAnswer;
+  const currentAnswered = !!state && isAnswered(state);
+  const canSubmit = canSubmitAnswers(questionStates);
 
   // ── Navigation / submit ─────────────────────────────────────────────────
 
@@ -209,31 +221,17 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
     }), [questions, t.userQuestion.skippedMarker]);
 
   const submitWith = useCallback((states: QuestionState[]) => {
-    const result: UserQuestionResult = { answers: buildAnswers(states) };
-    setAnswers(conversationId, messageId, toolCallId, result);
-    resolveUserQuestion(toolCallId, result);
-    onSubmitted?.();
-  }, [buildAnswers, conversationId, messageId, toolCallId, setAnswers, onSubmitted]);
+    if (!busy && canSubmitAnswers(states)) onAnswer({ answers: buildAnswers(states) });
+  }, [buildAnswers, busy, onAnswer]);
 
   const handleSubmit = useCallback(() => {
     submitWith(questionStates);
   }, [submitWith, questionStates]);
 
-  const handleCancel = useCallback(() => {
-    resolveUserQuestion(toolCallId, null);
-  }, [toolCallId]);
-
-  // Single-select: apply the choice, then advance — or submit if it's the
-  // last page. On the last page we submit with a freshly-derived snapshot so
-  // the just-applied selection is included without waiting on a re-render.
   const selectAndAdvance = useCallback((label: string) => {
-    const next = questionStates.map((s, i) =>
-      i === page ? { ...s, selected: new Set([label]), otherChecked: false, skipped: false } : s,
-    );
-    setQuestionStates(next);
-    if (isLast) submitWith(next);
-    else goNext();
-  }, [questionStates, page, isLast, submitWith, goNext]);
+    toggleOption(label, false);
+    if (!isLast) goNext();
+  }, [toggleOption, isLast, goNext]);
 
   // Skip marks the current question skipped and advances. On the last page it
   // submits, provided at least one other question carries a real answer.
@@ -242,12 +240,8 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
       i === page ? { ...s, skipped: true, selected: new Set<string>(), otherChecked: false } : s,
     );
     setQuestionStates(next);
-    if (isLast) {
-      const hasReal = next.some((st) => !st.skipped && (st.selected.size > 0 || (st.otherChecked && st.otherText.trim().length > 0)));
-      if (hasReal) submitWith(next);
-    } else {
-      goNext();
-    }
+    if (isLast) submitWith(next);
+    else goNext();
   }, [questionStates, page, isLast, submitWith, goNext]);
 
   // ── Keyboard ────────────────────────────────────────────────────────────
@@ -255,6 +249,7 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
   const rowCount = (q?.options.length ?? 0) + 2; // options + Other + Skip
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (busy || collapsed) return;
     // Don't hijack typing inside the "Other" text field.
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
       if (e.key === 'Escape') {
@@ -300,9 +295,7 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
           const label = q.options[highlight].label;
           if (q.multiSelect) {
             toggleOption(label, true);
-          } else if (confirmMode) {
-            // Confirm mode: first Enter selects; a second Enter on the
-            // already-selected option submits (still an explicit two-step).
+          } else if (confirmMode || isLast) {
             if (state.selected.has(label) && canSubmit) handleSubmit();
             else toggleOption(label, false);
           } else {
@@ -318,7 +311,7 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
       }
       case 'Escape':
         e.preventDefault();
-        handleCancel();
+        onCancel();
         break;
     }
   };
@@ -326,6 +319,12 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
   if (total === 0) return null;
 
   const hint = q.multiSelect ? t.userQuestion.multiSelectHint : t.userQuestion.singleSelectHint;
+  const submit = confirmMode ? t.userQuestion.confirmButton : t.userQuestion.submitButton;
+  const navHint = total === 1
+    ? format(t.userQuestion.singleNavHint, {
+      keys: format(q.multiSelect ? t.userQuestion.multipleChoiceKeys : t.userQuestion.singleChoiceKeys, { submit }),
+    })
+    : t.userQuestion.navHint;
   const optionCount = q.options.length;
 
   return (
@@ -336,49 +335,62 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
       role="group"
       aria-labelledby={questionId}
       onKeyDown={handleKeyDown}
-      className="overflow-hidden rounded-panel border border-separator bg-surface outline-none"
+      className="overflow-hidden rounded-panel border border-separator bg-surface outline-none focus-visible:ring-2 focus-visible:ring-focus"
     >
-      {/* Header: question + pager */}
-      <div className="flex items-start gap-2 border-b border-separator px-3 py-2">
-        {!confirmMode && (
-          <span className="flex h-lh shrink-0 items-center text-ui">
-            <Icon icon={AppIcons.conversation} size="sm" className="text-label-secondary" />
-          </span>
-        )}
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <Tag>{q.header}</Tag>
-            <span className="text-caption text-label-tertiary">{hint}</span>
+      <div className={cn('px-3', !collapsed && 'border-b border-separator py-2')}>
+        <div className={cn('flex items-center justify-between gap-2', collapsed && 'h-9')}>
+          {collapsed ? (
+            <p id={questionId} className="truncate text-ui text-label">{format(t.userQuestion.collapsed, { question: q.question })}</p>
+          ) : (
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {!confirmMode && <Icon icon={AppIcons.conversation} size="sm" className="text-label-secondary" />}
+              <Tag>{q.header}</Tag>
+              <span className="text-caption text-label-tertiary">{hint}</span>
+            </div>
+          )}
+          <div className="flex shrink-0 items-center gap-1">
+            {!collapsed && total > 1 && <>
+              <span className="mr-1 text-caption tabular-nums text-label-tertiary">
+                {format(t.userQuestion.pager, { current: page + 1, total })}
+              </span>
+              <IconButton size="sm" icon={AppIcons.previous} label={t.userQuestion.prevQuestion} onClick={goPrev} disabled={page === 0} busy={busy} />
+              <IconButton size="sm" icon={AppIcons.disclose} label={t.userQuestion.nextQuestion} onClick={goNext} disabled={isLast} busy={busy} />
+            </>}
+            {!collapsed && <IconButton size="sm" icon={AppIcons.close} label={t.userQuestion.close} onClick={onCancel} busy={busy} />}
+            {!confirmMode && <IconButton size="sm" icon={collapsed ? AppIcons.expand : AppIcons.collapse}
+              label={collapsed ? t.userQuestion.expandQuestion : t.userQuestion.collapseQuestion}
+              aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)} />}
           </div>
-          <p id={questionId} className="mt-1 text-ui text-label">{q.question}</p>
         </div>
-        {/* Pager controls */}
-        <div className="flex shrink-0 items-center gap-1">
-          <span className="mr-1 text-caption tabular-nums text-label-tertiary">
-            {format(t.userQuestion.pager, { current: page + 1, total })}
-          </span>
-          <IconButton size="sm" icon={AppIcons.previous} label={t.userQuestion.prevQuestion} onClick={goPrev} disabled={page === 0} />
-          <IconButton size="sm" icon={AppIcons.disclose} label={t.userQuestion.nextQuestion} onClick={goNext} disabled={isLast} />
-          <IconButton size="sm" icon={AppIcons.close} label={t.userQuestion.close} onClick={handleCancel} />
-        </div>
+        {!collapsed && <p id={questionId} className="mt-1 text-ui text-label">{q.question}</p>}
       </div>
 
       {/* A page turn puts the answers of the next question where the answers just pressed were:
           they settle again with every page. The pager above keeps its meaning and stays in use. */}
-      <Settling settleKey={page}>
+      {!collapsed && <Settling settleKey={page}>
       {/* Options for the current question */}
-      <div className="space-y-1 px-3 py-2">
+      <div className="space-y-1 px-3 py-2" onClickCapture={busy ? (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      } : undefined}>
         {q.options.map((opt, oIdx) => {
           const isChecked = !state.skipped && state.selected.has(opt.label);
           return (
             <Pressable
               key={oIdx}
+              aria-pressed={isChecked}
+              aria-disabled={busy || undefined}
+              onKeyDown={(event) => {
+                if (event.key !== 'Enter' || confirmMode || q.multiSelect || !isLast || !isChecked || !canSubmit) return;
+                event.preventDefault();
+                handleSubmit();
+              }}
               onClick={() => {
                 if (q.multiSelect) toggleOption(opt.label, true);
                 else if (confirmMode) toggleOption(opt.label, false);
                 else selectAndAdvance(opt.label);
               }}
-              onMouseEnter={() => setHighlight(oIdx)}
+              onMouseEnter={() => { if (!busy) setHighlight(oIdx); }}
               className={optionRowClass(isChecked, highlight === oIdx)}
             >
               <span className="flex h-lh w-4 shrink-0 items-center justify-center text-caption tabular-nums text-label-tertiary">
@@ -402,8 +414,9 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
         {/* "Other…" row */}
         <div>
           <Pressable
+            aria-disabled={busy || undefined}
             onClick={() => toggleOther(q.multiSelect)}
-            onMouseEnter={() => setHighlight(optionCount)}
+            onMouseEnter={() => { if (!busy) setHighlight(optionCount); }}
             className={optionRowClass(state.otherChecked, highlight === optionCount)}
           >
             <span className="flex h-lh w-4 shrink-0 items-center justify-center">
@@ -418,6 +431,7 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
           {state.otherChecked && (
             <div className="mt-1 pl-1">
               <TextField
+                readOnly={busy}
                 value={state.otherText}
                 onChange={(e) => setOtherText(e.target.value)}
                 placeholder={t.userQuestion.otherInputPlaceholder}
@@ -429,9 +443,11 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
 
         {/* "Skip" row */}
         <Pressable
+          aria-disabled={busy || undefined}
           onClick={skipAndAdvance}
-          onMouseEnter={() => setHighlight(optionCount + 1)}
+          onMouseEnter={() => { if (!busy) setHighlight(optionCount + 1); }}
           className={cn(
+            BUSY,
             'flex w-full items-center gap-2 rounded-control border px-2 py-1 text-left text-ui-sm transition-colors duration-fast',
             state.skipped
               ? 'border-control-border bg-fill-selected text-label-secondary'
@@ -448,35 +464,38 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
 
       {/* Footer: hint + next/submit */}
       <div className="flex items-center justify-between gap-2 border-t border-separator px-3 py-2">
-        <p className="truncate text-caption text-label-tertiary">{t.userQuestion.navHint}</p>
+        <p className="text-caption text-label-tertiary">{navHint}</p>
         {isLast ? (
           <Button
             variant="primary"
             size="sm"
             onClick={handleSubmit}
+            busy={busy}
             disabled={!canSubmit}
             title={!canSubmit ? t.userQuestion.submitDisabledHint : undefined}
           >
-            {confirmMode ? t.userQuestion.confirmButton : t.userQuestion.submitButton}
+            {submit}
           </Button>
         ) : (
           <Button
             variant="secondary"
             size="sm"
             onClick={goNext}
+            busy={busy}
             disabled={!currentAnswered}
           >
             {t.userQuestion.nextQuestion}
           </Button>
         )}
       </div>
-      </Settling>
+      </Settling>}
     </Settling>
   );
 }
 
 function optionRowClass(checked: boolean, highlighted: boolean): string {
   return cn(
+    BUSY,
     'flex w-full items-start gap-2 rounded-control border px-2 py-1 text-left text-ui transition-colors duration-fast',
     checked
       ? 'border-control-border bg-fill-selected text-label'

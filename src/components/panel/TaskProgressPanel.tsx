@@ -5,10 +5,13 @@ import { Tag } from '@/components/ds/tag';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useI18n } from '@/i18n';
+import { useCloudConversationState } from '@/hooks/useConversationMove';
+import { useCloudProgress } from '@/hooks/useCloudProgress';
 import type { PlannedStep } from '@/types/execution';
 import SummarySection from './SummarySection';
 
 const EMPTY_STEPS: PlannedStep[] = [];
+const LIVE_CLOUD: ReadonlySet<string> = new Set(['queued', 'running', 'waiting', 'retrying']);
 
 // plannedSteps snapshots are persisted onto chat messages, so a history
 // conversation can carry a status from before the union was narrowed
@@ -23,11 +26,14 @@ function toStepStatus(status: string): StepStatus {
 
 /**
  * TaskProgressPanel - Displays AI-reported task plan
- * Shows high-level business steps (not tool calls)
+ * Shows the reported plan and the tool currently running in a cloud conversation.
  */
 export default function TaskProgressPanel() {
   // Get execution scoped to the current active conversation
   const activeConversationId = useChatStore((s) => s.activeConversationId);
+  const status = useChatStore(s => activeConversationId ? s.conversations[activeConversationId]?.status : undefined);
+  const cloud = useCloudConversationState(activeConversationId);
+  const progress = useCloudProgress(activeConversationId, cloud);
   // Stable selector: the latest execution WITH planned steps for this
   // conversation. Binding to the plain latest execution blanked the panel as
   // soon as a follow-up turn ran without report_plan — the plan display is
@@ -57,35 +63,21 @@ export default function TaskProgressPanel() {
   const inMemoryPlannedSteps = useTaskExecutionStore((s) =>
     latestExecId ? (s.executions[latestExecId]?.plannedSteps ?? EMPTY_STEPS) : EMPTY_STEPS
   );
-  // Status of the execution that owns those steps. On abort/cancel the loop
-  // returns BEFORE persistExecutionSnapshot evicts, so a stopped execution
-  // lingers in the store (status 'cancelled') — presence of plannedSteps alone
-  // is NOT enough to tell "still running". Gate the spinner on 'running'.
-  const activeStatus = useTaskExecutionStore((s) =>
-    latestExecId ? s.executions[latestExecId]?.status : undefined
+  const inMemoryLoopId = useTaskExecutionStore((s) =>
+    latestExecId ? s.executions[latestExecId]?.loopId : undefined
   );
-  // Fallback: after a loop ends, persistExecutionSnapshot evicts the execution
-  // and stores plannedSteps on the loop's last assistant message — scan the
-  // active conversation from the end for the latest snapshot so the plan
-  // stays visible instead of collapsing back to the placeholder.
-  const messagePlannedSteps = useChatStore((s) => {
-    if (!activeConversationId) return EMPTY_STEPS;
-    const messages = s.conversations[activeConversationId]?.messages;
-    if (!messages) return EMPTY_STEPS;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const steps = messages[i].plannedSteps;
-      if (steps && steps.length > 0) return steps;
-    }
-    return EMPTY_STEPS;
+  const runningLoopId = useTaskExecutionStore(s => {
+    if (!activeConversationId || cloud) return;
+    const latest = s.getExecutionByConversationId(activeConversationId);
+    return latest?.status === 'running' ? latest.loopId : undefined;
   });
-  const plannedSteps = inMemoryPlannedSteps.length > 0 ? inMemoryPlannedSteps : messagePlannedSteps;
+  const plannedSteps = progress.reported ?? (inMemoryPlannedSteps.length ? inMemoryPlannedSteps : progress.snapshot ?? EMPTY_STEPS);
   const hasPlannedSteps = plannedSteps.length > 0;
-  // The plan is "live" only while the owning execution is actually running.
-  // A stopped/completed execution lingers in the store (not evicted on abort),
-  // so gate on status 'running' — not mere presence. The title row spins only
-  // while live; the step in flight always carries the still "current" marker,
-  // so a stopped mid-flight step reads as "in progress, paused".
-  const isLive = inMemoryPlannedSteps.length > 0 && activeStatus === 'running';
+  const planLoopId = plannedSteps === inMemoryPlannedSteps ? inMemoryLoopId : progress.loopId;
+  // A run on this computer stays running while it waits for an answer or retries the model. The server
+  // names both, and the queue the answered run goes through, as states of their own.
+  const running = cloud ? LIVE_CLOUD.has(cloud.status) : status === 'running';
+  const isLive = hasPlannedSteps && !!planLoopId && running && planLoopId === (cloud ? cloud.runId : runningLoopId);
   const { t } = useI18n();
 
   const steps: Step[] = plannedSteps.map((step) => ({
@@ -102,6 +94,8 @@ export default function TaskProgressPanel() {
     ),
   }));
 
+  if (progress.tool) steps.push({ status: 'current', title: progress.tool });
+
   // The one spinner of the progress area sits in the title row while the run is live.
   const meta = (
     <>
@@ -116,7 +110,7 @@ export default function TaskProgressPanel() {
 
   return (
     <SummarySection icon={AppIcons.plan} title={t.panel.progress} meta={meta}>
-      {hasPlannedSteps ? (
+      {steps.length > 0 ? (
         <Steps label={t.panel.progress} steps={steps} />
       ) : (
         <div className="flex flex-col items-center py-4 text-center">

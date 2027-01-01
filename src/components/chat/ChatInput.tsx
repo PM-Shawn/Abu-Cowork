@@ -1,4 +1,4 @@
-import { memo, useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback, useId, type ComponentProps, type Ref } from 'react';
+import { memo, useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback, useContext, useId, useSyncExternalStore, type ComponentProps, type Ref } from 'react';
 import { createPortal } from 'react-dom';
 import { InlineSkillInput, type InlineSkillInputHandle } from '@/components/chat/InlineSkillInput';
 import { splitInputCommand, mergeDraftPrefill } from '@/utils/inputCommand';
@@ -47,6 +47,7 @@ import { useChatStore, useActiveConversation } from '@/stores/chatStore';
 import ContextIndicator from '@/components/chat/ContextIndicator';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { useChangeCloudTaskSettings } from '@/hooks/useCloudTaskSettings';
 import { useConversationModel } from '@/hooks/useConversationModel';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
@@ -76,10 +77,27 @@ import { generateAttachmentId, SUPPORTED_IMAGE_TYPES, sniffImageMediaType, IMAGE
 import { fitImageToDimension } from '@/utils/imageCompress';
 import { admissionMaxDimension } from '@/core/llm/imagePolicy';
 import PermissionDialog from '@/components/common/PermissionDialog';
-import FolderSelector from '@/components/common/FolderSelector';
+import FolderSelector, { type CloudFolderOption } from '@/components/common/FolderSelector';
+import RunLocationSelect from '@/components/cloud/RunLocationSelect';
+import { ConnectedCloudPreSend } from '@/components/cloud/CloudPreSendBar';
+import { isCloudAvailable } from '@/core/cloud/bridge';
+import { cloudTeamRefusal, cloudTeamRefusalText } from '@/core/cloud/teamSync';
+import { useRunLocationStore } from '@/stores/runLocationStore';
+import { CloudConnectionContext } from '@/hooks/useCloudConnection';
+import { useCloudStop } from '@/hooks/useCloudRun';
+import { useCloudConversationId, useIsCloudConversation } from '@/hooks/useConversationMove';
+import { useServedTeam } from '@/hooks/useServedTeam';
+import { BUSY } from '@/components/ds/styles';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { stopSend } from '@/core/cloud/cloudSend';
 import PromoteToProjectHint from '@/components/chat/PromoteToProjectHint';
 import PermissionModeChip from '@/components/chat/PermissionModeChip';
-import { serializeReferences } from '@/utils/referenceSerializer';
+import MayHaveRun from '@/components/cloud/MayHaveRun';
+import { ranBefore, sendAgainQuestion } from '@/components/cloud/sendAgain';
+import { useConfirm } from '@/components/ds/confirm-context';
+import { sendEdited } from '@/core/cloud/messageEdits';
+import type { LocalOffer } from '@/core/cloud/operations';
+import { draftMessage, holdsMessage } from '@/utils/composerMessage';
 import { highlightRegistry } from '@/features/reference/highlightRegistry';
 import type { ChatReference } from '@/types/chatReference';
 import {
@@ -154,6 +172,18 @@ export function shouldShowWorkspaceContextBar(
   return variant === 'welcome' && !boundWorkspacePath;
 }
 
+/** A task or follow-up message sent to the cloud. */
+export interface CloudSendOptions {
+  /** True for a follow-up message in an existing cloud conversation. */
+  followUp?: boolean;
+  cloudFolderId?: string;
+  localFolderPath: string | null;
+  /** The message as the cloud task reads it: the attached files are named where the task sees them. */
+  taskMessage: string;
+  /** Files of this computer attached in the composer; the images travel as `onSend`'s images. */
+  files: string[];
+}
+
 interface ChatInputProps {
   variant: 'welcome' | 'chat';
   /**
@@ -171,8 +201,12 @@ interface ChatInputProps {
     workspacePath?: string | null,
     onAccepted?: () => void,
     imageEditDraft?: ImageEditDraft,
+    cloudOptions?: CloudSendOptions,
+    /** The waiting message that was edited here and goes out as this one. */
+    edited?: LocalOffer,
   ) => void | Promise<boolean | void>;
   disabled?: boolean;
+  disabledReason?: string;
   /** Custom placeholder from scenario guide (welcome variant only) */
   scenarioPlaceholder?: string | null;
   /** Called when input text changes (welcome variant only, for hiding guide) */
@@ -256,9 +290,11 @@ function mergeDraftForRejectedSend(currentDraft: ComposerDraft, sentDraft: Compo
     ...sentDraft,
     files: sentExpiry.files,
   };
-  if (!hasComposerContent(currentDraft)) {
+  if (!hasComposerContent(currentDraft) || (sentDraft.editing && !holdsMessage(currentDraft))) {
     return { draft: cleanSentDraft, expiredFiles: sentExpiry.removedFiles };
   }
+  // An edited message waits in its conversation again when the field holds something else by now.
+  if (sentDraft.editing) return { draft: currentDraft, expiredFiles: [] };
 
   const currentExpiry = stripExpiredTokenFiles(currentDraft.files);
   const currentWithoutExpiredTokens = {
@@ -281,6 +317,7 @@ function mergeDraftForRejectedSend(currentDraft: ComposerDraft, sentDraft: Compo
       references: dedupeReferencesForRestore([...currentWithoutExpiredTokens.references, ...cleanSentDraft.references]),
       selectedSkill: restoredSkill,
       selectedAgent: currentWithoutExpiredTokens.selectedAgent ?? cleanSentDraft.selectedAgent,
+      ...(currentDraft.editing && { editing: currentDraft.editing }),
     },
     expiredFiles: [...currentExpiry.removedFiles, ...sentExpiry.removedFiles],
   };
@@ -408,13 +445,16 @@ async function imageFromToken(attachment: ElectronUserAttachmentToken): Promise<
 // The model picker's button. The Popover hands its props (open state, click, ref) to this
 // component; spreading them onto the button lets the Tooltip wrap it. The hover text is
 // the full name, since the button truncates it.
-function ModelPickerTrigger({ label, unavailable, className, ...props }: ComponentProps<'button'> & {
+function ModelPickerTrigger({ label, unavailable, conversationId, className, ...props }: ComponentProps<'button'> & {
   label: string | undefined;
   unavailable: boolean;
+  conversationId: string | null;
 }) {
+  const { blocked, busy } = useChangeCloudTaskSettings(conversationId);
+  const hint = blocked ?? label;
   return (
-    <Tooltip content={label}>
-      <DsButton variant="plain" size="sm" className={cn('max-w-full', unavailable && 'text-link', className)} {...props}>
+    <Tooltip content={hint}>
+      <DsButton variant="plain" size="sm" title={hint} busy={busy || blocked !== undefined}className={cn('max-w-full', unavailable && 'text-link', className)} {...props}>
         <span className="min-w-0 truncate">{label}</span>
         <Icon icon={AppIcons.expand} size="sm" />
       </DsButton>
@@ -605,8 +645,12 @@ const PlusMenu = memo(function PlusMenu({ open, onOpenChange, onCloseAutoFocus, 
 });
 
 // A team pin or an @expert. Rest: avatar + name; hover: the avatar becomes ✕ (WorkBuddy).
-const ComposerChip = memo(function ComposerChip({ kind, testId, name, avatar, ariaLabel, closeLabel, onClear }: {
+const ComposerChip = memo(function ComposerChip({ kind, testId, name, avatar, ariaLabel, closeLabel, blocked, busy, onClear }: {
   kind: 'team' | 'agent';
+  /** Why the chip cannot be cleared now. */
+  blocked?: string;
+  /** Its change is on the way to the server. */
+  busy?: boolean;
   testId?: string;
   name: string;
   avatar?: string;
@@ -614,13 +658,16 @@ const ComposerChip = memo(function ComposerChip({ kind, testId, name, avatar, ar
   closeLabel: string;
   onClear: () => void;
 }) {
+  const waiting = busy || blocked !== undefined;
   return (
-    <Tooltip content={closeLabel}>
+    <Tooltip content={blocked ?? closeLabel}>
       <Pressable
-        onClick={onClear}
+        onClick={() => { if (!waiting) onClear(); }}
         data-testid={testId}
         aria-label={ariaLabel}
-        className="group inline-flex h-6 min-w-0 max-w-55 shrink items-center gap-1 rounded-control bg-fill px-2 text-ui-sm text-label hover:bg-fill-hover"
+        aria-disabled={waiting || undefined}
+        title={blocked}
+        className={cn('group inline-flex h-6 min-w-0 max-w-55 shrink items-center gap-1 rounded-control bg-fill px-2 text-ui-sm text-label', waiting ? BUSY : 'hover:bg-fill-hover')}
       >
         <span aria-hidden="true" className="flex shrink-0 group-hover:hidden">
           {kind === 'team'
@@ -641,12 +688,20 @@ const ComposerChip = memo(function ComposerChip({ kind, testId, name, avatar, ar
 });
 
 // The one filled button of the composer.
-const SendButton = memo(function SendButton({ ref, label, disabled, onSend }: { ref: Ref<HTMLButtonElement>; label: string; disabled: boolean; onSend: () => void }) {
-  return <IconButton ref={ref} variant="primary" icon={AppIcons.send} label={label} disabled={disabled} onClick={onSend} />;
+const SendButton = memo(function SendButton({ ref, label, reason, onSend }: { ref: Ref<HTMLButtonElement>; label: string; reason?: string; onSend: () => void }) {
+  return (
+    <span className="inline-flex" title={reason}>
+      <IconButton ref={ref} variant="primary" icon={AppIcons.send} label={label} disabled={reason !== undefined} onClick={onSend} />
+    </span>
+  );
 });
 
-const StopButton = memo(function StopButton({ label, onStop }: { label: string; onStop: () => void }) {
-  return <IconButton variant="secondary" icon={AppIcons.stop} label={label} onClick={onStop} />;
+const StopButton = memo(function StopButton({ label, onStop, cloudId }: { label: string; onStop: () => void; cloudId?: string }) {
+  const { t } = useI18n();
+  const { stop, busy, retry, offline } = useCloudStop(cloudId);
+  return <IconButton variant="secondary" icon={AppIcons.stop} busy={busy || offline}
+    label={busy ? t.cloud.stoppingTask : retry && !offline ? t.cloud.resendStop : label}
+    onClick={() => { if (cloudId) void stop(); else onStop(); }} />;
 });
 
 const AttachmentStrip = memo(function AttachmentStrip({ images, files, references, isWelcome, conversationId, workspacePath, onRemoveImage, onRemoveFile, onRemoveReference }: {
@@ -734,13 +789,15 @@ const AttachmentStrip = memo(function AttachmentStrip({ images, files, reference
   );
 });
 
-export default function ChatInput({ variant, onSend, disabled, scenarioPlaceholder, onInputChange }: ChatInputProps) {
+export default function ChatInput({ variant, onSend, disabled: disabledByParent, disabledReason, scenarioPlaceholder, onInputChange }: ChatInputProps) {
+  const disabled = disabledByParent || !!disabledReason;
   const isWelcome = variant === 'welcome';
   const activeConv = useActiveConversation();
   const draftScope = useEnterpriseStore((state) => getComposerDraftScopeForEnterpriseMode(state.mode));
   // An empty, already-created conversation still renders the welcome variant;
   // it must keep its own key rather than sharing the top-level welcome draft.
-  const draftKey = getComposerDraftKey(activeConv?.id, draftScope);
+  const activeConvId = useChatStore((s) => s.activeConversationId);
+  const draftKey = getComposerDraftKey(activeConvId, draftScope);
   const suggestionListboxId = useId();
   const suggestionOptionId = useCallback(
     (index: number) => `${suggestionListboxId}-option-${index}`,
@@ -748,7 +805,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   );
   const [initialDraft] = useState(() => readComposerDraft(draftKey));
   // Context usage indicator shows only in chat variant once a conversation exists.
-  const activeConvIdForIndicator = useChatStore((s) => (isWelcome ? null : s.activeConversationId));
+  const activeConvIdForIndicator = isWelcome ? null : activeConvId;
 
   const [editorHistoryKey, setEditorHistoryKey] = useState(draftKey);
   const [text, setText] = useState(initialDraft.text);
@@ -761,6 +818,8 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   const [references, setReferences] = useState<ChatReference[]>(initialDraft.references);
   const [selectedSkill, setSelectedSkill] = useState<SuggestionItem | null>(initialDraft.selectedSkill);
   const [selectedAgent, setSelectedAgent] = useState<SuggestionItem | null>(initialDraft.selectedAgent);
+  const [editing, setEditing] = useState(initialDraft.editing);
+  const confirm = useConfirm();
   const activeTeams = useVisibleTeams().filter(team => !team.managed || team.managed.ready);
   const [dismissedSuggestionKey, setDismissedSuggestionKey] = useState<string | null>(null);
   const [menuPicker, setMenuPicker] = useState<{ type: 'skill' | 'agent'; query: string } | null>(null);
@@ -827,6 +886,8 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   const currentDraftKeyRef = useRef(draftKey);
   const prevDraftKeyRef = useRef(draftKey);
   const restoringDraftRef = useRef(false);
+  const askingAgainRef = useRef(false);
+  const sendNowRef = useRef<() => void>(() => {});
 
   // Keep the latest committed local state available to switch/unmount
   // cleanup without reading or mutating refs during render.
@@ -838,9 +899,10 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
       references,
       selectedSkill,
       selectedAgent,
+      ...(editing && { editing }),
     };
     writeSessionComposerDraft(currentDraftKeyRef.current, currentDraftRef.current);
-  }, [files, images, references, selectedAgent, selectedSkill, text]);
+  }, [editing, files, images, references, selectedAgent, selectedSkill, text]);
 
   // The agent's question dock leaves the focus with a user who is writing a message: it is told
   // whether this field holds a draft (composerActivity.ts).
@@ -880,6 +942,18 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   // effect that re-syncs when the active conv changes (e.g. user clicks
   // a different project's "+" while welcome is already mounted).
   const [pendingFolder, setPendingFolder] = useState<string | null>(null);
+  const [selectedCloudFolder, setSelectedCloudFolder] = useState<CloudFolderOption | null>(null);
+  const [cloudBlock, setCloudBlock] = useState<'scanning' | 'space' | 'unreadable' | null>(null);
+  const cloudAvailable = isCloudAvailable();
+  const runLocation = useRunLocationStore((s) => s.lastRunLocation);
+  const setLastRunLocation = useRunLocationStore((s) => s.setLastRunLocation);
+  const cloudFolders = useCloudTaskStore((s) => s.cloudFolders);
+  const cloud = useContext(CloudConnectionContext);
+  const cloudSnapshot = useSyncExternalStore(cloud.subscribe, cloud.getSnapshot);
+  // The run location shows 「云端」 only while a server is paired (RunLocationSelect).
+  const isCloudNewTask = isWelcome && cloudAvailable && cloudSnapshot.server !== null && runLocation === 'cloud';
+  const activeConvIsCloud = useIsCloudConversation(activeConv?.id);
+  const cloudId = useCloudConversationId(activeConv?.id);
   const [localWorkspace, setLocalWorkspace] = useState<string | null>(() => {
     const convId = useChatStore.getState().activeConversationId;
     const conv = convId ? useChatStore.getState().conversations[convId] : null;
@@ -915,7 +989,11 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   );
 
   // Chat-only derived state
-  const isRunning = activeConv?.status === 'running';
+  const cloudStatus = useCloudTaskStore(s => cloudId ? s.conversations[cloudId]?.status : undefined);
+  const sendPhase = useCloudTaskStore(s => activeConvId ? s.sends[activeConvId]?.phase : undefined);
+  const preparing = !cloudId && (sendPhase === 'preparing' || sendPhase === 'uploading');
+  const isRunning = preparing || (cloudStatus && activeConv?.readOnly
+    ? ['running', 'queued', 'waiting', 'retrying'].includes(cloudStatus) : activeConv?.status === 'running');
   const isAdmissionPendingForDraft = draftRuntimeState.pendingAdmissions > 0;
   const isStreaming = !isWelcome && isRunning;
   // A managed provider names its models itself; show the id as given even
@@ -935,10 +1013,10 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   const [showModelPicker, setShowModelPicker] = useState(false);
   // Built once per name: the composer re-renders on every streamed token, the picker must not.
   const modelPickerTrigger = useMemo(
-    () => <ModelPickerTrigger label={modelDisplay} unavailable={!hasActiveProvider} />,
-    [modelDisplay, hasActiveProvider],
+    () => <ModelPickerTrigger label={modelDisplay} unavailable={!hasActiveProvider} conversationId={activeConvId} />,
+    [modelDisplay, hasActiveProvider, activeConvId],
   );
-  useManagedProviderLiveness(effProvider, isRunning);
+  useManagedProviderLiveness(effProvider, isRunning && !activeConvIsCloud && !activeConv?.readOnly);
   // A send guard elsewhere may ask for the picker (a model the organization withdrew).
   useEffect(() => subscribeModelPickerRequest(() => setShowModelPicker(true)), []);
   const managedProviderOffline = effProvider?.source === 'managed' && effProvider.status === 'failed';
@@ -1083,10 +1161,6 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     });
   }, [draftKey]);
 
-  // Save draft & restore on conversation switch. Rich content stays in the
-  // module-level session cache; plain text is also persisted for app reloads.
-  const activeConvId = activeConv?.id ?? null;
-
   // Team chip = the conversation's team pin (welcome: the pending pin that
   // createConversation consumes). Store-derived on purpose — it survives the
   // welcome→conversation draft-key switch that resets composer-local chips.
@@ -1095,24 +1169,40 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   const setPendingTeamId = useChatStore((s) => s.setPendingTeamId);
   const pinnedTeamId = activeConvId ? activeConv?.teamId : pendingTeamId;
   const storedPinnedTeam = pinnedTeamId ? activeTeams.find((team) => team.id === pinnedTeamId) ?? null : null;
-  const pinnedTeam = storedPinnedTeam ? localizedTeam(storedPinnedTeam, locale) : null;
-  const pinTeam = useCallback((teamId: string | undefined) => {
+  // A cloud conversation can carry a team of another computer, which the server names.
+  const servedTeam = useServedTeam(activeConvId);
+  const pinnedTeam = storedPinnedTeam ? localizedTeam(storedPinnedTeam, locale) : servedTeam ?? null;
+  const { change: changeCloudSettings, blocked: cloudSettingsBlocked, busy: savingCloudSettings } = useChangeCloudTaskSettings(activeConvId);
+  /** Resolves true once the team is the one that takes the next message; the server decides it for a cloud conversation. */
+  const pinTeam = useCallback(async (teamId: string | undefined): Promise<boolean> => {
+    if (activeConvIsCloud) {
+      if (changeCloudSettings) return changeCloudSettings({ teamId: teamId ?? null });
+      useToastStore.getState().addToast({ type: 'error', title: cloudSettingsBlocked ?? t.cloud.connecting });
+      return false;
+    }
     if (teamId) {
       setSelectedAgent(null);
       if (!activeConvId) useChatStore.getState().setPendingAgent(null);
     }
     if (activeConvId) setConversationTeamId(activeConvId, teamId);
     else setPendingTeamId(teamId);
-  }, [activeConvId, setConversationTeamId, setPendingTeamId]);
+    return true;
+  }, [activeConvId, activeConvIsCloud, changeCloudSettings, cloudSettingsBlocked, setConversationTeamId, setPendingTeamId, t.cloud.connecting]);
 
   // Every explicit picker/prefill uses the same replacement rule. Keep the
   // conversation pin and draft identity exclusive without changing history.
   const selectEntry = useCallback((item: SuggestionItem) => {
-    if (item.team) pinTeam(item.teamId);
-    else if (pinnedTeamId) pinTeam(undefined);
-    setSelectedAgent(item.team ? null : item);
-    if (!activeConvId) useChatStore.getState().setPendingAgent(item.team ? null : item.name);
-  }, [activeConvId, pinTeam, pinnedTeamId]);
+    const select = () => {
+      setSelectedAgent(item.team ? null : item);
+      if (!activeConvId) useChatStore.getState().setPendingAgent(item.team ? null : item.name);
+    };
+    const pinned = item.team ? pinTeam(item.teamId) : pinnedTeamId ? pinTeam(undefined) : undefined;
+    if (!activeConvIsCloud || !pinned) {
+      select();
+      return;
+    }
+    void pinned.then((done) => { if (done && currentDraftKeyRef.current === draftKey) select(); });
+  }, [activeConvId, activeConvIsCloud, draftKey, pinTeam, pinnedTeamId]);
 
   // Legacy session drafts may contain both identities. A restored draft must
   // not silently override the conversation's team; explicit picks clear it first.
@@ -1175,6 +1265,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     setReferences(draft.references);
     setSelectedSkill(draft.selectedSkill);
     setSelectedAgent(draft.selectedAgent);
+    setEditing(draft.editing);
     setSelection({ start: draft.text.length, end: draft.text.length });
     setDismissedSuggestionKey(null);
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
@@ -1202,6 +1293,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     setReferences(draft.references);
     setSelectedSkill(draft.selectedSkill);
     setSelectedAgent(draft.selectedAgent);
+    setEditing(draft.editing);
   }), [draftKey]);
 
   // Persist text after a short quiet period. A key switch is handled above:
@@ -1366,11 +1458,16 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   ]);
 
   const handleStop = useCallback(() => {
+    if (preparing && activeConvId && !useCloudTaskStore.getState().links[activeConvId]) {
+      void stopSend(activeConvId);
+      return;
+    }
+    if (activeConvIsCloud || activeConv?.readOnly) return;
     if (activeConvId) {
       void detachImageEdits(activeConvId);
       cancelStreaming(activeConvId, { source: 'chat-input-stop-button' });
     }
-  }, [activeConvId, cancelStreaming]);
+  }, [activeConvId, cancelStreaming, activeConvIsCloud, activeConv?.readOnly, preparing]);
 
   // File drag & drop (always called; works for both variants)
   const handleFileDrop = useCallback(async (paths: string[]) => {
@@ -1394,6 +1491,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
 
   // Welcome-only: folder & permission handlers
   const handleSelectFolder = (folderPath: string) => {
+    setSelectedCloudFolder(null);
     if (hasPermission(folderPath, 'read')) {
       setLocalWorkspace(folderPath);
     } else {
@@ -1401,8 +1499,17 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     }
   };
 
+  const handleSelectCloudFolder = (folder: CloudFolderOption) => {
+    setLocalWorkspace(null);
+    setSelectedCloudFolder(folder);
+    setCloudBlock(null);
+    setLastRunLocation('cloud');
+  };
+
   const handleClearWorkspace = () => {
     setLocalWorkspace(null);
+    setSelectedCloudFolder(null);
+    setCloudBlock(null);
   };
 
   const handleAllowPermission = (duration: PermissionDuration) => {
@@ -1714,6 +1821,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     setImages([]);
     setFiles([]);
     setReferences([]);
+    setEditing(undefined);
     highlightRegistry.clear();
     // Keep selectors across messages inside an existing conversation, but
     // clear them after sending from the top-level welcome composer so that
@@ -1757,13 +1865,30 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     setReferences(nextDraft.references);
     setSelectedSkill(nextDraft.selectedSkill);
     setSelectedAgent(nextDraft.selectedAgent);
+    setEditing(nextDraft.editing);
     // What refused the send may have opened a layer (the model picker, the settings window),
     // and the user may have moved on to another control while the answer was on its way.
     focusComposerFromWindow();
   };
 
+  // A message that may have run goes out once more only when the person agrees.
+  const maySendAgain = !!editing && !imageEditEntry && ranBefore(editing.task) && holdsMessage({ text, images, files, references });
   const handleSend = () => {
+    if (!maySendAgain || disabled || (isCloudNewTask && cloudBlock)) {
+      sendNow();
+      return;
+    }
+    if (askingAgainRef.current) return;
+    askingAgainRef.current = true;
+    const { opId, task } = editing;
+    void confirm(sendAgainQuestion(t, text, task.conversationId, task.record?.ranIn)).then((agreed) => {
+      if (agreed && isMountedRef.current && currentDraftRef.current.editing?.opId === opId) sendNowRef.current();
+    }).finally(() => { askingAgainRef.current = false; });
+  };
+
+  const sendNow = () => {
     const trimmed = text.trim();
+    if (isCloudNewTask && cloudBlock) return;
     if (imageEditEntry) {
       if (disabled || !canSendImageDraft({ ...imageEditEntry.draft, prompt: text })) return;
       if (images.length || files.length || references.length || selectedSkill || selectedAgent) {
@@ -1837,19 +1962,15 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
         return reference ? [reference] : [];
       })
       .join('\n');
-    const referenceContext = serializeReferences(references);
 
-    // Compose parts, then join with newline
-    const bodyParts = [fileContext, referenceContext, trimmed ? text : ''].filter(Boolean).join('\n\n');
-
-    let message: string;
-    if (selectedAgent) {
-      message = `@${selectedAgent.name}${bodyParts ? ' ' + bodyParts : ''}`;
-    } else if (selectedSkill) {
-      message = `/${selectedSkill.name}${bodyParts ? ' ' + bodyParts : ''}`;
-    } else {
-      message = bodyParts;
-    }
+    // A cloud task gets its files with it and reads them where it runs, so its message leaves the
+    // paths of this computer out.
+    const compose = (withFiles: boolean) => draftMessage({ text, references, selectedSkill, selectedAgent }, withFiles ? fileContext : '');
+    const message = compose(true);
+    // The message goes on by itself from here, so the one that was edited waits no longer.
+    const editedHasGone = () => {
+      if (editing) void sendEdited(editing, async () => {});
+    };
 
     // Goal mode: `/goal …` is an instruction to the app, never a message for
     // the model, so it must not wait in the queue behind the running task (a
@@ -1857,7 +1978,9 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     // types `/goal pause`). It goes to the send handler at once; the text
     // stays in the composer when the handler refuses it.
     const sendGoalCommandNow = () => {
-      void Promise.resolve(onSend(message)).then(
+      void (editing
+        ? sendEdited(editing, async () => onSend(message, undefined, undefined, undefined, undefined, undefined, editing))
+        : Promise.resolve(onSend(message))).then(
         (accepted) => {
           if (accepted !== false) resetInput();
         },
@@ -1876,14 +1999,15 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     // Plain text steers the running task: it becomes a transcript bubble at
     // the step the task reads it (sendWhileRunning.ts).
     const hasRuntimeAttachments = images.length > 0;
-    if (isRunning && hasRuntimeAttachments) {
+    const canQueueLocally = !activeConvIsCloud && !activeConv?.readOnly;
+    if (canQueueLocally && isRunning && hasRuntimeAttachments) {
       useToastStore.getState().addToast({
         type: 'warning',
         title: t.chat.attachmentDuringRun,
       });
       return;
     }
-    if (isRunning && activeConv?.id && message) {
+    if (canQueueLocally && isRunning && activeConv?.id && message) {
       // `@队员 …` while that member is working goes straight to it (block M);
       // anything else waits in the queue strip for the leader as before.
       const address = parseMemberAddress(message, selectedAgent?.name);
@@ -1895,10 +2019,12 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
         : null;
       if (address && running && requestDispatchInput(running.key, address.body)) {
         useToastStore.getState().addToast({ type: 'success', title: format(t.chat.memberInstructionSent, { member: running.agent }) });
+        editedHasGone();
         resetInput();
         return;
       }
       sendWhileRunning(activeConv.id, message);
+      editedHasGone();
       resetInput();
       return;
     }
@@ -1918,8 +2044,9 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
         sendGoalCommandNow();
         return;
       }
-      if (activeConv?.id && message && !hasRuntimeAttachments) {
+      if (canQueueLocally && activeConv?.id && message && !hasRuntimeAttachments) {
         sendWhileRunning(activeConv.id, message);
+        editedHasGone();
         resetInput();
         return;
       }
@@ -1939,38 +2066,63 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
       references: [...references],
       selectedSkill,
       selectedAgent,
+      ...(editing && { editing }),
     };
     let sendResult: void | Promise<boolean | void>;
+    // The message and the files of this computer it attaches, as the cloud task reads them.
+    const cloudMessage = { taskMessage: compose(false), files: files.flatMap((file) => (file.path ? [file.path] : [])) };
+    const cloudSendOptions: CloudSendOptions | undefined = isCloudNewTask
+      ? {
+        ...(selectedCloudFolder ? { cloudFolderId: selectedCloudFolder.id, localFolderPath: null } : { localFolderPath: localWorkspace }),
+        ...cloudMessage,
+      }
+      : !isCloudNewTask && activeConvIsCloud
+        ? { followUp: true, localFolderPath: null, ...cloudMessage }
+        : undefined;
+    // Release the lock at acceptance: once the message is in the transcript it
+    // can never be handed back (see shouldRestoreComposerAfterDispatch), so
+    // double-send protection is no longer needed and holding on would drop
+    // sends made while the run is still executing. finishPendingSend is
+    // idempotent — the .finally below stays as the release path for
+    // never-accepted sends.
+    const pendingCloudDraft = cloudSendOptions?.followUp ? currentDraftRef.current : undefined;
+    const onAccepted = () => {
+      if (pendingCloudDraft) {
+        if (currentDraftKeyRef.current === sentDraftKey) {
+          if (JSON.stringify(currentDraftRef.current) === JSON.stringify(pendingCloudDraft)) resetInput();
+        } else if (JSON.stringify(readComposerDraft(sentDraftKey)) === JSON.stringify(pendingCloudDraft)) {
+          clearComposerDraft(sentDraftKey, { disposeResources: false });
+        }
+      }
+      finishPendingSend();
+    };
+    const send = (accepted: () => void) => {
+      const attached = images.length > 0 ? images : undefined;
+      const folder = cloudSendOptions ? (cloudSendOptions.followUp ? undefined : cloudSendOptions.localFolderPath) : isWelcome ? localWorkspace : undefined;
+      if (editing) return onSend(message, attached, folder, accepted, undefined, cloudSendOptions, editing);
+      return cloudSendOptions ? onSend(message, attached, folder, accepted, undefined, cloudSendOptions) : onSend(message, attached, folder, accepted);
+    };
     try {
-      sendResult = onSend(
-        message,
-        images.length > 0 ? images : undefined,
-        isWelcome ? localWorkspace : undefined,
-        // Release the lock at acceptance: once the message is in the
-        // transcript it can never be handed back (see
-        // shouldRestoreComposerAfterDispatch), so double-send protection is no
-        // longer needed and holding on would drop sends made while the run is
-        // still executing. finishPendingSend is idempotent — the .finally
-        // below stays as the release path for never-accepted sends.
-        () => finishPendingSend(),
-      );
+      sendResult = editing
+        ? sendEdited(editing, async accepted => send(() => { accepted(); onAccepted(); }))
+        : send(onAccepted);
     } catch (error) {
       finishPendingSend();
-      restoreInput(sentDraft, sentDraftKey);
+      if (!pendingCloudDraft) restoreInput(sentDraft, sentDraftKey);
       throw error;
     }
-    resetInput();
+    if (!pendingCloudDraft) resetInput();
     if (sendResult && typeof sendResult.then === 'function') {
       void sendResult.then(
         (accepted) => {
           if (accepted === false) {
-            restoreInput(sentDraft, sentDraftKey);
+            if (!pendingCloudDraft) restoreInput(sentDraft, sentDraftKey);
           } else {
             releaseTokenFiles(sentDraft.files);
           }
         },
         // A send that throws definitely did not take the message.
-        () => restoreInput(sentDraft, sentDraftKey),
+        () => { if (!pendingCloudDraft) restoreInput(sentDraft, sentDraftKey); },
       ).finally(() => {
         finishPendingSend();
       });
@@ -2113,6 +2265,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   const latestHandlersRef = useRef({ attach: handleAttachClick, send: handleSend });
   useLayoutEffect(() => {
     latestHandlersRef.current = { attach: handleAttachClick, send: handleSend };
+    sendNowRef.current = sendNow;
   });
   // After 添加文件 the text field takes focus back (the files are context for what the
   // user types next), not the + button.
@@ -2140,7 +2293,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     setShowPlusMenu(open);
   }, [setShowPlusMenu]);
   const sendFromButton = useCallback(() => latestHandlersRef.current.send(), []);
-  const clearTeamPin = useCallback(() => { pinTeam(undefined); textareaRef.current?.focus(); }, [pinTeam]);
+  const clearTeamPin = useCallback(() => { void pinTeam(undefined); textareaRef.current?.focus(); }, [pinTeam]);
 
   // Who takes the next message: the team pin or an @expert. Lives in the bottom
   // row next to `+` (WorkBuddy chip bar); click = clear.
@@ -2154,6 +2307,8 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
           avatar={pinnedTeam.avatar}
           ariaLabel={`👥${pinnedTeam.name}`}
           closeLabel={t.common.close}
+          blocked={cloudSettingsBlocked}
+          busy={savingCloudSettings}
           onClear={clearTeamPin}
         />
       )}
@@ -2187,6 +2342,18 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   // Send-button tooltip. With no standing hint in the composer, this is the
   // only place the shortcuts are written down, so it has to track both the
   // chosen behavior and the platform's send modifier.
+  const cloudReason = isCloudNewTask && cloudBlock
+    ? (cloudBlock === 'scanning' ? t.cloud.sendScanning : cloudBlock === 'unreadable' ? t.cloud.sendUnavailable : t.cloud.sendNoSpace)
+    : undefined;
+  if (disabledReason) {
+    return (
+      <div role="status" className="flex items-start gap-2 rounded-panel bg-surface px-3 py-2 text-ui text-label-secondary">
+        <Icon icon={AppIcons.monitor} className="shrink-0" />
+        <span className="min-w-0 break-words">{disabledReason}</span>
+      </div>
+    );
+  }
+  const sendReason = cloudReason ?? (disabled ? t.cloud.sendUnavailable : !hasContent ? t.cloud.sendEmpty : undefined);
   const sendTooltip = enterBehavior === 'enter'
     ? t.chat.sendTooltipEnterSends
     : format(t.chat.sendTooltipModifierSends, { modifier: isMacOS() ? '⌘' : 'Ctrl' });
@@ -2248,6 +2415,25 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
 
         {managedProviderOffline && effProvider && (
           <ManagedProviderOfflineBar provider={effProvider} conversationId={activeConv?.id ?? null} />
+        )}
+
+        {isCloudNewTask && (
+          <ConnectedCloudPreSend
+            localFolderPath={localWorkspace}
+            hasCloudFolder={selectedCloudFolder !== null}
+            onBlockChange={setCloudBlock}
+          />
+        )}
+
+        {maySendAgain && (
+          <p role="status" className="px-3 pb-1 text-ui-sm text-label-tertiary">
+            <MayHaveRun conversationId={editing.task.conversationId} ranIn={editing.task.record?.ranIn} />
+          </p>
+        )}
+        {editing?.task.missing && (
+          <p role="status" className="wrap-anywhere px-3 pb-1 text-ui-sm text-label-tertiary">
+            {format(t.cloud.messageFilesMissing, { names: editing.task.missing.join(', ') })}
+          </p>
         )}
 
         {/* Input Card */}
@@ -2361,7 +2547,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
 
                 {voiceControl}
 
-                <SendButton ref={sendButtonRef} label={sendTooltip} disabled={!hasContent} onSend={sendFromButton} />
+                <SendButton ref={sendButtonRef} label={cloudReason ?? sendTooltip} reason={sendReason} onSend={sendFromButton} />
               </div>
             </div>
           ) : (
@@ -2416,9 +2602,9 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
                 {voiceControl}
 
                 {isStreaming ? (
-                  <StopButton label={t.chat.stop} onStop={handleStop} />
+                  <StopButton key={cloudId} cloudId={cloudId ?? undefined} label={t.chat.stop} onStop={handleStop} />
                 ) : (
-                  <SendButton ref={sendButtonRef} label={sendTooltip} disabled={!hasContent || !!disabled} onSend={sendFromButton} />
+                  <SendButton ref={sendButtonRef} label={sendTooltip} reason={sendReason} onSend={sendFromButton} />
                 )}
               </div>
             </div>
@@ -2435,17 +2621,36 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
 
         {/* New-task context: hidden when the conversation/project already
             supplies a workspace. A temporary selection remains visible until
-            first send so it never vanishes before the task is actually bound. */}
+            first send so it never vanishes before the task is actually bound.
+            It hangs from the card's lower edge, inset past the card's corners. */}
         {showWorkspaceContextBar && (
           <div
             data-abu-workspace-context
-            className="mt-2 flex min-h-10 items-center rounded-panel bg-fill px-2 py-1"
+            className="mx-3 flex min-h-9 items-center gap-1 rounded-b-panel bg-fill px-1 py-1"
           >
+            {cloudAvailable && (
+              <RunLocationSelect
+                onLocationChange={(next) => {
+                  if (next === 'local') {
+                    setSelectedCloudFolder(null);
+                    setCloudBlock(null);
+                    return;
+                  }
+                  const refusal = pendingTeamId ? cloudTeamRefusal(cloud, pendingTeamId) : undefined;
+                  if (refusal && refusal !== 'missing') {
+                    useToastStore.getState().addToast({ type: 'info', title: cloudTeamRefusalText(t, refusal) });
+                  }
+                }}
+              />
+            )}
             <FolderSelector
               currentPath={localWorkspace}
               recentPaths={recentPaths}
               onSelect={handleSelectFolder}
               onClear={handleClearWorkspace}
+              cloudFolders={cloudAvailable ? cloudFolders : undefined}
+              selectedCloudFolder={selectedCloudFolder}
+              onSelectCloudFolder={cloudAvailable ? handleSelectCloudFolder : undefined}
               appearance="context-bar"
               className="min-w-0 max-w-full"
             />

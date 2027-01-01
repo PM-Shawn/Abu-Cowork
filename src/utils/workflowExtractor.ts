@@ -1,5 +1,6 @@
 import type { Message, ToolCall, AgentStatus } from '@/types';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
+import { shownPlanSteps } from '@/core/tools/planSteps';
 import { normalizeSeparators, joinPath, getBaseName } from '@/utils/pathUtils';
 import { parseArgs } from '@/utils/argsParser';
 import { getToolLabel, COMMAND_TOOL_NAMES } from '@/utils/toolLabels';
@@ -20,6 +21,8 @@ function isToolCallError(tc: ToolCall): boolean {
   ) {
     return tc.subagentStopReason !== 'completed';
   }
+  // A status the call recorded comes before the form of its result text.
+  if (typeof tc.isError === 'boolean') return tc.isError;
   return tc.result !== undefined && isToolResultError(tc.result);
 }
 
@@ -38,6 +41,8 @@ export interface WorkflowStep {
   toolName?: string;
   toolInput?: Record<string, unknown>;
   toolResult?: string;
+  /** The status is the one the call recorded (`isError`), so the result text is not read for it again. */
+  recordedStatus?: true;
 }
 
 // Tool name to step type mapping
@@ -150,6 +155,7 @@ export function extractWorkflowSteps(
       toolName: tc.name,
       toolInput: tc.input,
       toolResult: tc.result,
+      ...(tc.result !== undefined && typeof tc.isError === 'boolean' ? { recordedStatus: true as const } : {}),
     });
   }
 
@@ -165,7 +171,8 @@ export function generateCompletionMessage(
   result: string,
   locale: string = 'zh',
   _executionTime?: number,
-  outcome?: { exitCode?: number },
+  /** `succeeded`: the step's recorded result is a success, whatever its text begins with. */
+  outcome?: { exitCode?: number; succeeded?: boolean },
 ): string {
   const isZh = locale.startsWith('zh');
   const path = (input.path || input.file_path || input.filePath) as string | undefined;
@@ -178,7 +185,7 @@ export function generateCompletionMessage(
     return lines.length;
   };
 
-  const isSuccess = !isToolResultError(result);
+  const isSuccess = outcome?.succeeded === true || !isToolResultError(result);
 
   switch (toolName) {
     case TOOL_NAMES.LIST_DIRECTORY: {
@@ -694,8 +701,8 @@ export function extractFileOutputs(
       continue;
     }
 
-    // 4-5. generate_image / process_image — output path announced in the result
-    if ((tc.name === TOOL_NAMES.GENERATE_IMAGE || tc.name === TOOL_NAMES.PROCESS_IMAGE) && tc.result) {
+    // 4-5. generate_image / edit_image / process_image — output path announced in the result
+    if ((tc.name === TOOL_NAMES.GENERATE_IMAGE || tc.name === TOOL_NAMES.EDIT_IMAGE || tc.name === TOOL_NAMES.PROCESS_IMAGE) && tc.result) {
       const outputPath = mediaToolOutputPath(tc);
       if (outputPath) addFile(outputPath, 'create');
       continue;
@@ -864,11 +871,7 @@ export function extractFileOutputs(
  * and findLatestPlanCall so "has a plan card" and "card renders something"
  * can never disagree. */
 export function parsePlanSteps(call: ToolCall): string[] {
-  const raw = call.input?.steps;
-  if (!Array.isArray(raw)) return [];
-  return (raw as unknown[])
-    .map((s) => (typeof s === 'string' ? s : (s as { content?: unknown })?.content))
-    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+  return shownPlanSteps(call.input?.steps).map(step => step.description);
 }
 
 /** Latest report_plan call WITH renderable steps across a group's assistant

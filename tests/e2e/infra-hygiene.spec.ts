@@ -576,7 +576,7 @@ test.describe.serial('Electron infra hygiene batch', () => {
     // create cannot pick its own capability tier, not that the gate is absent.
     await expect(page.getByRole('heading', { name: /^(新增能力确认|Confirm new capability)$/ }))
       .toBeVisible({ timeout: READY_TIMEOUT });
-    await pressWhenSettled(page.getByRole('button', { name: /^(确认执行|Confirm)$/ }));
+    await pressWhenSettled(page.getByRole('button', { name: /^(允许这一次|Allow once)$/ }));
     await expect.poll(() => taskRequests(mock!).length, { timeout: READY_TIMEOUT }).toBe(10);
     const manageTriggerResult = expectToolResultMatches(
       taskRequests(mock)[9].body,

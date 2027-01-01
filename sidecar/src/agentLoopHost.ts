@@ -57,10 +57,11 @@ import type { WorkspaceReader } from '@/core/agent/ports/workspaceReader';
 import type { ToolInvoker } from '@/core/agent/ports/toolInvoker';
 import type { CapsPort } from '@/core/agent/ports/capsPort';
 import type { PlanModeState } from '@/core/agent/planMode';
-import { runAgentLoop, type AgentLoopOptions, type AgentLoopResult } from '@/core/agent/agentLoop';
+import { requestStopAtStepBoundary, cancelStopAtStepBoundary, runAgentLoop, type AgentLoopOptions, type AgentLoopResult } from '@/core/agent/agentLoop';
 import { isRunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import {
   createAgentRunTerminal,
+  settledRunTraceStage,
   type AgentRunTerminal,
 } from '@/core/agent/agentRunTerminal';
 import { unwrapToolInvokeResult } from './toolInvokeResult';
@@ -84,6 +85,8 @@ import { RpcError } from './protocol';
 import { loadMessages } from './shims/conversationStorageRun';
 import { sendRequest, sendNotification, setPreRequestFlush } from './rpcClient';
 import { agentRunContext, type AgentRunContext } from './agentRunContext';
+import { currentRuntimeHost } from './runtimeHostContext';
+import { isRuntimeControlSignal, RuntimeContinuationFailure } from '@/core/agent/runtimeContinuation';
 import { createPortFrameCoalescer, type PortFrame } from './portFrameCoalescer';
 import { createFrameChatDelta, createFrameExecutionPort, createFrameScratchpadPort, type FrameChatDelta } from './portFrameSenders';
 import { createConversationRunMirror, type ConversationPatch } from './conversationRunMirror';
@@ -671,6 +674,7 @@ export interface AgentRunStateResult {
 }
 
 interface RunRegistryEntry {
+  handoffRequested?: boolean;
   params: AgentRunParams;
   payloadDigest: string;
   clientMessageId: string;
@@ -890,6 +894,11 @@ async function startFromLedger(params: LedgerRunParams): Promise<AgentStartAck> 
  */
 export function handleAgentStart(rawParams: unknown): AgentStartAck | Promise<AgentStartAck> {
   const params = parseAgentRunParams(rawParams);
+  const host = currentRuntimeHost();
+  host?.signal.throwIfAborted();
+  if (host && (host.runId !== params.runId || host.conversationId !== params.conversationId)) {
+    throw new RpcError(-32602, 'Run identity does not belong to this runtime host');
+  }
   if (!params.clientMessageId || !params.payloadDigest) {
     throw new RpcError(-32602, 'Invalid params: agent.start requires clientMessageId and payloadDigest');
   }
@@ -1003,6 +1012,10 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
     identity = full;
   }
   const { runId } = identity;
+  const host = currentRuntimeHost();
+  if (host && host.runId !== runId) {
+    throw new RpcError(-32602, 'Run identity does not belong to this runtime host');
+  }
   const startedAt = Date.now();
   const registryEntry = runRegistry.get(runId);
   if (!registryEntry) {
@@ -1019,6 +1032,9 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
   }
   const params = registryEntry.params;
   const { conversationId } = params;
+  if (host && host.conversationId !== conversationId) {
+    throw new RpcError(-32602, 'Conversation does not belong to this runtime host');
+  }
   if (registryEntry?.state === 'terminal' && registryEntry.terminal) {
     return registryEntry.terminal.result;
   }
@@ -1040,7 +1056,8 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
     throw new RpcError(-32602, `Invalid params: runId "${runId}" is already active`);
   }
 
-  seedSettingsMirrorIfEmpty(params.settingsSnapshot);
+  if (!host) seedSettingsMirrorIfEmpty(params.settingsSnapshot);
+  const settingsReader = host?.settingsReader ?? getSettingsMirrorReader();
   // P1-3d-1 — wire the bare settingsReader port getter (used directly by
   // locally-executed Tier A tools, e.g. web_search — see
   // localTools/index.ts's module doc) to the SAME live settings mirror
@@ -1048,7 +1065,7 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
   // and cheap to call every run; before this, nothing in the sidecar ever
   // called setSettingsReader(), so that bare getter's default
   // (shims/settingsReaderRun.ts) always threw.
-  setSettingsReader(getSettingsMirrorReader());
+  if (!host) setSettingsReader(settingsReader);
 
   let emittedFirstDelta = false;
   const coalescer = createPortFrameCoalescer((frames) => {
@@ -1102,6 +1119,7 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
       let c = controllers.get(convId);
       if (!c) {
         c = new AbortController();
+        if (host?.signal.aborted) c.abort(host.signal.reason);
         controllers.set(convId, c);
         createdControllers.add(c);
       }
@@ -1151,7 +1169,7 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
   const workspaceReader: WorkspaceReader = { getCurrentPath: () => mirror.getWorkspacePathSnapshot() };
 
   // ── ToolInvoker — reverse tool.invoke + live-with-background-refresh list
-  const toolInvoker = createReverseToolInvoker(runId, params.toolList, conversationId);
+  const toolInvoker = host?.toolInvoker ?? createReverseToolInvoker(runId, params.toolList, conversationId);
 
   const runCtx: AgentRunContext = {
     runId,
@@ -1196,6 +1214,10 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
     applyConvPatch: mirror.applyConvPatch,
     applyExecPatch,
   });
+  const abortHostedRun = (): void => {
+    for (const controller of createdControllers) controller.abort(host?.signal.reason);
+  };
+  host?.signal.addEventListener('abort', abortHostedRun, { once: true });
   traceSidecarRuntimeEvent('sidecar.agent_loop_started', {
     runId,
     conversationId,
@@ -1203,8 +1225,25 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
     durationMs: Date.now() - startedAt,
   });
 
+  let continuationWrites = 0;
   try {
     const options: AgentLoopOptions = {
+      prepareDisplay: host?.prepareDisplay,
+      modelIdentity: host?.modelIdentity,
+      toolUseId: host?.toolUseId,
+      delegation: host?.delegation,
+      continuation: host?.continuation ? {
+        restored: host.continuation.restored,
+        assertActive: host.continuation.assertActive,
+        async save(state) {
+          continuationWrites++;
+          await chatDelta.drain();
+          coalescer.flush();
+          await host.transport.drain();
+          await host.continuation!.save(state);
+          continuationWrites--;
+        },
+      } : undefined,
       blockedTools: params.options.blockedTools,
       allowedTools: params.options.allowedTools,
       authorizationScopeId: params.options.authorizationScopeId,
@@ -1212,7 +1251,7 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
       imContext: params.options.imContext,
       initiatedBy: params.options.initiatedBy,
       prePersistedUserMessageId: params.options.prePersistedUserMessageId,
-      settingsReader: getSettingsMirrorReader(),
+      settingsReader,
       orchestration: params.orchestration,
       // P1-3B-3B: use the shell-known runId as the loop's internal loopId
       // (same "keyed by a shell-known id" trick as createExecutionWithId's
@@ -1230,13 +1269,16 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
         traceSidecarRuntimeEvent(`sidecar.${event}`, { conversationId, ...attributes });
       },
     };
-    const result: AgentLoopResult = await agentRunContext.run(runCtx, () =>
+    options.handoffRequested = () => registryEntry.handoffRequested === true;
+    if (host?.continuation?.restored?.result) await options.continuation!.save(host.continuation.restored);
+    const result: AgentLoopResult = host?.continuation?.restored?.result ?? await agentRunContext.run(runCtx, () =>
       runAgentLoop(conversationId, params.userMessage, options),
     );
-    traceSidecarRuntimeEvent('sidecar.agent_run_completed', {
+    const stage = settledRunTraceStage(result);
+    traceSidecarRuntimeEvent('sidecar.agent_run_' + stage, {
       runId,
       conversationId,
-      stage: 'completed',
+      stage,
       outcome: result.reason,
       durationMs: Date.now() - startedAt,
     });
@@ -1245,11 +1287,20 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
     // run from this idempotent notification without re-executing any work.
     await chatDelta.drain();
     coalescer.flush();
+    await host?.transport.drain();
     const terminal = createAgentRunTerminal(runId, result);
     rememberTerminal(runId, terminal);
     sendNotification('agent.terminal', terminal);
     return terminal.result;
   } catch (error) {
+    if (host?.continuation && (isRuntimeControlSignal(error) || continuationWrites > 0)) {
+      await chatDelta.drain();
+      coalescer.flush();
+      await host.transport.drain();
+      runRegistry.delete(runId);
+      if (!isRuntimeControlSignal(error)) throw new RuntimeContinuationFailure('Execution progress could not be saved', { cause: error });
+      throw error;
+    }
     traceSidecarRuntimeEvent('sidecar.agent_run_failed', {
       runId,
       conversationId,
@@ -1298,6 +1349,7 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
     throw error;
   } finally {
     coalescer.flush();
+    host?.signal.removeEventListener('abort', abortHostedRun);
     if (params.options.authorizationScopeId !== undefined) {
       for (const controller of createdControllers) {
         if (!controller.signal.aborted) {
@@ -1306,6 +1358,7 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
       }
     }
     activeRuns.delete(runId);
+    if (host) runRegistry.delete(runId);
   }
 }
 
@@ -1381,6 +1434,19 @@ export interface AgentAbortAck {
  * shell receives this response and performs its own idempotent finalization.
  * Unknown/already-finished runIds are still safe and idempotent.
  */
+export async function handleAgentStepBoundary(rawParams: unknown, requested: boolean) {
+  const { runId } = parseAbortParams(rawParams);
+  const pending = pendingLedgerStarts.get(runId);
+  if (pending) await pending.settled;
+  const run = runRegistry.get(runId);
+  if (run && run.state !== 'terminal') {
+    run.handoffRequested = requested;
+    if (requested) requestStopAtStepBoundary(run.params.conversationId);
+    else cancelStopAtStepBoundary(run.params.conversationId);
+  }
+  return { accepted: Boolean(run && run.state !== 'terminal') };
+}
+
 export async function handleAgentAbort(rawParams: unknown): Promise<AgentAbortAck> {
   const { runId } = parseAbortParams(rawParams);
   const run = activeRuns.get(runId);

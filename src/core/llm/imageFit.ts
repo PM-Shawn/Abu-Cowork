@@ -10,10 +10,11 @@
  * - the bytes of the encoded picture: the strictest `maxImageBytes` (Anthropic
  *   refuses a picture over 5 MB, Bedrock-served Claude included), as raw bytes.
  *
- * This file only decides; three encoders carry it out: the renderer's canvas
- * (`fitImageToDimension`, composer), the native `fit-width` operation (read_file
- * where the host gives the tool file access) and the bundled Python (read_file
- * where it does not, `pictureFitPython.ts`). A step is tried in order and the
+ * This file only decides; the encoders carry it out: the renderer's canvas
+ * (`fitImageToDimension`, composer), the `fit-width` operation (read_file where the
+ * host gives the tool file access: the native helper on a computer, `envImage.ts` in
+ * a cloud task) and the bundled Python (read_file where it does not,
+ * `pictureFitPython.ts`). A step is tried in order and the
  * first result under the byte limit wins:
  *   1. the long side at the limit, in the picture's own format (a JPEG stays a
  *      JPEG: PNG of a photograph is several times larger);

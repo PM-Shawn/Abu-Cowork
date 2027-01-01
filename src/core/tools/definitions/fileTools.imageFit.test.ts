@@ -14,6 +14,17 @@ function pngOf(width: number, height: number, length = 64): Uint8Array {
   return bytes;
 }
 
+/** A lossless WebP header that declares a size. */
+function webpOf(width: number, height: number): Uint8Array {
+  const bytes = new Uint8Array(64);
+  bytes.set(new TextEncoder().encode('RIFF'));
+  new DataView(bytes.buffer).setUint32(4, bytes.length - 8, true);
+  bytes.set(new TextEncoder().encode('WEBPVP8L'), 8);
+  bytes[20] = 0x2f;
+  new DataView(bytes.buffer).setUint32(21, ((width - 1) | ((height - 1) << 14)) >>> 0, true);
+  return bytes;
+}
+
 function access(source: Uint8Array, fitted: Uint8Array | Error = pngOf(1, 1)) {
   const processImage = vi.fn(async () => {
     if (fitted instanceof Error) throw fitted;
@@ -59,6 +70,15 @@ describe('read_file fits a plain picture by its long side to the admission limit
     expect(processImage).not.toHaveBeenCalled();
     expect(result[0]).toMatchObject({ type: 'text' });
     expect(JSON.stringify(result[0])).not.toContain('resized');
+  });
+
+  it('leaves a WebP over the limit as it is, because the fit-width operation does not read one', async () => {
+    const webp = webpOf(4000, 3000);
+    const { files, processImage } = access(webp, new Error('refused'));
+    const result = await readFileTool.execute({ path: '/d/shot.webp' }, { files } as ToolExecutionContext) as ToolResultContent[];
+    expect(processImage).not.toHaveBeenCalled();
+    expect(JSON.stringify(result[0])).not.toContain('resized');
+    expect(result.find((block) => block.type === 'image')).toMatchObject({ source: { media_type: 'image/webp', data: Buffer.from(webp).toString('base64') } });
   });
 
   it('reports a failure of the native encoder as the read\'s error instead of sending the picture unfitted', async () => {

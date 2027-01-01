@@ -97,21 +97,25 @@ const MAX_TEXT_READ_SIZE = 256 * 1024; // 256 KB
 /** Default number of lines to read when file exceeds size limit. */
 const DEFAULT_LINE_LIMIT = 2000;
 
+/** The pictures the `fit-width` operation reads (`file_operation.rs`, `envImage.ts`). */
+const FIT_WIDTH_FORMATS = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/bmp']);
+
 /**
  * The picture fitted by the one fitting rule (`planImageFit`: the long side at the
  * admission limit and the encoded size under the per-picture byte limit, a photo
  * kept a JPEG), as encoded bytes with their media type; null when it is inside both
- * limits, its size is unknown (svg, a damaged header), the Python encoder could not
- * open it as a picture (damaged data), or no step brought it under the byte limit. In
- * those cases the picture goes as it is and the send-time check judges it against the
- * route. An encoder that cannot run, fails, or returns no bytes is an error of the
- * read and is thrown. The size comes from the header, so a picture is fitted by its
- * dimensions whatever its byte size.
+ * limits, its size is unknown (svg, a damaged header), the `fit-width` operation does
+ * not read its format (WebP), the Python encoder could not open it as a picture
+ * (damaged data), or no step brought it under the byte limit. In those cases the
+ * picture goes as it is and the send-time check judges it against the route. An
+ * encoder that cannot run, fails, or returns no bytes is an error of the read and is
+ * thrown. The size comes from the header, so a picture is fitted by its dimensions
+ * whatever its byte size.
  *
  * The plan and the walk over its steps are here, once. Only the encoder of a step
- * depends on the build: the native `fit-width` operation where the host gives the
- * tool file access, the bundled Python (`pictureFitPython.ts`) where it does not,
- * which is the open-source build.
+ * depends on the host: the `fit-width` operation where the host gives the tool file
+ * access (the native helper on a computer, `envImage.ts` in a cloud task), the bundled
+ * Python (`pictureFitPython.ts`) where it does not.
  */
 async function fitToAdmissionLimit(
   path: string,
@@ -120,7 +124,7 @@ async function fitToAdmissionLimit(
   context?: ReadFileContext,
 ): Promise<{ bytes: Uint8Array; mediaType: string; longSide: number | null } | null> {
   const size = imageHeaderSize(bytes);
-  if (!size) return null;
+  if (!size || (context?.files && !FIT_WIDTH_FORMATS.has(mediaType))) return null;
   const steps = planImageFit({ width: size.w, height: size.h, byteLength: bytes.length, mediaType });
   const limit = admissionRawBytes();
   for (const step of steps) {

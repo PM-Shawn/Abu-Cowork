@@ -43,6 +43,17 @@ describe('fit-width', () => {
     expect(await shape(await fitWidth(jpeg, { width: 1280 }))).toEqual({ format: 'png', width: 1280, height: 959, channels: 3 });
   });
 
+  it('writes a JPEG when asked, so a photo is not turned into a larger PNG, and refuses other formats', async () => {
+    const photo = await plain(2400, 1800).jpeg().toBuffer();
+    expect(await shape(await fitWidth(photo, { width: 2000, format: 'jpeg', quality: 85 }))).toEqual({ format: 'jpeg', width: 2000, height: 1500, channels: 3 });
+    const clear = await plain(40, 20, 4).png().toBuffer();
+    expect(await shape(await fitWidth(clear, { width: 20, format: 'jpeg', quality: 75 }))).toMatchObject({ format: 'jpeg', channels: 3 });
+    expect(await shape(await fitWidth(photo, { width: 20, format: 'png' }))).toMatchObject({ format: 'png', width: 20 });
+    for (const format of ['webp', 'gif', 'JPEG', 3, null]) {
+      await expect(fitWidth(photo, { width: 20, format })).rejects.toBeInstanceOf(FileOperationDenied);
+    }
+  });
+
   it('keeps the channels of the image, and makes a narrower image wider as the desktop does', async () => {
     const gray = await plain(640, 10, 1).png().toBuffer();
     expect(await shape(await fitWidth(gray, { width: 1280 }))).toMatchObject({ width: 1280, height: 20, channels: 1 });

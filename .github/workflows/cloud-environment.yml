@@ -59,7 +59,7 @@ jobs:
             sh -euc 'for crate in server/envctl link-native; do (cd "$crate" && cargo build --locked --release); done'
           cp .agent/cargo-debian12/release/abu-envctl ".agent/programs/abu-envctl-$arch"
           cp .agent/cargo-debian12/release/libabu_link_native.so ".agent/programs/abu-link-native.linux-$arch-gnu.node"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: abu-server-programs-${{ matrix.arch }}
           path: .agent/programs/
@@ -81,7 +81,7 @@ jobs:
           docker buildx build -f server/install/wsl/rootfs.Dockerfile \
             --output "type=tar,dest=.agent/images/abu-wsl-debian12-$arch.tar" .
           gzip ".agent/images/abu-wsl-debian12-$arch.tar"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: abu-environments-linux-${{ matrix.arch }}
           path: .agent/images/
@@ -103,15 +103,15 @@ jobs:
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - run: sudo apt-get update && sudo apt-get install -y llvm zstd
       - run: npm ci
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
         with:
           platforms: arm64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: abu-server-programs-*
           merge-multiple: true
           path: .agent/programs
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: abu-environments-linux-*
           merge-multiple: true
@@ -136,7 +136,7 @@ jobs:
       - name: Remove the signing key
         if: ${{ always() }}
         run: rm -f "$RUNNER_TEMP/release-key.pem"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: abu-server-release
           path: .agent/release/
@@ -144,7 +144,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: abu-server-images
           path: .agent/server-images/
@@ -161,7 +161,7 @@ jobs:
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       # The runner image opens /opt to every account; Ubuntu ships it as root:root 755, which the installer requires.
       - run: sudo chmod 755 /opt
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: abu-server-release
           path: release

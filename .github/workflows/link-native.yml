@@ -26,7 +26,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: rustup toolchain install 1.97.1 --component clippy
@@ -48,7 +48,7 @@ jobs:
           esac
           "$INTEROP_PYTHON" -m pip install spake2==0.9 cryptography==51.0.1
           node --test link-native/__test__/interop.test.cjs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: link-native-${{ matrix.platform }}
           path: link-native/abu-link-native.${{ matrix.platform }}.node
@@ -59,14 +59,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: link-native-*
           merge-multiple: true
           path: link-native
       - run: npm pack
         working-directory: link-native
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: abu-link-native
           path: link-native/*.tgz

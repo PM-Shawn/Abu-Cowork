@@ -121,10 +121,11 @@ describe('SensitiveAuditDialog', () => {
     vi.mocked(setMemoryPrivate).mockReset();
     vi.mocked(setMemoryPrivate).mockResolvedValue(undefined);
     useWorkspaceStore.setState({ recentPaths: [WORKSPACE] });
-    useSettingsStore.setState({ hasRunSensitiveAudit_v015: false, shouldRunMemoryAudit: false, systemSettingsOpen: false });
+    useSettingsStore.setState({ pendingMemoryAudit: [], hasRunSensitiveAudit_v015: false, shouldRunMemoryAudit: false, systemSettingsOpen: false });
   });
   afterEach(() => {
     useSettingsStore.setState({
+      pendingMemoryAudit: originals.pendingMemoryAudit,
       hasRunSensitiveAudit_v015: originals.hasRunSensitiveAudit_v015,
       shouldRunMemoryAudit: originals.shouldRunMemoryAudit,
       systemSettingsOpen: originals.systemSettingsOpen,
@@ -164,7 +165,7 @@ describe('SensitiveAuditDialog', () => {
       show();
       askForCheck();
       await checkWindow();
-      expect(vi.mocked(scanMemoryFiles).mock.calls).toEqual([[null], ['/work/locked'], [WORKSPACE]]);
+      expect(vi.mocked(scanMemoryFiles).mock.calls).toEqual([[null], ['/work/locked', true], [WORKSPACE, true]]);
       expect(screen.getAllByRole('checkbox')).toHaveLength(3);
     });
 
@@ -274,7 +275,8 @@ describe('SensitiveAuditDialog', () => {
       askForCheck();
       await checkWindow();
       await user.click(markAll());
-      await waitFor(() => expect(useSettingsStore.getState().hasRunSensitiveAudit_v015).toBe(true));
+      await waitFor(() => expect(useSettingsStore.getState().pendingMemoryAudit).toHaveLength(1));
+      expect(useSettingsStore.getState().hasRunSensitiveAudit_v015).toBe(false);
       expect(vi.mocked(setMemoryPrivate).mock.calls.map(([filename]) => filename)).toEqual([
         passport.filename, salary.filename, bank.filename,
       ]);
@@ -284,7 +286,7 @@ describe('SensitiveAuditDialog', () => {
 
     it('takes no second press while memories are being marked', async () => {
       let finish: () => void = () => undefined;
-      vi.mocked(setMemoryPrivate).mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
+      vi.mocked(setMemoryPrivate).mockImplementation(() => new Promise<undefined>((resolve) => { finish = () => resolve(undefined); }));
       show();
       askForCheck();
       await checkWindow();
@@ -446,7 +448,7 @@ describe('SensitiveAuditDialog', () => {
 
     it('finishes marking the ticked memories when the settings window closes meanwhile, and only then marks the check done', async () => {
       let finish: () => void = () => undefined;
-      vi.mocked(setMemoryPrivate).mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
+      vi.mocked(setMemoryPrivate).mockImplementation(() => new Promise<undefined>((resolve) => { finish = () => resolve(undefined); }));
       render(<><SettingsWindow /><SensitiveAuditDialog /></>, { wrapper: DesignSystemProvider });
       askForCheck();
       await screen.findByRole('alertdialog', { name: TITLE });

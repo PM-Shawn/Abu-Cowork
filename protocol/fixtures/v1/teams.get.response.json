@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"result":{"team":{"id":"team-1","name":"Weekly report team","leader":"lead","members":["researcher","writer"],"missingMembers":0,"requirePlanApproval":true}}}

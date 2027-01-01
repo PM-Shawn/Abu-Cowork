@@ -1,6 +1,6 @@
 import type { ToolDefinition } from '../../../types';
 import { saveSoul } from '../../agent/soulConfig';
-import { useSettingsStore } from '../../../stores/settingsStore';
+import { markSoulInitialized } from '../helpers/libraryHost';
 import { TOOL_NAMES } from '../toolNames';
 import { getI18n, format } from '../../../i18n';
 
@@ -27,7 +27,7 @@ export const updateSoulTool: ToolDefinition = {
     try {
       await saveSoul(content);
       // Mark soul as initialized (bootstrap won't trigger again)
-      useSettingsStore.getState().setSoulInitialized(true);
+      markSoulInitialized();
       return tu.updated;
     } catch (err) {
       return format(tu.updateFailed, { error: err instanceof Error ? err.message : String(err) });

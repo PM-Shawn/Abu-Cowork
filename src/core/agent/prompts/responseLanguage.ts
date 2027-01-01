@@ -41,6 +41,6 @@ export function resolveResponseLanguage(locale: SupportedLocale): string {
  * Build the `## Response Language` system-prompt section for the current
  * resolved UI locale. Injected at the end of the system prompt.
  */
-export function buildResponseLanguageSection(): string {
-  return '\n## Response Language\n' + resolveResponseLanguage(getLocale());
+export function buildResponseLanguageSection(locale: SupportedLocale = getLocale()): string {
+  return '\n## Response Language\n' + resolveResponseLanguage(locale);
 }

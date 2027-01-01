@@ -27,7 +27,11 @@ test('preserves a page that vetoes unloading without overriding its veto', async
   let forced = false;
   const { contents } = fixture((wc) => wc.emit('will-prevent-unload', { preventDefault: () => { forced = true; } }));
   let removed = false;
-  assert.equal((await requestBrowserTabClose(contents, () => { removed = true; })).status, 'requires_user_action');
+  const result = await requestBrowserTabClose(contents, () => { removed = true; });
+  assert.equal(result.status, 'requires_user_action');
+  // The tab stayed open: the action reports that it did not complete.
+  assert.equal(result.success, false);
+  assert.match(result.message, /requires_user_action/);
   assert.equal(forced, false);
   assert.equal(removed, false);
   assert.equal(contents.listenerCount('destroyed'), 0);
@@ -52,6 +56,7 @@ test('a synchronous native error leaves the tab record intact', async () => {
   const { contents } = fixture(() => { throw new Error('native failure'); });
   const result = await requestBrowserTabClose(contents, () => assert.fail('must retain'));
   assert.equal(result.status, 'requires_user_action');
+  assert.equal(result.success, false);
   assert.equal(contents.listenerCount('destroyed'), 0);
 });
 
@@ -65,7 +70,11 @@ test('a veto arriving after the waiting deadline still retains the page', async 
     unschedule: () => {},
   });
   timeout();
-  assert.equal((await closing).status, 'closing');
+  const result = await closing;
+  assert.equal(result.status, 'closing');
+  // The tab had not closed when the call answered: the close did not complete, and the result says so.
+  assert.equal(result.success, false);
+  assert.match(result.message, /closing/);
   contents.emit('will-prevent-unload');
   assert.equal(retained, 1);
   assert.equal(contents.listenerCount('destroyed'), 0);

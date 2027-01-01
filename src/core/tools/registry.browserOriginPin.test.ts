@@ -207,6 +207,42 @@ describe('U5 execution-time controls through executeAnyTool', () => {
     });
   });
 
+  describe('result status reported by the browser server', () => {
+    it.each([[true, 'Error: The page changed before the action was sent.'], [false, 'Error: invalid field']])(
+      'hands the run isError=%s for the result %s', async (isError, text) => {
+        mockCallTool.mockImplementation((params: { name: string; _meta?: Record<string, unknown> }) => params.name === 'get_tabs'
+          ? Promise.resolve({ content: [{ type: 'text', text: JSON.stringify({ windows: [{ windowId: 1, tabs: [{ tabId: OWNED_TAB_ID, url: ALLOWED_URL }] }] }) }] })
+          : Promise.resolve({ content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) }));
+        const reportMetadata = vi.fn();
+        await expect(executeAnyTool('abu-browser__extract_text', { tabId: OWNED_TAB_ID }, (async () => true) as never,
+          undefined, { conversationId: OWNER, reportMetadata } as never)).resolves.toBe(text);
+        expect(reportMetadata).toHaveBeenCalledWith({ resultIsError: isError });
+      },
+    );
+
+    it('states a call refused before it reached the browser as failed', async () => {
+      serveTabs(`${BLOCKED_SITE}/accounts`);
+      const config = createBrowserPermissionConfig();
+      config.sites[BLOCKED_SITE] = { ...emptyBrowserSiteRule(), blocked: true };
+      setMigratedBrowserSettings({ browserPermissionConfigV2: config });
+      const reportMetadata = vi.fn();
+      const result = await executeAnyTool('abu-browser__click', { tabId: OWNED_TAB_ID }, (async () => true) as never,
+        undefined, { conversationId: OWNER, reportMetadata } as never);
+      expect(result).toContain(getI18n().commandConfirm.browserSiteDenied);
+      expect(mockCallTool.mock.calls.some((call) => (call[0] as { name: string }).name === 'click')).toBe(false);
+      expect(reportMetadata).toHaveBeenCalledWith({ resultIsError: true });
+    });
+
+    it('keeps a confirmation the person cancelled out of the failures', async () => {
+      setMigratedBrowserSettings({ browserSitePermissions: {} });
+      const reportMetadata = vi.fn();
+      const result = await executeAnyTool('abu-browser__click', { tabId: OWNED_TAB_ID }, (async () => false) as never,
+        undefined, { conversationId: OWNER, reportMetadata } as never);
+      expect(result).toBe(getI18n().commandConfirm.userCancelled);
+      expect(reportMetadata).toHaveBeenCalledWith({ resultIsError: false });
+    });
+  });
+
   /**
    * U6 / F2.4, attended half. The action is NOT refused — a human is here, and
    * they may well be the one signing in — but the result now says the session

@@ -265,3 +265,5 @@ export function decodeLedgerPrefix(bytes: Uint8Array, uptoBytes?: number): strin
 // is built from this file alone and the catalog's contract test replays the
 // fold fixtures through it.
 export { createLedgerFold, foldMessageLog } from './messageLedger';
+// What the catalog's full-text search covers, for the same reason.
+export { firstMessageText, likePattern, matchPhrase, searchableText, TRIGRAM_MIN_CHARS } from './conversationSearchText';

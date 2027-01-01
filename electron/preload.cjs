@@ -592,6 +592,50 @@ function invokeSpeech(action, request = {}) {
   return ipcRenderer.invoke(SPEECH_CHANNEL, { action, request: { audio, language } });
 }
 
+const CLOUD_CHANNEL = 'abu:cloud';
+const CLOUD_TAKEOVER_EVENT_CHANNEL = 'abu:cloud-takeover-event';
+const CLOUD_ACTIONS = new Set([
+  'operations.list', 'operations.get', 'operations.open', 'operations.lease', 'operations.send', 'operations.advance',
+  'operations.uploadBegun', 'operations.newUpload', 'operations.packed', 'operations.received', 'operations.package', 'operations.finish',
+  'operations.files', 'operations.offers', 'operations.closeOffer', 'operations.keepOffer', 'operations.editOffer', 'operations.saveOffer',
+  'operations.withdraw', 'operations.shown', 'operations.keepAside', 'operations.leaveLine', 'operations.forget',
+  'operations.openCopy', 'operations.copies', 'operations.closeCopy', 'operations.hadOther', 'operations.ran',
+  'inputs.list', 'inputs.owners', 'inputs.save', 'inputs.receive', 'inputs.keepFiles', 'inputs.confirm', 'inputs.decide', 'inputs.dispatch',
+  'mirror.watch', 'interruptions.list', 'interruptions.dismiss',
+  'localStep.lookup', 'localStep.begin', 'localStep.complete',
+  'device.describe', 'server.get', 'server.forget', 'pair.register',
+  'link.open', 'link.send', 'link.read', 'link.close', 'bulk.download', 'bulk.upload',
+  'deviceSkills.list', 'deviceSkills.upload',
+  'backup.choose', 'backup.receive', 'backup.finishSaving', 'backup.remove', 'backup.open', 'backup.upload', 'backup.close',
+  'takeover.open', 'takeover.close',
+  'library.snapshot', 'library.apply', 'migration.read', 'migration.save',
+  'upload.scan', 'upload.speed', 'upload.speedTest', 'upload.update', 'upload.chunk',
+  'upload.prepareTask', 'upload.prepareMove', 'upload.get', 'upload.attachment', 'writeBack.folder', 'writeBack.list', 'writeBack.save', 'writeBack.forget', 'writeBack.chooseFolder', 'writeBack.inspect', 'writeBack.download',
+  'writeBack.cached', 'writeBack.releaseDownload',
+  'writeBack.place', 'writeBack.link', 'writeBack.remove', 'file.describe', 'file.send', 'file.chooseFolder', 'file.save', 'file.keep', 'file.keepPart', 'file.keepResult', 'file.copyConversation',
+  'turnCopies.chooseFolder', 'turnCopies.assess', 'turnCopies.restore',
+  'turnCopies.inspect', 'turnCopies.restoreTurns', 'turnCopies.restoreFile', 'turnCopies.settle',
+]);
+const cloudTakeoverEventCallbacks = new Set();
+
+// Cloud server connection (electron/cloud/linkHost.cjs); the host validates every request.
+function invokeCloud(action, request = {}) {
+  if (!CLOUD_ACTIONS.has(action)) return Promise.reject(new Error('Cloud: unsupported action'));
+  return ipcRenderer.invoke(CLOUD_CHANNEL, { action, request });
+}
+
+function subscribeCloudTakeoverEvents(callback) {
+  if (typeof callback !== 'function') throw new TypeError('Cloud takeover event callback must be a function');
+  cloudTakeoverEventCallbacks.add(callback);
+  return () => cloudTakeoverEventCallbacks.delete(callback);
+}
+
+ipcRenderer.on(CLOUD_TAKEOVER_EVENT_CHANNEL, (_event, payload) => {
+  for (const callback of cloudTakeoverEventCallbacks) {
+    try { callback(payload); } catch { /* a renderer listener must not break the others */ }
+  }
+});
+
 function subscribeSpeechEvents(callback) {
   if (typeof callback !== 'function') throw new TypeError('Speech event callback must be a function');
   speechEventCallbacks.add(callback);
@@ -724,6 +768,8 @@ contextBridge.exposeInMainWorld('__ABU_SHELL__', {
   // Voice input: model status/download and transcription (speechHost.cjs).
   speech: invokeSpeech,
   subscribeSpeechEvents,
+  cloud: invokeCloud,
+  subscribeCloudTakeoverEvents,
   pluginOperation: (action, request) => ipcRenderer.invoke('abu:plugin-operation', { action, request }),
   fileOperation: (action, request) => ipcRenderer.invoke('abu:file-operation', { action, request }),
   mediaOperation: (action, request) => ipcRenderer.invoke('abu:media', { action, request }),

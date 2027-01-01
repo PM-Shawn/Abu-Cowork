@@ -16,8 +16,9 @@ import { join } from 'node:path';
 import { readTextFile, readDir, exists, lstat } from '@tauri-apps/plugin-fs';
 import { homeDir, resolve } from '@tauri-apps/api/path';
 import { SkillLoader } from './loader';
+import { failures, withProjectFailure } from '@/test/projectMigration';
 import { setSkillNamePolicy } from './skillNamePolicy';
-import { sanitizePath } from '../memdir/paths';
+import { projectKey } from '@/core/memdir/projectKey';
 import { publishPluginActivation } from '../plugin/activationPolicy';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import type { EnterpriseBinding, EnterpriseConfigSnapshot } from '@/core/enterprise/types';
@@ -36,6 +37,40 @@ description: Test skill ${name}
 
 Body content for ${name}.
 `;
+
+describe('SkillLoader project keys', () => {
+  const projectKey = 'cloud-folder-42';
+  const workspace = '/mnt/task';
+  const projectSkillDir = `/Users/testuser/.abu/projects/${projectKey}/skills`;
+
+  it('loads skills and drafts by project key and retains workspace skill precedence', async () => {
+    const workspaceSkillDir = `${workspace}/.abu/skills`;
+    stubFs({
+      [workspaceSkillDir]: ['shared'],
+      [projectSkillDir]: ['shared', 'auto', 'drafts'],
+      [`${projectSkillDir}/drafts`]: ['pending'],
+    }, {
+      [`${workspaceSkillDir}/shared/SKILL.md`]: SKILL_TEMPLATE('shared'),
+      [`${projectSkillDir}/shared/SKILL.md`]: SKILL_TEMPLATE('shared'),
+      [`${projectSkillDir}/auto/SKILL.md`]: SKILL_TEMPLATE('auto'),
+      [`${projectSkillDir}/drafts/pending/SKILL.md`]: SKILL_TEMPLATE('pending'),
+    });
+    const loader = new SkillLoader();
+    await loader.discoverSkills(workspace, projectKey);
+    expect(loader.getSkill('shared')?.source).toBe('project');
+    expect(loader.getSkill('auto')?.source).toBe('workspace-auto');
+    expect(loader.getSkill('pending')?.source).toBe('draft');
+    expect(loader.getCurrentWorkspace()).toBe(workspace);
+
+    await loader.discoverSkills(null, projectKey);
+    expect(loader.getSkill('shared')?.source).toBe('workspace-auto');
+    expect(loader.getCurrentWorkspace()).toBeNull();
+
+    await loader.discoverSkills(workspace);
+    expect(loader.getSkill('shared')?.source).toBe('project');
+    expect(loader.getSkill('auto')).toBeUndefined();
+  });
+});
 
 describe('SkillLoader plugin component locations', () => {
   it('loads only recorded custom skills, retaining user precedence on name collisions', async () => {
@@ -232,6 +267,18 @@ describe('SkillLoader.discoverSkills · workspace awareness', () => {
     expect(loader.getCurrentWorkspace()).toBeNull();
   });
 
+  it('includes project preparation in the wait before a run reads the catalog', async () => {
+    const loader = new SkillLoader();
+    const workspace = '/work/合同';
+    const auto = '/Users/testuser/.abu/projects/' + projectKey(workspace) + '/skills';
+    stubFs({ [auto]: ['review'] }, { [auto + '/review/SKILL.md']: SKILL_TEMPLATE('review') });
+    const scan = loader.discoverSkills(workspace);
+    await loader.ready();
+    const firstRequest = loader.getSkill('review');
+    await scan;
+    expect(firstRequest?.source).toBe('workspace-auto');
+  });
+
   it('scans workspace + global dirs when workspacePath provided', async () => {
     const workspace = '/Users/testuser/projects/myapp';
     stubFs(
@@ -254,10 +301,29 @@ describe('SkillLoader.discoverSkills · workspace awareness', () => {
     expect(loader.getCurrentWorkspace()).toBe(workspace);
   });
 
+  it.each(failures)('loads global and workspace-local skills after a %s failure', async failure => {
+    const workspace = '/work/blocked';
+    const global = '/Users/testuser/.abu/skills';
+    const local = workspace + '/.abu/skills';
+    const auto = '/Users/testuser/.abu/projects/' + projectKey(workspace) + '/skills';
+    stubFs({ [global]: ['global'], [local]: ['local'], [auto]: ['hidden'] }, {
+      [global + '/global/SKILL.md']: SKILL_TEMPLATE('global'),
+      [local + '/local/SKILL.md']: SKILL_TEMPLATE('local'),
+      [auto + '/hidden/SKILL.md']: SKILL_TEMPLATE('hidden'),
+    });
+    await withProjectFailure(failure, workspace, async () => {
+      const loader = new SkillLoader();
+      await loader.discoverSkills(workspace);
+      expect(loader.getSkill('global')?.source).toBe('user');
+      expect(loader.getSkill('local')?.source).toBe('project');
+      expect(loader.getSkill('hidden')).toBeUndefined();
+      expect(mockReadDir.mock.calls.some(([path]) => String(path).startsWith(auto))).toBe(false);
+    });
+  });
+
   it('workspace-auto skills are discovered under ~/.abu/projects/<key>/skills', async () => {
     const workspace = '/Users/testuser/projects/myapp';
-    // sanitizePath('/Users/testuser/projects/myapp') → '-Users-testuser-projects-myapp'
-    const autoDir = '/Users/testuser/.abu/projects/-Users-testuser-projects-myapp/skills';
+    const autoDir = `/Users/testuser/.abu/projects/${projectKey(workspace)}/skills`;
     stubFs(
       {
         [autoDir]: ['auto-skill'],
@@ -278,7 +344,7 @@ describe('SkillLoader.discoverSkills · workspace awareness', () => {
 
   it('drafts are NOT in getAvailableSkills() by default (excluded from L0 index)', async () => {
     const workspace = '/Users/testuser/projects/myapp';
-    const draftDir = '/Users/testuser/.abu/projects/-Users-testuser-projects-myapp/skills/drafts';
+    const draftDir = `/Users/testuser/.abu/projects/${projectKey(workspace)}/skills/drafts`;
     stubFs(
       {
         [draftDir]: ['pending-skill'],
@@ -333,7 +399,7 @@ describe('SkillLoader.discoverSkills · workspace awareness', () => {
 
   it('getNameClaims keeps every scanned skill, the ones first-win shadowed included', async () => {
     const workspace = '/Users/testuser/projects/myapp';
-    const draftDir = '/Users/testuser/.abu/projects/-Users-testuser-projects-myapp/skills/drafts';
+    const draftDir = `/Users/testuser/.abu/projects/${projectKey(workspace)}/skills/drafts`;
     stubFs(
       {
         [draftDir]: ['shared-name'],
@@ -597,7 +663,7 @@ describe('SkillLoader over a real tree with real symlinks', () => {
 describe('SkillLoader · organization skill blacklist', () => {
   const ws = '/Users/testuser/proj';
   const projectStandard = `${ws}/.agents/skills`;
-  const draftsDir = `/Users/testuser/.abu/projects/${sanitizePath(ws)}/skills/drafts`;
+  const draftsDir = `/Users/testuser/.abu/projects/${projectKey(ws)}/skills/drafts`;
   const userDir = '/Users/testuser/.abu/skills';
 
   beforeEach(() => {

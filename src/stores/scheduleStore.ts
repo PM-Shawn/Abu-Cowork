@@ -2,12 +2,14 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
 import type {
+  AutomationHandover,
   ScheduledTask,
   ScheduledTaskRun,
   ScheduleConfig,
   ScheduledTaskStatus,
 } from '../types/schedule';
 import type { PermissionMode } from '../core/permissions/permissionMode';
+import { applyCatchup, computeTaskNextRunAt } from '@/core/scheduler/nextRun';
 
 function generateId(): string {
   return Date.now().toString(36) + Math.random().toString(36).substring(2, 8);
@@ -15,113 +17,30 @@ function generateId(): string {
 
 const MAX_RUNS_PER_TASK = 20;
 
-// --- nextRunAt computation ---
-
 export function computeNextRunAt(
   schedule: ScheduleConfig,
   status: ScheduledTaskStatus,
-  fromTime?: number
+  fromTime = Date.now(),
 ): number | undefined {
-  if (status === 'paused' || schedule.frequency === 'manual') {
-    return undefined;
-  }
-
-  const now = fromTime ?? Date.now();
-  const base = new Date(now);
-  const hour = schedule.time?.hour ?? 0;
-  const minute = schedule.time?.minute ?? 0;
-
-  switch (schedule.frequency) {
-    case 'hourly': {
-      // Next occurrence of :minute
-      const next = new Date(base);
-      next.setMinutes(minute, 0, 0);
-      if (next.getTime() <= now) {
-        next.setHours(next.getHours() + 1);
-      }
-      return next.getTime();
-    }
-    case 'daily': {
-      const next = new Date(base);
-      next.setHours(hour, minute, 0, 0);
-      if (next.getTime() <= now) {
-        next.setDate(next.getDate() + 1);
-      }
-      return next.getTime();
-    }
-    case 'weekly': {
-      const targetDay = schedule.dayOfWeek ?? 1; // default Monday
-      const next = new Date(base);
-      next.setHours(hour, minute, 0, 0);
-      // Find next occurrence of targetDay
-      let daysUntil = targetDay - next.getDay();
-      if (daysUntil < 0) daysUntil += 7;
-      if (daysUntil === 0 && next.getTime() <= now) daysUntil = 7;
-      next.setDate(next.getDate() + daysUntil);
-      return next.getTime();
-    }
-    case 'weekdays': {
-      const next = new Date(base);
-      next.setHours(hour, minute, 0, 0);
-      if (next.getTime() <= now) {
-        next.setDate(next.getDate() + 1);
-      }
-      // Skip weekends
-      while (next.getDay() === 0 || next.getDay() === 6) {
-        next.setDate(next.getDate() + 1);
-      }
-      return next.getTime();
-    }
-    default:
-      return undefined;
-  }
+  return computeTaskNextRunAt({ schedule, status }, fromTime);
 }
 
-/**
- * Cold-start catchup: rehydrate-time helper that decides, for each task,
- * whether a missed occurrence should collapse into a single immediate
- * run. Exported for unit testing — the real call site is inside
- * `onRehydrateStorage` below.
- *
- * Without catchup: an app that's been closed through the task's natural
- * trigger time (e.g. daily 9am task, app closed for 3 days) would reset
- * `nextRunAt` to tomorrow 9am and silently drop every missed occurrence.
- *
- * With catchup: when `lastRunAt` exists and the occurrence that *would
- * have* followed it is already in the past, we point `nextRunAt` at
- * `now`. The scheduler's boot tick() picks it up on the next loop and
- * runs exactly once — we deliberately don't replay every missed slot
- * because (a) burst-firing N agent loops on boot is expensive and
- * user-disruptive, (b) most scheduled tasks are idempotent-enough that
- * one catch-up run covers the gap, and (c) `completeRun` re-computes
- * `nextRunAt` from "now", so after this one catch-up run we're back on
- * the normal cadence.
- *
- * `computeNextRunAt` returns `undefined` for paused/manual tasks, so
- * those skip catchup automatically (no false triggers).
- *
- * Also resets any run that was left stuck in `running` state when the
- * app crashed mid-execution, so the UI doesn't show a permanent spinner.
- */
 export function applyCatchupOnRehydrate(
   tasks: Record<string, ScheduledTask>,
   now: number,
 ): void {
-  for (const task of Object.values(tasks)) {
-    const naturalNext = computeNextRunAt(task.schedule, task.status, now);
-    const expectedIfCaughtUp = task.lastRunAt
-      ? computeNextRunAt(task.schedule, task.status, task.lastRunAt)
-      : undefined;
-    const missedRun =
-      expectedIfCaughtUp !== undefined && expectedIfCaughtUp < now;
-    task.nextRunAt = missedRun ? now : naturalNext;
-    for (const run of task.runs) {
-      if (run.status === 'running') {
-        run.status = 'error';
-        run.completedAt = now;
-        run.error = 'App restarted during execution';
-      }
-    }
+  const keys = Object.keys(tasks);
+  applyCatchup(Object.values(tasks), now).forEach((task, index) => {
+    tasks[keys[index]] = task;
+  });
+}
+
+function updateRunRecord(task: ScheduledTask, runId: string, patch: Partial<ScheduledTaskRun>, now: number): void {
+  const run = task.runs.find((item) => item.id === runId);
+  if (run) Object.assign(run, patch);
+  if (patch.status === 'completed' || patch.status === 'error') {
+    task.nextRunAt = computeTaskNextRunAt(task, now);
+    task.updatedAt = now;
   }
 }
 
@@ -129,6 +48,10 @@ export function applyCatchupOnRehydrate(
 
 interface ScheduleState {
   tasks: Record<string, ScheduledTask>;
+  cloudTasks: Record<string, ScheduledTask>;
+  desktopHistory: Record<string, ScheduledTask>;
+  pendingAdoptions: Record<string, AutomationHandover<ScheduledTask>>;
+  pendingReleases: Record<string, AutomationHandover<ScheduledTask>>;
   // UI state (not persisted)
   activeTaskId: string | null;
   selectedTaskId: string | null;
@@ -182,6 +105,13 @@ interface ScheduleActions {
     }>
   ) => void;
   deleteTask: (id: string) => void;
+  upsertTask: (task: ScheduledTask) => void;
+  beginAdoption: (handover: AutomationHandover<ScheduledTask>) => void;
+  finishAdoption: (id: string) => void;
+  receiveCloudTask: (task: ScheduledTask) => void;
+  beginRelease: (handover: AutomationHandover<ScheduledTask>) => void;
+  finishRelease: (id: string) => void;
+  receiveDeviceTask: (task: ScheduledTask) => void;
 
   // Control
   pauseTask: (id: string) => void;
@@ -189,6 +119,8 @@ interface ScheduleActions {
 
   // Run tracking
   startRun: (taskId: string, conversationId: string) => string;
+  appendRun: (run: ScheduledTaskRun) => void;
+  updateRun: (runId: string, patch: Partial<ScheduledTaskRun>) => void;
   completeRun: (taskId: string, runId: string) => void;
   errorRun: (taskId: string, runId: string, error: string) => void;
   removeRun: (taskId: string, runId: string) => void;
@@ -210,6 +142,10 @@ export const useScheduleStore = create<ScheduleStore>()(
   persist(
     immer((set, get) => ({
       tasks: {},
+      cloudTasks: {},
+      desktopHistory: {},
+      pendingAdoptions: {},
+      pendingReleases: {},
       activeTaskId: null,
       selectedTaskId: null,
       showEditor: false,
@@ -225,6 +161,7 @@ export const useScheduleStore = create<ScheduleStore>()(
           description: data.description,
           prompt: data.prompt,
           schedule: data.schedule,
+          timezone: new Intl.DateTimeFormat().resolvedOptions().timeZone,
           status: 'active',
           skillName: data.skillName,
           workspacePath: data.workspacePath,
@@ -238,10 +175,10 @@ export const useScheduleStore = create<ScheduleStore>()(
           permissionMode: data.permissionMode,
           createdAt: now,
           updatedAt: now,
-          nextRunAt: computeNextRunAt(data.schedule, 'active', now),
           runs: [],
           totalRuns: 0,
         };
+        task.nextRunAt = computeTaskNextRunAt(task, now);
         set((state) => {
           state.tasks[id] = task;
         });
@@ -286,11 +223,41 @@ export const useScheduleStore = create<ScheduleStore>()(
           if ('permissionMode' in data) task.permissionMode = data.permissionMode;
           if (data.schedule !== undefined) {
             task.schedule = data.schedule;
-            task.nextRunAt = computeNextRunAt(data.schedule, task.status);
+            task.nextRunAt = computeTaskNextRunAt(task, Date.now());
+            delete task.catchupPending;
           }
           task.updatedAt = Date.now();
         });
       },
+
+      upsertTask: (task) => {
+        set((state) => { state.tasks[task.id] = task; });
+      },
+
+      beginAdoption: (handover) => set((state) => { state.pendingAdoptions[handover.definition.id] = handover; }),
+      finishAdoption: (id) => set((state) => { delete state.pendingAdoptions[id]; }),
+      receiveCloudTask: (task) => set((state) => {
+        const desktop = state.tasks[task.id];
+        if (desktop) state.desktopHistory[task.id] = desktop;
+        delete state.tasks[task.id];
+        delete state.pendingAdoptions[task.id];
+        state.cloudTasks[task.id] = task;
+      }),
+      beginRelease: (handover) => set((state) => { state.pendingReleases[handover.definition.id] = handover; }),
+      finishRelease: (id) => set((state) => { delete state.pendingReleases[id]; }),
+      receiveDeviceTask: (task) => set((state) => {
+        const history = state.desktopHistory[task.id];
+        state.tasks[task.id] = {
+          ...task,
+          nextRunAt: task.status === 'active' ? computeTaskNextRunAt(task, Date.now()) : undefined,
+          runs: history?.runs ?? [],
+          totalRuns: history?.totalRuns ?? 0,
+          lastRunAt: history?.lastRunAt,
+          catchupPending: undefined,
+        };
+        delete state.desktopHistory[task.id];
+        delete state.cloudTasks[task.id];
+      }),
 
       deleteTask: (id) => {
         set((state) => {
@@ -311,6 +278,7 @@ export const useScheduleStore = create<ScheduleStore>()(
           if (task) {
             task.status = 'paused';
             task.nextRunAt = undefined;
+            delete task.catchupPending;
             task.updatedAt = Date.now();
           }
         });
@@ -321,7 +289,8 @@ export const useScheduleStore = create<ScheduleStore>()(
           const task = state.tasks[id];
           if (task) {
             task.status = 'active';
-            task.nextRunAt = computeNextRunAt(task.schedule, 'active');
+            task.nextRunAt = computeTaskNextRunAt(task, Date.now());
+            delete task.catchupPending;
             task.updatedAt = Date.now();
           }
         });
@@ -330,16 +299,20 @@ export const useScheduleStore = create<ScheduleStore>()(
       // Run tracking
       startRun: (taskId, conversationId) => {
         const runId = generateId();
+        get().appendRun({
+          id: runId,
+          scheduledTaskId: taskId,
+          conversationId,
+          startedAt: Date.now(),
+          status: 'running',
+        });
+        return runId;
+      },
+
+      appendRun: (run) => {
         set((state) => {
-          const task = state.tasks[taskId];
+          const task = state.tasks[run.scheduledTaskId] ?? state.desktopHistory[run.scheduledTaskId];
           if (!task) return;
-          const run: ScheduledTaskRun = {
-            id: runId,
-            scheduledTaskId: taskId,
-            conversationId,
-            startedAt: Date.now(),
-            status: 'running',
-          };
           task.runs.unshift(run);
           // Keep only last MAX_RUNS_PER_TASK
           if (task.runs.length > MAX_RUNS_PER_TASK) {
@@ -347,22 +320,24 @@ export const useScheduleStore = create<ScheduleStore>()(
           }
           task.totalRuns += 1;
           task.lastRunAt = run.startedAt;
+          delete task.catchupPending;
         });
-        return runId;
+      },
+
+      updateRun: (runId, patch) => {
+        set((state) => {
+          const task = Object.values(state.tasks).find((item) => item.runs.some((run) => run.id === runId))
+            ?? Object.values(state.desktopHistory).find((item) => item.runs.some((run) => run.id === runId));
+          if (task) updateRunRecord(task, runId, patch, patch.completedAt ?? Date.now());
+        });
       },
 
       completeRun: (taskId, runId) => {
         set((state) => {
           const task = state.tasks[taskId];
           if (!task) return;
-          const run = task.runs.find((r) => r.id === runId);
-          if (run) {
-            run.status = 'completed';
-            run.completedAt = Date.now();
-          }
-          // Recalculate nextRunAt
-          task.nextRunAt = computeNextRunAt(task.schedule, task.status);
-          task.updatedAt = Date.now();
+          const completedAt = Date.now();
+          updateRunRecord(task, runId, { status: 'completed', completedAt }, completedAt);
         });
       },
 
@@ -370,15 +345,8 @@ export const useScheduleStore = create<ScheduleStore>()(
         set((state) => {
           const task = state.tasks[taskId];
           if (!task) return;
-          const run = task.runs.find((r) => r.id === runId);
-          if (run) {
-            run.status = 'error';
-            run.completedAt = Date.now();
-            run.error = error;
-          }
-          // Recalculate nextRunAt
-          task.nextRunAt = computeNextRunAt(task.schedule, task.status);
-          task.updatedAt = Date.now();
+          const completedAt = Date.now();
+          updateRunRecord(task, runId, { status: 'error', completedAt, error }, completedAt);
         });
       },
 
@@ -393,9 +361,9 @@ export const useScheduleStore = create<ScheduleStore>()(
 
       // Query
       getDueTasks: (now) => {
-        const { tasks } = get();
+        const { tasks, pendingAdoptions } = get();
         return Object.values(tasks).filter(
-          (t) => t.status === 'active' && t.nextRunAt != null && t.nextRunAt <= now
+          (t) => !pendingAdoptions[t.id] && t.status === 'active' && t.nextRunAt != null && t.nextRunAt <= now
         );
       },
 
@@ -433,8 +401,16 @@ export const useScheduleStore = create<ScheduleStore>()(
     })),
     {
       name: 'abu-schedule',
-      version: 6,
+      version: 8,
       migrate(persisted: unknown, version: number) {
+        if (version < 8) {
+          const state = persisted as Partial<ScheduleState>;
+          state.desktopHistory ??= {};
+          state.pendingAdoptions ??= {};
+          state.pendingReleases ??= {};
+        }
+        // v6→v7: Existing schedules keep process time. Catchup flags are optional.
+        if (version < 7) { /* no transform needed */ }
         // v5→v6: ScheduledTask.teamId added (optional; a team-pinned scheduled
         // conversation). No data transform needed.
         if (version < 6) { /* no transform needed */ }
@@ -470,6 +446,9 @@ export const useScheduleStore = create<ScheduleStore>()(
       },
       partialize: (state) => ({
         tasks: state.tasks,
+        desktopHistory: state.desktopHistory,
+        pendingAdoptions: state.pendingAdoptions,
+        pendingReleases: state.pendingReleases,
       }),
       onRehydrateStorage: () => (state) => {
         if (!state) return;

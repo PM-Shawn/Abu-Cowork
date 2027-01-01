@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"browserLogins.relogin.input","params":{"transferId":"screen-2","input":{"kind":"text","frameId":1,"text":"项目记录"},"clientRequestId":"00000000-0000-4000-8000-000000000313"}}

@@ -43,6 +43,14 @@ describe('classifyHighRiskUrl', () => {
   });
 
   describe('domain categories', () => {
+    it.each(['wx.tenpay.com', 'pay.weixin.qq.com', 'cashier.alipay.com', 'mclient.alipay.com', 'unionpay.com', '95516.com'])(
+      'flags the payment host %s before a page path is known',
+      (host) => {
+        expect(classifyHighRiskUrl(`https://${host}/`)?.reason).toBe('money-domain');
+        expect(classifyHighRiskUrl(`https://${host}.example.test/`)).toBeNull();
+      },
+    );
+
     it('flags a payment processor by exact host', () => {
       expect(classifyHighRiskUrl('https://www.paypal.com/')?.reason).toBe('money-domain');
     });

@@ -825,8 +825,8 @@ async function waitForApp(page: Page): Promise<void> {
   await expect(page.getByPlaceholder(CHAT_PLACEHOLDER)).toBeVisible({ timeout: READY_TIMEOUT });
 }
 
-/** Every confirmation-dialog title (`CommandConfirmDialog`'s `<h2>`) that the
- *  browser/command/self-extension confirmation dialogs use. */
+/** Every approval title (`CommandApproval`'s `<h2>`) that the
+ *  browser/command/self-extension approvals use. */
 const CONFIRM_DIALOG_TITLES = [
   '浏览器操作确认', 'Confirm browser action',       // commandConfirm.browserTitle
   '新增能力确认', 'Confirm new capability',          // commandConfirm.selfExtensionTitle

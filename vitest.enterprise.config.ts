@@ -1,6 +1,6 @@
 import { defineConfig, mergeConfig } from 'vitest/config';
 import path from 'path';
-import baseConfig from './vitest.config';
+import { baseConfig } from './vitest.config';
 
 /**
  * Opt-in private-module gate. The default OSS test command never requires the

@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ToolCall, ToolDefinition, ToolExecutionContext } from '@/types';
-import type { EventRouter } from './eventRouter';
+import type { Message, ToolCall, ToolDefinition, ToolExecutionContext } from '@/types';
+import { EventRouter } from './eventRouter';
+import type { ExecutionPort } from './ports/executionPort';
 import type { ToolInvoker } from './ports/toolInvoker';
+import type { AgentEvent, DetailBlock, ExecutionStep, TaskExecution } from '@/types/execution';
 
 const mocks = vi.hoisted(() => ({
   updateToolCall: vi.fn(),
@@ -11,14 +13,17 @@ const mocks = vi.hoisted(() => ({
   executeAnyTool: vi.fn(),
   emitHook: vi.fn(),
   route: vi.fn(),
+  appendToolCallContext: vi.fn(),
   setLoopContext: vi.fn(),
   snapshotToolOutputs: vi.fn(),
   snapshotResultImage: vi.fn(),
+  planGate: vi.fn((): { allow: boolean; reason?: string } => ({ allow: true })),
 }));
 
 vi.mock('./ports/chatDelta', () => ({
   getChatDelta: () => ({
     updateToolCall: mocks.updateToolCall,
+    appendToolCallContext: mocks.appendToolCallContext,
     checkpointToolCallMetadata: mocks.checkpointToolCallMetadata,
     setMessageToolCalls: mocks.setMessageToolCalls,
     setAgentStatus: mocks.setAgentStatus,
@@ -31,7 +36,8 @@ vi.mock('./lifecycleHooks', () => ({
 
 vi.mock('./planMode', () => ({
   getPlanMode: () => 'off',
-  evaluatePlanGate: () => ({ allow: true }),
+  evaluatePlanGate: () => mocks.planGate(),
+  teamPlanNeedsUser: () => false,
 }));
 
 vi.mock('../session/sessionMemory', () => ({
@@ -64,7 +70,7 @@ vi.mock('./permissionBridge', () => ({
 
 vi.mock('./ports/conversationReader', () => ({
   getConversationReader: () => ({
-    getConversation: () => ({ workspacePath: null }),
+    getConversation: () => ({ workspacePath: null, messages: [] }),
   }),
 }));
 
@@ -77,8 +83,12 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { executeToolBatch } from './toolExecutor';
+import { createConversationRunMirror } from '../../../sidecar/src/conversationRunMirror';
+import { unwrapToolInvokeResult } from '../../../sidecar/src/toolInvokeResult';
+import { normalizeMessages } from '../llm/messageNormalizer';
 import { READ_ONLY_TOOL_ALLOWLIST } from '../permissions/readOnlyToolPolicy';
 import { setComputerUseActive } from './computerUseStatus';
+import { RuntimeContinuationFailure, RuntimeSuspended, type RuntimeToolJournal } from './runtimeContinuation';
 
 function makeToolCall(name: string, input: Record<string, unknown> = {}): ToolCall {
   return {
@@ -707,6 +717,177 @@ describe('executeToolBatch · hard run restrictions', () => {
   });
 });
 
+describe('executeToolBatch · a call without a progress step', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.emitHook.mockResolvedValue({ blocked: false });
+    mocks.snapshotToolOutputs.mockResolvedValue(undefined);
+  });
+
+  it.each([
+    ['its answer', 'The user did not approve the plan.', undefined, 'The user did not approve the plan.'],
+    ['its failure, with Error: written once', 'Error: no plan', true, 'Error: no plan'],
+    ['the reason it was thrown for', new Error('The plan is gone'), true, expect.stringMatching(/^Error: (?!Error: ).*The plan is gone/)],
+  ] as const)('gives the model %s next to a call that has one', async (_name, answer, isError, expected) => {
+    const plan = makeToolCall('report_plan', { steps: ['Delete the note'] });
+    const read = makeToolCall('read_file', { path: 'note.txt' });
+    const message: Message = { id: 'msg-1', role: 'assistant', content: '', timestamp: 0, loopId: 'loop-1', toolCalls: [{ ...plan, hidden: true }, { ...read }] };
+    const mirror = createConversationRunMirror('conv-1', { conversation: { id: 'conv-1', messages: [message] } as never });
+    mocks.updateToolCall.mockImplementation((...args: unknown[]) => mirror.applyChatDeltaWrite('updateToolCall', args));
+    mocks.appendToolCallContext.mockImplementation((...args: unknown[]) => mirror.applyChatDeltaWrite('appendToolCallContext', args));
+    // The router adds the call that has a step.
+    mocks.route.mockImplementation((event: { type: string; result: string }) => {
+      if (event.type === 'step-end') mirror.applyChatDeltaWrite('appendToolCallContext', ['conv-1', 'loop-1', { ...read, result: event.result }]);
+    });
+    const params = makeParams(plan, makeInvoker(async (name, _input, _confirm, _permission, context) => {
+      if (name === 'read_file') return 'NOTE';
+      if (answer instanceof Error) throw answer;
+      return isError ? unwrapToolInvokeResult({ result: answer, metadata: { resultIsError: true } }, context) : answer;
+    }));
+    params.collectedToolCalls = [plan, read];
+    params.toolCallToStepId.set(read.id, 'step-read');
+    await executeToolBatch(params);
+    const [turn] = normalizeMessages(mirror.reader.getConversation('conv-1')!.messages);
+    if (turn.kind !== 'assistant') throw new Error('The normalized turn is not the assistant message');
+    expect(turn.toolCalls.map(({ name, result }) => ({ name, result }))).toEqual([
+      { name: 'report_plan', result: expected }, { name: 'read_file', result: 'NOTE' },
+    ]);
+  });
+});
+
+describe('executeToolBatch · browser tool results', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.emitHook.mockResolvedValue({ blocked: false });
+    mocks.snapshotToolOutputs.mockResolvedValue(undefined);
+    mocks.snapshotResultImage.mockResolvedValue(undefined);
+  });
+
+  /**
+   * Runs one call the way a desktop run does: the shell's answer crosses the JSON boundary and is
+   * decoded by the sidecar's parser, then goes through the real EventRouter and conversation
+   * mirror; the model input is read the way the run reads it, from `toolCallsForContext`.
+   * `reported` is the result status the tool gave in the shell (MCP `isError`), absent for a
+   * result the tool reported nothing about.
+   */
+  async function runBrowserTool(name: string, returned: string | Error, reported?: boolean, blockedTools?: string[]) {
+    const toolCall = makeToolCall(name, { tabId: 1, action: 'back' });
+    const message: Message = { id: 'msg-1', role: 'assistant', content: '', timestamp: 0, loopId: 'loop-1', toolCalls: [{ ...toolCall }] };
+    const mirror = createConversationRunMirror('conv-1', { conversation: { id: 'conv-1', messages: [message] } as never });
+    mocks.updateToolCall.mockImplementation((...args: unknown[]) => mirror.applyChatDeltaWrite('updateToolCall', args));
+    const step: ExecutionStep = {
+      id: 'step-1', executionId: 'exec-1', toolCallId: toolCall.id, type: 'tool', label: name, status: 'running',
+      toolName: name, toolInput: toolCall.input, source: 'agent', detailBlocks: [],
+    };
+    const execution: TaskExecution = {
+      id: 'exec-1', conversationId: 'conv-1', loopId: 'loop-1', status: 'running', startTime: 0,
+      plannedSteps: [], planParsed: false, steps: [step],
+    };
+    const details: DetailBlock[] = [];
+    const router = new EventRouter({
+      executionStore: { getExecutionByLoopId: () => execution, setStepResult: vi.fn(), setStepError: vi.fn(),
+        addDetailBlock: (_executionId: string, _stepId: string, block: DetailBlock) => { details.push(block); } } as unknown as ExecutionPort,
+      appendToolCallContext: (loopId, context) => mirror.applyChatDeltaWrite('appendToolCallContext', ['conv-1', loopId, context]),
+    }, 'en-US');
+    const routed: Array<{ event: AgentEvent; done: Promise<void> }> = [];
+    const params = makeParams(toolCall, makeInvoker(async (_name, _input, _confirm, _permission, context) => {
+      // A call that broke off in the shell reaches the sidecar as an error, with no result to carry a status.
+      if (returned instanceof Error) throw returned;
+      const wire = JSON.parse(JSON.stringify(reported === undefined ? returned : { result: returned, metadata: { resultIsError: reported } }));
+      return unwrapToolInvokeResult(wire, context);
+    }), blockedTools);
+    params.eventRouter = { route: (event: AgentEvent) => { const done = router.route(event); routed.push({ event, done }); return done; } } as unknown as EventRouter;
+    params.toolCallToStepId.set(toolCall.id, 'step-1');
+    const result = await executeToolBatch(params);
+    await Promise.all(routed.map(entry => entry.done));
+    const messages = mirror.reader.getConversation('conv-1')!.messages;
+    const [turn] = normalizeMessages(messages);
+    if (turn.kind !== 'assistant') throw new Error('The normalized turn is not the assistant message');
+    return { observation: result.observations[0], recorded: messages[0].toolCalls![0], context: messages[0].toolCallsForContext,
+      modelCall: turn.toolCalls[0], step: routed.at(-1)?.event, details };
+  }
+
+  it.each(['abu-browser__navigate', 'abu-browser-bridge__navigate'])(
+    'marks an action %s reported as failed in the record, the model input and the step',
+    async (name) => {
+      const refusal = 'Error: The page changed before the action was sent. Nothing was done.';
+      const { observation, recorded, context, modelCall, step } = await runBrowserTool(name, refusal, true);
+      expect(observation).toMatchObject({ result: refusal, error: true });
+      expect(recorded).toMatchObject({ result: refusal, isError: true });
+      expect(context).toEqual([expect.objectContaining({ result: refusal, isError: true })]);
+      expect(modelCall).toMatchObject({ result: refusal, isError: true });
+      expect(step).toEqual({ type: 'step-error', loopId: 'loop-1', stepId: 'step-1', error: refusal, reportedFailure: true });
+    },
+  );
+
+  it('keeps page text that begins with Error: a successful read, in the step details too', async () => {
+    const { observation, recorded, modelCall, step, details } = await runBrowserTool('abu-browser__extract_text', 'Error: invalid field', false);
+    expect(observation).toMatchObject({ result: 'Error: invalid field', error: false });
+    // The record keeps the stated success, so a view without step records reads it too.
+    expect(recorded.isError).toBe(false);
+    expect(modelCall).toMatchObject({ result: 'Error: invalid field', isError: false });
+    expect(step).toMatchObject({ type: 'step-end', stepId: 'step-1' });
+    expect(details).toEqual([expect.objectContaining({ type: 'result', labelKey: 'result', content: 'Error: invalid field' })]);
+  });
+
+  it('marks a failure whose text carries no Error: form, as the MCP SDK reports a thrown handler', async () => {
+    const thrown = 'Locator must contain one of: ref, css, text, role, testId, xpath';
+    const { observation, recorded, modelCall, step, details } = await runBrowserTool('abu-browser__click', thrown, true);
+    expect(observation).toMatchObject({ result: thrown, error: true });
+    expect(recorded).toMatchObject({ result: thrown, isError: true });
+    expect(modelCall).toMatchObject({ result: `Error: ${thrown}`, isError: true });
+    expect(step).toEqual({ type: 'step-error', loopId: 'loop-1', stepId: 'step-1', error: thrown, reportedFailure: true });
+    expect(details).toEqual([expect.objectContaining({ type: 'error', labelKey: 'error' })]);
+  });
+
+  it('does not judge a browser result by its text', async () => {
+    const { observation, modelCall, step } = await runBrowserTool('abu-browser__extract_text', 'Error: invalid field');
+    expect(observation).toMatchObject({ error: false });
+    expect(modelCall.isError).toBe(false);
+    expect(step).toMatchObject({ type: 'step-end' });
+  });
+
+  it('keeps a browser action that succeeded marked as done', async () => {
+    const { observation, recorded, modelCall, step } = await runBrowserTool('abu-browser__navigate', 'Went back to https://page.test/one', false);
+    expect(observation).toMatchObject({ error: false });
+    expect(recorded.isError).toBe(false);
+    expect(modelCall.isError).toBe(false);
+    expect(step).toMatchObject({ type: 'step-end', stepId: 'step-1' });
+  });
+
+  it('keeps reading the text of other tools as their own result', async () => {
+    const { observation, step } = await runBrowserTool('search_files', 'Error: appears in the matched line');
+    expect(observation).toMatchObject({ error: false });
+    expect(step).toMatchObject({ type: 'step-end' });
+  });
+
+  it('marks a browser call whose connection broke as failed in the model input, with Error: written once', async () => {
+    const { observation, recorded, modelCall, step } = await runBrowserTool('abu-browser__click', new Error('MCP connection closed'));
+    expect(observation).toMatchObject({ result: 'Error: MCP connection closed', error: true });
+    expect(recorded).toMatchObject({ isError: true });
+    expect(step).toMatchObject({ type: 'step-error', reportedFailure: true });
+    expect(modelCall).toMatchObject({ result: 'Error: MCP connection closed', isError: true });
+  });
+
+  it('marks a browser call refused while a plan waits for approval as failed in the model input', async () => {
+    mocks.planGate.mockReturnValueOnce({ allow: false, reason: 'The plan is waiting for approval; this step did not run.' });
+    const { observation, recorded, modelCall, step } = await runBrowserTool('abu-browser__click', 'unused');
+    expect(observation).toMatchObject({ result: 'The plan is waiting for approval; this step did not run.', error: true });
+    expect(recorded).toMatchObject({ isError: true });
+    expect(step).toMatchObject({ type: 'step-error', reportedFailure: true });
+    expect(modelCall).toMatchObject({ result: 'Error: The plan is waiting for approval; this step did not run.', isError: true });
+  });
+
+  it('gives the model the refusal of a blocked tool that states no status as it always did', async () => {
+    const { observation, recorded, modelCall, step } = await runBrowserTool('run_command', 'unused', undefined, ['run_command']);
+    const refusal = 'Error: tool "run_command" is blocked for this agent run';
+    expect(observation).toMatchObject({ result: refusal, error: true });
+    expect(recorded).toMatchObject({ result: refusal, isError: true });
+    expect(step).toEqual({ type: 'step-error', loopId: 'loop-1', stepId: 'step-1', error: refusal });
+    expect(modelCall).toMatchObject({ result: `Error: ${refusal}`, isError: false });
+  });
+});
+
 describe('executeToolBatch · result image snapshots', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -845,6 +1026,23 @@ describe('executeToolBatch · scoped abort ownership', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.emitHook.mockResolvedValue({ blocked: false });
+  });
+
+  it('reports a scoped tool error after desktop cancellation', async () => {
+    const started = Promise.withResolvers<void>();
+    const underlying = Promise.withResolvers<string>();
+    const params = makeParams(makeToolCall('server__slow_tool'), makeInvoker(vi.fn(() => {
+      started.resolve();
+      return underlying.promise;
+    })));
+    params.toolContext.authorizationScopeId = 'scope';
+    const batch = executeToolBatch(params);
+    await started.promise;
+    params.abortController.abort();
+    underlying.reject(new Error('closed'));
+    await batch;
+    expect(mocks.emitHook).toHaveBeenCalledWith(expect.objectContaining({ type: 'postToolCall', error: true, result: 'Error: closed' }));
+    expect(mocks.updateToolCall.mock.calls.flat()).toContain('Error: closed');
   });
 
   it('keeps a scoped batch pending until an already-started underlying tool really settles', async () => {
@@ -1132,6 +1330,54 @@ describe('executeToolBatch · concurrency-aware scheduling (isConcurrencySafe)',
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('terminates the serial batch when control verification fails before a tool', async () => {
+    const calls: ToolCall[] = ['first', 'second'].map(id => ({ id, name: 'write_file', input: {} }));
+    const invoked: string[] = [];
+    const invoker: ToolInvoker = {
+      getAllTools: () => [],
+      async executeAnyTool(_name, _input, _confirm, _permission, context) { invoked.push(context!.toolCallId!); return 'complete'; },
+      toolResultToString: result => String(result),
+    };
+    let checks = 0;
+    const continuation: RuntimeToolJournal = { records: {}, save: async () => undefined,
+      async assertActive() { if (++checks === 1) throw new TypeError('Control connection unavailable'); } };
+    await expect(executeToolBatch({ ...makeParams(calls[0], invoker), collectedToolCalls: calls, continuation }))
+      .rejects.toBeInstanceOf(RuntimeContinuationFailure);
+    expect(checks).toBe(1);
+    expect(invoked).toEqual([]);
+  });
+
+  it.each([
+    ['mixed', false, false], ['mixed', true, false], ['command', false, false], ['command', true, false],
+    ['mixed', false, true], ['mixed', true, true], ['command', false, true], ['command', true, true],
+  ] as const)('preserves execution failure over suspension (%s, reverse=%s, journal=%s)', async (strategy, reverse, journal) => {
+    const calls: ToolCall[] = ['failure', 'suspension'].map(id => ({
+      id, name: strategy === 'command' ? 'run_command' : 'read_file', input: { command: 'pwd', id },
+    }));
+    if (reverse) calls.reverse();
+    if (strategy === 'mixed') calls.push({ id: 'later', name: 'write_file', input: {} });
+    const invoked: string[] = [];
+    const invoker: ToolInvoker = {
+      failureMode: 'terminate',
+      getAllTools: () => ['read_file', 'write_file'].map(name => ({
+        name, description: '', inputSchema: { type: 'object', properties: {} },
+        isConcurrencySafe: name === 'read_file', execute: async () => '',
+      })),
+      async executeAnyTool(_name, _input, _confirm, _permission, context) {
+        const id = context!.toolCallId!;
+        invoked.push(id);
+        if (id === 'failure') throw new Error('transport unavailable');
+        if (id === 'suspension') throw new RuntimeSuspended('approval');
+        return 'complete';
+      },
+      toolResultToString: result => String(result),
+    };
+    const continuation: RuntimeToolJournal = { records: {}, save: async () => undefined };
+    const params = { ...makeParams(calls[0], invoker), collectedToolCalls: calls, ...(journal ? { continuation } : {}) };
+    await expect(executeToolBatch(params)).rejects.toBeInstanceOf(RuntimeContinuationFailure);
+    expect(invoked.toSorted()).toEqual(['failure', 'suspension']);
   });
 
   it('runs consecutive concurrency-safe calls in parallel while isolating an unsafe call as a serial boundary', async () => {

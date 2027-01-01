@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"handoff.toDevice.complete","params":{"conversationId":"conversation-1","requestId":"00000000-0000-4000-8000-000000000302","packageVersion":8,"clientRequestId":"00000000-0000-4000-8000-000000000303"}}

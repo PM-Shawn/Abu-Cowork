@@ -7,6 +7,7 @@ vi.mock('./tauriFetch', () => ({
 
 // Mock Anthropic SDK — we control the stream behavior
 const mockCreate = vi.fn();
+const mockClientOptions = vi.fn();
 vi.mock('@anthropic-ai/sdk', () => {
   class MockAPIError extends Error {
     status: number;
@@ -18,6 +19,7 @@ vi.mock('@anthropic-ai/sdk', () => {
   return {
     default: class MockAnthropic {
       static APIError = MockAPIError;
+      constructor(options: unknown) { mockClientOptions(options); }
       messages = { create: mockCreate };
     },
     APIError: MockAPIError,
@@ -314,6 +316,15 @@ describe('ClaudeAdapter', () => {
           for (const block of m.content) expect(block.cache_control).toBeUndefined();
         }
       }
+    });
+
+    it.each(['plain', 'selected memories', 'extraction'])('keeps SDK retry defaults for %s', async kind => {
+      await chatAndCapture([{ role: 'user', content: kind === 'extraction' ? 'note.md: Topic' : 'question',
+        id: '1', timestamp: FIXED_TIMESTAMP }], kind === 'selected memories'
+        ? { volatileContextTail: 'Memory body', refreshVolatileContextTail: async () => undefined }
+        : {});
+      expect(mockClientOptions.mock.calls[0][0]).not.toHaveProperty('maxRetries');
+      expect(mockCreate.mock.calls[0][1]).not.toHaveProperty('maxRetries');
     });
 
     it('appends the volatile context tail AFTER the history breakpoint, uncached', async () => {

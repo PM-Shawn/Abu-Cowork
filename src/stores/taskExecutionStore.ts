@@ -55,7 +55,7 @@ interface TaskExecutionActions {
   /** Mark execution as error */
   errorExecution: (execId: string, error: string) => void;
   /** Cancel an execution */
-  cancelExecution: (execId: string) => void;
+  cancelExecution: (execId: string, reason?: 'stoppedForHandoff') => void;
 
   // --- Step Management ---
 
@@ -219,11 +219,11 @@ export const useTaskExecutionStore = create<TaskExecutionStore>()(
       });
     },
 
-    cancelExecution: (execId) => {
+    cancelExecution: (execId, reason) => {
       set((state) => {
         const exec = state.executions[execId];
         if (exec) {
-          exec.status = 'cancelled';
+          exec.status = reason ?? 'cancelled';
           exec.endTime = Date.now();
         }
         // Keep activeExecutionId so UI still shows cancelled steps

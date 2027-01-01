@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"result":{"serverId":"server-1","serverVersion":"0.63.0","protocolVersion":2,"minClientProtocol":2,"capabilities":["tasks","uploads","devices","inputs"],"serverTime":1796803200000,"dataEpoch":"epoch-1"}}

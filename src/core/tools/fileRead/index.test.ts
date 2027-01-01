@@ -3,6 +3,8 @@ import type { ToolDefinition, ToolExecutionContext } from '@/types';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { readFileTool } from '@/core/tools/definitions/fileTools';
 import { recordedFileVersion } from '@/core/tools/fileReadRecords';
+import { getI18n } from '@/i18n';
+import * as electronHost from '@/utils/electronHost';
 import { readFileImagesAreViews, readFileNeedsHostProcess, withDocumentReading } from './index';
 
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
@@ -38,6 +40,39 @@ describe('withDocumentReading dispatch', () => {
   const tool = withDocumentReading({
     name: 'read_file', description: 'x', inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'p' } } }, execute: upstream,
   } as ToolDefinition);
+
+  it('reads a document the cloud asked for through one checked reference, released after the read', async () => {
+    upstream.mockClear();
+    const answers: Record<string, unknown> = {
+      open: { session: 's1' }, observe: { reference: 'r1' }, exists: true, release: null,
+      stat: { size: 10, isFile: true, isDirectory: false, isSymlink: false, mtime: null },
+      read: { bytes: [1, 2, 3] },
+      processor: { code: 0, stdout: JSON.stringify(view), stderr: '' },
+    };
+    const call = vi.spyOn(electronHost, 'invokeElectronFileOperation')
+      .mockImplementation(async action => answers[action] as never);
+    try {
+      const result = await tool.execute({ path: '/d/scan.png', rotate: 90 }, { remoteDeviceRead: true });
+      expect(result).toContainEqual({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'ZOOM' } });
+      expect(call.mock.calls[0]).toEqual(['open', { targets: [expect.objectContaining({ path: '/d/scan.png', purpose: 'read', remoteDeviceRead: true })] }]);
+      expect(call).toHaveBeenCalledWith('processor', expect.objectContaining({ reference: 'r1', session: 's1' }));
+      expect(call.mock.calls.filter(([action]) => action === 'open')).toHaveLength(1);
+      expect(call.mock.calls.at(-1)).toEqual(['release', { session: 's1' }]);
+      expect(upstream).not.toHaveBeenCalled();
+    } finally {
+      call.mockRestore();
+    }
+  });
+
+  it.each(['/d/a.pdf', '/d/a.docx', '/d/a.xlsx', '/d/a.pptx'])('reads no byte of %s over 50 MB for the cloud', async path => {
+    upstream.mockClear();
+    const access = files();
+    vi.mocked(access.stat).mockResolvedValue({ size: 50 * 1024 * 1024 + 1, isFile: true, isDirectory: false } as never);
+    expect(await tool.execute({ path }, { files: access, remoteDeviceRead: true })).toBe(`Error: ${getI18n().cloudRun.deviceFileTooLarge}`);
+    expect(access.readFile).not.toHaveBeenCalled();
+    expect(access.runProcessor).not.toHaveBeenCalled();
+    expect(upstream).not.toHaveBeenCalled();
+  });
 
   it('leaves text files and plain picture reads to read_file\'s own code', async () => {
     upstream.mockClear();

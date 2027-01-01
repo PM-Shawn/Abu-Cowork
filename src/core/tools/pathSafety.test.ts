@@ -16,6 +16,7 @@ import {
   scopedAuthorizeWorkspace,
   getPermissionDirectory,
   isCatastrophicDeleteTarget,
+  isUNCPath,
 } from './pathSafety';
 import { setPlatformForTest } from '../../test/helpers';
 
@@ -23,6 +24,19 @@ vi.mock('../../utils/electronHost', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../utils/electronHost')>()),
   canonicalizeElectronPathForPolicy: vi.fn().mockResolvedValue(null),
 }));
+
+describe('isUNCPath', () => {
+  it.each([
+    ['//host/share/a.png', true],
+    ['\\\\host\\share\\a.png', true],
+    ['\\\\?\\UNC\\host\\share\\a.png', true],
+    ['//?/UNC/host/share/a.png', true],
+    ['file://host/share/a.png', false],
+    ['\\\\?\\C:\\work\\a.png', false],
+  ] as const)('classifies %s', (path, expected) => {
+    expect(isUNCPath(path)).toBe(expected);
+  });
+});
 
 describe('pathSafety', () => {
   beforeEach(() => {
@@ -1046,6 +1060,10 @@ describe('pathSafety', () => {
     }
 
     it('still allows writes to the memory directories the agent maintains', async () => {
+      const { projectKey } = await import('@/core/memdir/projectKey');
+      const project = `/Users/testuser/.abu/projects/${projectKey('/ws/合同')}`;
+      expect((await checkWritePath(`${project}/memory/notes.md`)).allowed).toBe(true);
+      expect((await checkWritePath(`${project}/.abu-project.json`)).allowed).toBe(false);
       expect((await checkWritePath('/Users/testuser/.abu/memory/user_name.md')).allowed).toBe(true);
       expect(
         (await checkWritePath('/Users/testuser/.abu/projects/-ws-app/memory/notes.md')).allowed,

@@ -123,6 +123,7 @@ function createSidecarRunRegistry({
       id: text(meta.rpcId),
       params: {
         runId: text(meta.runId),
+        conversationId: text(meta.conversationId),
         clientMessageId: text(meta.clientMessageId),
         payloadDigest: text(meta.payloadDigest),
       },
@@ -147,6 +148,7 @@ function createSidecarRunRegistry({
     if (message.method === 'agent.start' && runId) {
       upsertRun(runId, {
         state: 'pending',
+        conversationId: typeof params.conversationId === 'string' ? params.conversationId : undefined,
         clientMessageId: typeof params.clientMessageId === 'string' ? params.clientMessageId : undefined,
         payloadDigest: typeof params.payloadDigest === 'string' ? params.payloadDigest : undefined,
       });

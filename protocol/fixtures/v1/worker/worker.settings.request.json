@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":0,"method":"worker.settings","params":{"revision":7,"settings":{"language":"zh-CN","maxOutputTokens":8192,"contextWindowSize":128000}}}

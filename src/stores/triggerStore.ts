@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
+import type { AutomationHandover } from '@/types/schedule';
+import { generateId } from '@/lib/utils';
 import type {
   Trigger,
   TriggerRun,
@@ -17,10 +19,6 @@ import type {
 } from '../types/trigger';
 import { useIMChannelStore } from './imChannelStore';
 
-function generateId(): string {
-  return Date.now().toString(36) + Math.random().toString(36).substring(2, 8);
-}
-
 const MAX_RUNS_PER_TRIGGER = 20;
 
 // --- Store types ---
@@ -36,6 +34,10 @@ export interface EditorTemplateDefaults {
 
 interface TriggerState {
   triggers: Record<string, Trigger>;
+  cloudTriggers: Record<string, Trigger>;
+  desktopHistory: Record<string, Trigger>;
+  pendingAdoptions: Record<string, AutomationHandover<Trigger>>;
+  pendingReleases: Record<string, AutomationHandover<Trigger>>;
   // UI state (not persisted)
   selectedTriggerId: string | null;
   showEditor: boolean;
@@ -45,6 +47,13 @@ interface TriggerState {
 
 interface TriggerActions {
   // CRUD
+  upsert: (trigger: Trigger) => void;
+  beginAdoption: (handover: AutomationHandover<Trigger>) => void;
+  finishAdoption: (id: string) => void;
+  receiveCloudTrigger: (trigger: Trigger) => void;
+  beginRelease: (handover: AutomationHandover<Trigger>) => void;
+  finishRelease: (id: string) => void;
+  receiveDeviceTrigger: (trigger: Trigger) => void;
   createTrigger: (data: {
     name: string;
     description?: string;
@@ -76,6 +85,8 @@ interface TriggerActions {
   setTriggerStatus: (id: string, status: TriggerStatus) => void;
 
   // Run tracking
+  appendRun: (run: TriggerRun) => void;
+  updateRun: (id: string, patch: Partial<TriggerRun>) => void;
   startRun: (triggerId: string, conversationId: string, eventSummary?: string) => string;
   completeRun: (triggerId: string, runId: string) => void;
   errorRun: (triggerId: string, runId: string, error: string) => void;
@@ -99,12 +110,45 @@ export const useTriggerStore = create<TriggerStore>()(
   persist(
     immer((set, get) => ({
       triggers: {},
+      cloudTriggers: {},
+      desktopHistory: {},
+      pendingAdoptions: {},
+      pendingReleases: {},
       selectedTriggerId: null,
       showEditor: false,
       editingTriggerId: null,
       editorTemplateDefaults: null,
 
       // CRUD
+      upsert: (trigger) => {
+        set((state) => {
+          state.triggers[trigger.id] = trigger;
+        });
+      },
+
+      beginAdoption: (handover) => set((state) => { state.pendingAdoptions[handover.definition.id] = handover; }),
+      finishAdoption: (id) => set((state) => { delete state.pendingAdoptions[id]; }),
+      receiveCloudTrigger: (trigger) => set((state) => {
+        const desktop = state.triggers[trigger.id];
+        if (desktop) state.desktopHistory[trigger.id] = desktop;
+        delete state.triggers[trigger.id];
+        delete state.pendingAdoptions[trigger.id];
+        state.cloudTriggers[trigger.id] = trigger;
+      }),
+      beginRelease: (handover) => set((state) => { state.pendingReleases[handover.definition.id] = handover; }),
+      finishRelease: (id) => set((state) => { delete state.pendingReleases[id]; }),
+      receiveDeviceTrigger: (trigger) => set((state) => {
+        const history = state.desktopHistory[trigger.id];
+        state.triggers[trigger.id] = {
+          ...trigger,
+          runs: history?.runs ?? [],
+          totalRuns: history?.totalRuns ?? 0,
+          lastTriggeredAt: history?.lastTriggeredAt,
+        };
+        delete state.desktopHistory[trigger.id];
+        delete state.cloudTriggers[trigger.id];
+      }),
+
       createTrigger: (data) => {
         const id = generateId();
         const now = Date.now();
@@ -125,9 +169,7 @@ export const useTriggerStore = create<TriggerStore>()(
           runs: [],
           totalRuns: 0,
         };
-        set((state) => {
-          state.triggers[id] = trigger;
-        });
+        get().upsert(trigger);
         return id;
       },
 
@@ -169,25 +211,42 @@ export const useTriggerStore = create<TriggerStore>()(
       },
 
       // Run tracking
-      startRun: (triggerId, conversationId, eventSummary) => {
-        const runId = generateId();
+      appendRun: (run) => {
         set((state) => {
-          const trigger = state.triggers[triggerId];
+          const trigger = state.triggers[run.triggerId] ?? state.desktopHistory[run.triggerId];
           if (!trigger) return;
-          const run: TriggerRun = {
-            id: runId,
-            triggerId,
-            conversationId,
-            startedAt: Date.now(),
-            status: 'running',
-            eventSummary,
-          };
           trigger.runs.unshift(run);
           if (trigger.runs.length > MAX_RUNS_PER_TRIGGER) {
             trigger.runs = trigger.runs.slice(0, MAX_RUNS_PER_TRIGGER);
           }
           trigger.totalRuns += 1;
           trigger.lastTriggeredAt = run.startedAt;
+        });
+      },
+
+      updateRun: (id, patch) => {
+        set((state) => {
+          for (const trigger of [...Object.values(state.triggers), ...Object.values(state.desktopHistory)]) {
+            const run = trigger.runs.find((record) => record.id === id);
+            if (!run) continue;
+            Object.assign(run, patch);
+            if (patch.completedAt !== undefined && (patch.status === 'completed' || patch.status === 'error')) {
+              trigger.updatedAt = patch.completedAt;
+            }
+            return;
+          }
+        });
+      },
+
+      startRun: (triggerId, conversationId, eventSummary) => {
+        const runId = generateId();
+        get().appendRun({
+          id: runId,
+          triggerId,
+          conversationId,
+          startedAt: Date.now(),
+          status: 'running',
+          eventSummary,
         });
         return runId;
       },
@@ -220,25 +279,15 @@ export const useTriggerStore = create<TriggerStore>()(
       },
 
       addSkippedRun: (triggerId, status, eventSummary) => {
-        set((state) => {
-          const trigger = state.triggers[triggerId];
-          if (!trigger) return;
-          const now = Date.now();
-          const run: TriggerRun = {
-            id: generateId(),
-            triggerId,
-            conversationId: '',
-            startedAt: now,
-            completedAt: now,
-            status,
-            eventSummary,
-          };
-          trigger.runs.unshift(run);
-          if (trigger.runs.length > MAX_RUNS_PER_TRIGGER) {
-            trigger.runs = trigger.runs.slice(0, MAX_RUNS_PER_TRIGGER);
-          }
-          trigger.totalRuns += 1;
-          trigger.lastTriggeredAt = now;
+        const now = Date.now();
+        get().appendRun({
+          id: generateId(),
+          triggerId,
+          conversationId: '',
+          startedAt: now,
+          completedAt: now,
+          status,
+          eventSummary,
         });
       },
 
@@ -299,11 +348,20 @@ export const useTriggerStore = create<TriggerStore>()(
     })),
     {
       name: 'abu-triggers',
-      version: 4,
+      version: 5,
       partialize: (state) => ({
         triggers: state.triggers,
+        desktopHistory: state.desktopHistory,
+        pendingAdoptions: state.pendingAdoptions,
+        pendingReleases: state.pendingReleases,
       }),
       migrate: (persisted, version) => {
+        if (version < 5) {
+          const state = persisted as Partial<TriggerState>;
+          state.desktopHistory ??= {};
+          state.pendingAdoptions ??= {};
+          state.pendingReleases ??= {};
+        }
         // v1 → v2: TriggerRun gains outputStatus/outputError/outputSentAt; Trigger gains output
         // No data transformation needed — new fields are optional
         if (version < 2) {

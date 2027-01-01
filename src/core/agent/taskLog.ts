@@ -11,29 +11,9 @@ import { homeDir } from '@tauri-apps/api/path';
 import { ensureParentDir, joinPath } from '../../utils/pathUtils';
 import { skillLoader } from '../skill/loader';
 import { agentRegistry } from './registry';
+import { withTaskLogEntry, type TaskLogEntry } from './taskLogEntry';
 
-const MAX_LOG_ENTRIES = 500;
-
-export type TaskCategory =
-  | 'translation'
-  | 'coding'
-  | 'research'
-  | 'writing'
-  | 'data-processing'
-  | 'file-management'
-  | 'communication'
-  | 'other';
-
-export interface TaskLogEntry {
-  id: string;
-  summary: string;
-  category: TaskCategory;
-  toolsUsed: string[];
-  skillUsed: string | null;
-  agentUsed: string | null;
-  success: boolean;
-  timestamp: number;
-}
+export type { TaskCategory, TaskLogEntry } from './taskLogEntry';
 
 export interface TaskPattern {
   category: string;
@@ -68,15 +48,10 @@ export async function readTaskLog(): Promise<TaskLogEntry[]> {
  * Append a task log entry, keeping FIFO limit.
  */
 export async function appendTaskLog(entry: TaskLogEntry): Promise<void> {
-  const entries = await readTaskLog();
-  entries.push(entry);
-  // FIFO: keep latest MAX_LOG_ENTRIES
-  const trimmed = entries.length > MAX_LOG_ENTRIES
-    ? entries.slice(entries.length - MAX_LOG_ENTRIES)
-    : entries;
+  const entries = withTaskLogEntry(await readTaskLog(), entry);
   const path = await getLogPath();
   await ensureParentDir(path);
-  await writeTextFile(path, JSON.stringify(trimmed, null, 2));
+  await writeTextFile(path, JSON.stringify(entries, null, 2));
 }
 
 /**

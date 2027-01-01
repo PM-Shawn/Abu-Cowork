@@ -1,0 +1,35 @@
+# Direct packages of the cloud task image: every library Abu's office and PDF tools and bundled
+# skills use on the desktop (electron/runtime/python-requirements.in), and what cloud tasks use besides.
+# The image runs the Python 3.11 of Debian bookworm, so a version may differ from the desktop's.
+# Regenerate task-requirements.txt with:
+#   uv pip compile --python-version 3.11 --python-platform x86_64-manylinux_2_36 --only-binary=:all: \
+#     --generate-hashes --no-header --no-annotate server/image/task-requirements.in \
+#     -o server/image/task-requirements.txt
+cryptography==51.0.1
+defusedxml==0.7.1
+fpdf2==2.8.7
+imageio==2.37.4
+imageio-ffmpeg==0.6.0
+lxml==6.2.1
+markdown==3.11.4
+matplotlib==3.10.9
+numpy==2.4.6
+opencv-python==5.1.0.95
+openpyxl==3.1.5
+pandas==2.3.3
+pdf2image==1.17.1
+pdfplumber==0.11.11
+pillow==13.0.0
+playwright==1.61.0
+pypdf==7.3.1
+pypdfium2==5.15.2
+# pandas 2.3.3 needs the 2.9 line, as on the desktop
+python-dateutil==2.9.0.post0
+python-docx==1.2.0
+python-pptx==1.0.2
+pyyaml==6.0.4
+rapidocr-onnxruntime==1.4.4
+reportlab==5.1.3
+# lets pandas read old .xls files
+xlrd==2.0.2
+xlsxwriter==3.3.5

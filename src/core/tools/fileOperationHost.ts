@@ -1,6 +1,32 @@
 import { invokeElectronFileOperation, type ElectronPathNameComparison } from '@/utils/electronHost';
+import type { ToolExecutionContext } from '@/types';
 import type { FsStat } from '@/core/tools/fsBridge';
-import { FileOperationDenied, type FileOperationTarget, type FileOpenDocumentReport } from '@/core/tools/fileOperation';
+import { FileOperationDenied, type FileOperationTarget, type FileOpenDocumentReport, type ToolFileAccess } from '@/core/tools/fileOperation';
+
+export type ReadFileAccess = Pick<ToolFileAccess, 'readFile' | 'readTextFile' | 'exists' | 'stat' | 'processImage' | 'runProcessor'>;
+
+/** The context of one file read: `files` holds only what a read needs. */
+export type ReadFileContext = Omit<ToolExecutionContext, 'files'> & { files?: ReadFileAccess };
+
+/** The largest file the cloud may ask this computer to read. */
+export const DEVICE_READ_MAX_BYTES = 50 * 1024 * 1024;
+
+/** Personal-mode device reads also retain one native reference through extraction. */
+export async function withDeviceReadAccess<T>(path: string, signal: AbortSignal | undefined, read: (access: ReadFileAccess) => Promise<T>): Promise<T> {
+  signal?.throwIfAborted();
+  const target = { path, inputPath: path, purpose: 'read', followFinalSymlink: true, remoteDeviceRead: true } as const;
+  const host = new FileOperationHost([target]);
+  try {
+    const { reference } = await host.observe(target);
+    const ref = () => { signal?.throwIfAborted(); return reference; };
+    return await read({
+      exists: () => host.exists(ref()), stat: () => host.stat(ref()),
+      readFile: () => host.read(ref()), readTextFile: async () => new TextDecoder().decode(await host.read(ref())),
+      processImage: (_path, _output, op, params) => host.processImage(ref(), null, op, params),
+      runProcessor: (_path, program, args) => host.runProcessor(ref(), program, args),
+    });
+  } finally { await host.release(); }
+}
 
 export interface ObservedFileTarget {
   reference: string;

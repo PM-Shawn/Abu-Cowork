@@ -120,6 +120,31 @@ export function sanitizeWidgetTitle(title: string | undefined): string {
   return sanitized || 'widget';
 }
 
+/** What is wrong with a widget a model wrote, in words it can correct it by. */
+export function showWidgetInputError(input: Record<string, unknown>): string | undefined {
+  const t = getI18n().toolResult.widget;
+  const { title, widget_code: widgetCode, loading_messages: loadingMessages } = input;
+  if (typeof title !== 'string' || title.trim() === '') return t.errTitleEmpty;
+  if (!Array.isArray(loadingMessages) || loadingMessages.length < 1 || loadingMessages.length > 4) {
+    return format(t.errLoadingMessagesLength, {
+      received: Array.isArray(loadingMessages) ? String(loadingMessages.length) : typeof loadingMessages,
+    });
+  }
+  const badEntry = loadingMessages.findIndex(m => typeof m !== 'string' || m.trim() === '');
+  if (badEntry >= 0) return format(t.errLoadingMessageEntry, { idx: String(badEntry) });
+  const violation = validateWidgetCode(widgetCode as string);
+  if (!violation) return undefined;
+  const messageByViolation: Record<WidgetCodeViolation, string> = {
+    'empty': t.errWidgetCodeEmpty,
+    'too-large': t.errWidgetCodeTooLarge,
+    'document': t.errFullDocument,
+    'storage': t.errStorageApi,
+    'position-fixed': t.errPositionFixed,
+    'form': t.errFormElement,
+  };
+  return messageByViolation[violation];
+}
+
 export const showWidgetTool: ToolDefinition = {
   name: TOOL_NAMES.SHOW_WIDGET,
   description:
@@ -146,45 +171,13 @@ export const showWidgetTool: ToolDefinition = {
     required: ['title', 'widget_code', 'loading_messages'],
   },
   execute: async (input) => {
-    const t = getI18n().toolResult.widget;
-    const title = input.title as string;
-    const widgetCode = input.widget_code as string;
-    const loadingMessages = input.loading_messages as unknown[];
-
-    if (typeof title !== 'string' || title.trim() === '') {
-      throw new Error(t.errTitleEmpty);
-    }
-    if (!Array.isArray(loadingMessages) || loadingMessages.length < 1 || loadingMessages.length > 4) {
-      throw new Error(
-        format(t.errLoadingMessagesLength, {
-          received: Array.isArray(loadingMessages) ? String(loadingMessages.length) : typeof loadingMessages,
-        }),
-      );
-    }
-    for (let i = 0; i < loadingMessages.length; i++) {
-      const m = loadingMessages[i];
-      if (typeof m !== 'string' || m.trim() === '') {
-        throw new Error(format(t.errLoadingMessageEntry, { idx: String(i) }));
-      }
-    }
-
-    const violation = validateWidgetCode(widgetCode);
-    if (violation) {
-      const messageByViolation: Record<WidgetCodeViolation, string> = {
-        'empty': t.errWidgetCodeEmpty,
-        'too-large': t.errWidgetCodeTooLarge,
-        'document': t.errFullDocument,
-        'storage': t.errStorageApi,
-        'position-fixed': t.errPositionFixed,
-        'form': t.errFormElement,
-      };
-      throw new Error(messageByViolation[violation]);
-    }
+    const inputError = showWidgetInputError(input);
+    if (inputError) throw new Error(inputError);
 
     // Short confirmation only — widget_code is NOT echoed back into the
     // transcript. The chat UI reads it straight off this tool call's input;
     // the leading marker is its positive success signal (see its docstring).
-    return SHOW_WIDGET_OK_MARKER + format(t.rendered, { title });
+    return SHOW_WIDGET_OK_MARKER + format(getI18n().toolResult.widget.rendered, { title: input.title as string });
   },
   // Renders inline, mutates nothing on disk — same read-only classification
   // as ask_user_question / report_plan (also parallel-safe, no shared state).

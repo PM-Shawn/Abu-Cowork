@@ -9,7 +9,7 @@ import {
 
 export const AGENT_RUN_TERMINAL_VERSION = 1 as const;
 
-export type AgentRunTerminalState = 'completed' | 'failed' | 'interrupted';
+export type AgentRunTerminalState = 'completed' | 'failed' | 'interrupted' | 'suspended' | 'stoppedForHandoff';
 
 export interface AgentRunTerminalFailure {
   errorType: string;
@@ -34,7 +34,7 @@ export interface AgentRunTerminal {
   failure?: AgentRunTerminalFailure;
 }
 
-const AGENT_LOOP_EXIT_REASONS = new Set<AgentLoopExitReason>([
+export const AGENT_LOOP_EXIT_REASONS: ReadonlySet<AgentLoopExitReason> = new Set<AgentLoopExitReason>([
   'completed',
   'aborted',
   'error',
@@ -42,6 +42,8 @@ const AGENT_LOOP_EXIT_REASONS = new Set<AgentLoopExitReason>([
   'no_progress',
   'awaiting_user',
   'enqueued',
+  'suspended',
+  'stoppedForHandoff',
 ]);
 const AGENT_RUN_TERMINAL_KEYS = new Set(['version', 'runId', 'state', 'result', 'failure']);
 const AGENT_LOOP_RESULT_KEYS = new Set(['reason', 'error', 'stopReason', 'messageTaken', 'upstream']);
@@ -52,8 +54,15 @@ function hasOnlyKeys(value: Record<string, unknown>, allowed: ReadonlySet<string
 }
 
 export function terminalStateForAgentLoopResult(result: AgentLoopResult): AgentRunTerminalState {
+  if (result.reason === 'suspended' || result.reason === 'stoppedForHandoff') return result.reason;
   if (result.reason === 'error') return 'failed';
   if (result.reason === 'aborted') return 'interrupted';
+  return 'completed';
+}
+
+export function settledRunTraceStage(result: AgentLoopResult): string {
+  if (result.reason === 'stoppedForHandoff') return 'stopped_for_handoff';
+  if (result.reason === 'suspended') return 'suspended';
   return 'completed';
 }
 
@@ -110,7 +119,6 @@ export function isAgentRunTerminal(value: unknown): value is AgentRunTerminal {
   if (!hasOnlyKeys(candidate, AGENT_RUN_TERMINAL_KEYS)) return false;
   if (candidate.version !== AGENT_RUN_TERMINAL_VERSION) return false;
   if (typeof candidate.runId !== 'string' || candidate.runId.length === 0) return false;
-  if (candidate.state !== 'completed' && candidate.state !== 'failed' && candidate.state !== 'interrupted') return false;
   if (typeof candidate.result !== 'object' || candidate.result === null) return false;
 
   const result = candidate.result as Record<string, unknown>;

@@ -4,6 +4,7 @@ import { useChatStore } from '@/stores/chatStore';
 import { setLanguage } from '@/i18n';
 import { cleanTitle, MAX_TITLE_ATTEMPTS, requestConversationTitle, resetTitleGenForTests, titleContextOf, TITLE_TIMEOUT_MS } from './titleGen';
 import { LLMError } from '../llm/adapter';
+import * as model from '../llm/llmCall';
 import type { Message } from '@/types';
 
 const llmCallMock = vi.fn();
@@ -233,11 +234,11 @@ describe('model-written conversation titles', () => {
       const id = useChatStore.getState().createConversation();
       const message = user('hello there');
       useChatStore.getState().addMessage(id, message);
-      await expect(requestConversationTitle(id, message, 'hello there')).rejects.toThrow('text is not a function');
+      await expect(requestConversationTitle(id, message, 'hello there', useChatStore.getState, model)).rejects.toThrow('text is not a function');
       expect(title(id)).toBe('hello there');
       // The failed call is not left in flight: the next request goes out.
       llmCallMock.mockResolvedValueOnce({ text: 'Greeting', toolCalls: [] });
-      await expect(requestConversationTitle(id, message, 'hello there')).resolves.toBe('done');
+      await expect(requestConversationTitle(id, message, 'hello there', useChatStore.getState, model)).resolves.toBe('done');
       expect(title(id)).toBe('Greeting');
     });
 
@@ -248,7 +249,7 @@ describe('model-written conversation titles', () => {
       useChatStore.getState().addMessage(id, message);
       const rename = vi.spyOn(useChatStore.getState(), 'renameConversation').mockImplementation(() => { throw new Error('rename failed'); });
       try {
-        await expect(requestConversationTitle(id, message, 'hello there')).rejects.toThrow('rename failed');
+        await expect(requestConversationTitle(id, message, 'hello there', useChatStore.getState, model)).rejects.toThrow('rename failed');
       } finally {
         rename.mockRestore();
       }
@@ -540,4 +541,36 @@ describe('titleContextOf', () => {
   it('limits very long text', () => {
     expect(titleContextOf(user('a'.repeat(5000))).text).toHaveLength(600);
   });
+});
+
+it('writes both titles when a second reply ends during the first title import', async () => {
+  vi.resetModules();
+  const { useChatStore: chat } = await import('@/stores/chatStore');
+  const start = (topic: string) => {
+    const id = chat.getState().createConversation();
+    chat.getState().addMessage(id, user(topic));
+    chat.getState().setConversationStatus(id, 'running');
+    return id;
+  };
+  const first = start('first topic');
+  const second = start('second topic');
+  llmCallMock.mockImplementation(async ({ conversationId }) => ({
+    text: conversationId === first ? 'First title' : 'Second title', toolCalls: [],
+  }));
+
+  // Finish the second reply while the first import is waiting for the real title model.
+  vi.doMock(import('./titleModel'), async (load) => {
+    chat.getState().setConversationStatus(second, 'completed');
+    return load();
+  });
+  try {
+    chat.getState().setConversationStatus(first, 'completed');
+    await vi.dynamicImportSettled();
+    await flush();
+    expect(chat.getState().conversations[first].title).toBe('First title');
+    expect(chat.getState().conversations[second].title).toBe('Second title');
+    expect(llmCallMock).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.doUnmock('./titleModel');
+  }
 });

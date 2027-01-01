@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"event","params":{"seq":16,"type":"device.remoteControlChanged","payload":{"deviceId":"device-1","remoteControl":"offline"}}}

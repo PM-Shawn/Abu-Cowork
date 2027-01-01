@@ -72,6 +72,8 @@ export interface ChatOptions {
    * re-billed. Never persisted to conversation history.
    */
   volatileContextTail?: string;
+  /** Revalidate selected memories when the adapter resends a request internally. */
+  refreshVolatileContextTail?: () => Promise<string | undefined>;
   tools?: ToolDefinition[];
   maxTokens?: number;
   /**

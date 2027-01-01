@@ -22,7 +22,9 @@ import { rootManifestCount } from './rootManifest';
 
 const MAX_SINGLE_FILE = 10 * 1024 * 1024;   // 10 MB per file
 const MAX_TARBALL_SIZE = 50 * 1024 * 1024;   // 50 MB total download
-const DEFAULT_REGISTRY = 'https://registry.npmjs.org';
+/** All files of an archive together; a small download can unpack to gigabytes. */
+export const MAX_UNPACKED_SIZE = 512 * 1024 * 1024;
+const DEFAULT_REGISTRY ='https://registry.npmjs.org';
 
 // ── Types ──────────────────────────────────────────────────────────
 
@@ -278,7 +280,15 @@ export async function downloadTarball(url: string): Promise<Uint8Array> {
   return new Uint8Array(buffer);
 }
 
+export function unpackedTooLarge(): NpmInstallError {
+  return new NpmInstallError('TARBALL_TOO_LARGE', `Unpacked archive exceeds ${MAX_UNPACKED_SIZE / 1024 / 1024}MB limit`);
+}
+
 export function extractTarball(tgzBytes: Uint8Array): TarEntry[] {
+  // A gzip file ends with its unpacked size, and `gunzipSync` writes no more than that.
+  if (tgzBytes.length >= 4 && new DataView(tgzBytes.buffer, tgzBytes.byteOffset + tgzBytes.length - 4, 4).getUint32(0, true) > MAX_UNPACKED_SIZE) {
+    throw unpackedTooLarge();
+  }
   let tarBytes: Uint8Array;
   try {
     tarBytes = gunzipSync(tgzBytes);

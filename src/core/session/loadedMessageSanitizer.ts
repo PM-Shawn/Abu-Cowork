@@ -37,7 +37,21 @@ export const ACTIVE_RUN_STATES: ReadonlySet<Message['runState']> = new Set<Messa
   'running',
   'recovering',
 ]);
+/**
+ * The states of a run a move between this computer and the cloud carries on: an active one, one that
+ * waits for the user or a computer, and one that stopped at a step for the move itself.
+ */
+export const UNFINISHED_RUN_STATES: ReadonlySet<Message['runState']> = new Set<Message['runState']>([
+  ...ACTIVE_RUN_STATES,
+  'suspended',
+  'stoppedForHandoff',
+]);
+/** The user row that carries the state of the conversation's latest run. */
+export function latestRunRow(messages: readonly Message[]): Message | undefined {
+  return messages.slice().reverse().find((message) => message.role === 'user' && message.runState !== undefined);
+}
 export const TERMINAL_RUN_STATES: ReadonlySet<Message['runState']> = new Set<Message['runState']>([
+  'stoppedForHandoff',
   'completed',
   'failed',
   'connection-failed',
@@ -70,8 +84,12 @@ export function sanitizeRunErrorKind(value: unknown): Message['runErrorKind'] {
  * the notice the row shows, so a value from disk is kept only when it is one
  * of these.
  */
+const RUN_INTERRUPT_CAUSES = new Set<NonNullable<Message['runInterruptCause']>>(['app_exit', 'backupRestored', 'connectionLost']);
+
 export function sanitizeRunInterruptCause(value: unknown): Message['runInterruptCause'] {
-  return value === 'app_exit' ? 'app_exit' : undefined;
+  return RUN_INTERRUPT_CAUSES.has(value as NonNullable<Message['runInterruptCause']>)
+    ? value as Message['runInterruptCause']
+    : undefined;
 }
 
 export function recoverInterruptedUserRun(

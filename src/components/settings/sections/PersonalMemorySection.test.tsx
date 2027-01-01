@@ -5,8 +5,9 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import type { MemoryHeader, MemorySource, MemoryType } from '@/core/memdir/types';
-import { initLanguage } from '@/i18n';
+import { getI18n, initLanguage } from '@/i18n';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { useToastStore } from '@/stores/toastStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import PersonalMemorySection from './PersonalMemorySection';
 
@@ -14,7 +15,7 @@ import PersonalMemorySection from './PersonalMemorySection';
 // editing change it, so the list the page reads again is the list a real disk would give.
 // Nothing here touches a real memory folder.
 const disk = vi.hoisted(() => ({
-  folders: new Map<string | null, { filename: string }[]>(),
+  folders: new Map<string | null, { filename: string; digest?: string }[]>(),
   bodies: new Map<string, string>(),
   // Set to hold the next read of the list until the test lets it through.
   gate: null as Promise<void> | null,
@@ -30,10 +31,11 @@ vi.mock('@/core/memdir/scan', () => ({
   }),
 }));
 vi.mock('@/core/memdir/write', () => ({
+  confirmMemory: vi.fn(async (filename: string) => ({ filename, identity: 'original', digest: 'initial' })),
   deleteMemory: vi.fn(async (filename: string, workspacePath: string | null) => {
     disk.folders.set(workspacePath, (disk.folders.get(workspacePath) ?? []).filter((file) => file.filename !== filename));
   }),
-  setMemoryPrivate: vi.fn(async () => undefined),
+  setMemoryPrivate: vi.fn(async (filename: string) => filename),
   setMemoryDescription: vi.fn(async () => undefined),
 }));
 // The real age text, with each call written down. A memory row asks for its age once every time
@@ -50,7 +52,7 @@ vi.mock('@/core/memdir/age', async (importOriginal) => {
   };
 });
 import { readMemoryFile, scanMemoryFiles } from '@/core/memdir/scan';
-import { deleteMemory, setMemoryDescription, setMemoryPrivate } from '@/core/memdir/write';
+import { confirmMemory, deleteMemory, setMemoryDescription, setMemoryPrivate } from '@/core/memdir/write';
 
 const NOW = new Date(2026, 9, 2, 12, 0, 0).getTime();
 const DAY = 86_400_000;
@@ -122,6 +124,7 @@ describe('PersonalMemorySection', () => {
     fillDisk();
     vi.mocked(scanMemoryFiles).mockClear();
     vi.mocked(readMemoryFile).mockClear();
+    vi.mocked(confirmMemory).mockClear();
     vi.mocked(deleteMemory).mockClear();
     vi.mocked(setMemoryPrivate).mockClear();
     vi.mocked(setMemoryDescription).mockClear();
@@ -130,6 +133,7 @@ describe('PersonalMemorySection', () => {
     useSettingsStore.setState({ hasRunSensitiveAudit_v015: true, shouldRunMemoryAudit: false });
   });
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     useSettingsStore.setState({
       hasRunSensitiveAudit_v015: originals.hasRunSensitiveAudit_v015,
@@ -148,7 +152,7 @@ describe('PersonalMemorySection', () => {
 
     it('groups memories by where they live, global first, newest first inside a group', async () => {
       await showList();
-      expect(vi.mocked(scanMemoryFiles).mock.calls).toEqual([[null], [ALPHA]]);
+      expect(vi.mocked(scanMemoryFiles).mock.calls.map(call => call.slice(0, 2))).toEqual([[null, false], [ALPHA, true]]);
       expect(group(/全局记忆/)).toHaveTextContent('全局记忆(3)');
       expect(group(/alpha/)).toHaveTextContent('alpha(2)');
       expect(shownTitles()).toEqual(TITLES);
@@ -183,12 +187,33 @@ describe('PersonalMemorySection', () => {
       expect(shownTitles()).toEqual(TITLES);
     });
 
-    it('skips a workspace whose memories cannot be read', async () => {
+    it('reports a failed workspace scan and keeps the other groups', async () => {
+      const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
       useWorkspaceStore.setState({ recentPaths: ['/work/locked', ALPHA] });
       vi.mocked(scanMemoryFiles).mockImplementationOnce(async () => [...(disk.folders.get(null) ?? [])] as MemoryHeader[]);
       vi.mocked(scanMemoryFiles).mockImplementationOnce(async () => { throw new Error('unreadable'); });
       await showList();
       expect(shownTitles()).toEqual(TITLES);
+      expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: getI18n().toolResult.recall.memoryReadFailed });
+    });
+
+    it('reports a failed global scan and keeps project memories', async () => {
+      const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
+      vi.mocked(scanMemoryFiles).mockRejectedValueOnce(new Error('/private/path'));
+      show();
+      await settled();
+      expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: getI18n().toolResult.recall.memoryReadFailed });
+      expect(shownTitles()).toEqual(['Passport', 'Tech stack']);
+    });
+
+    it('does not report an empty folder when no scan succeeds', async () => {
+      const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
+      vi.mocked(scanMemoryFiles).mockRejectedValueOnce(new Error('global')).mockRejectedValueOnce(new Error('project'));
+      show();
+      await settled();
+      expect(screen.queryByText('项目记忆 · 暂无')).toBeNull();
+      expect(screen.getByText(getI18n().toolResult.recall.memoryReadFailed)).toBeInTheDocument();
+      expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: getI18n().toolResult.recall.memoryReadFailed });
     });
 
     it('shows one loading sign while the list is being read, and nothing else', async () => {
@@ -265,7 +290,7 @@ describe('PersonalMemorySection', () => {
       await user.click(privateSwitch);
       await settled();
       expect(vi.mocked(setMemoryPrivate).mock.calls).toEqual([[stack.filename, true, ALPHA]]);
-      expect(vi.mocked(scanMemoryFiles).mock.calls).toEqual([[null], [ALPHA]]);
+      expect(vi.mocked(scanMemoryFiles).mock.calls.map(call => call.slice(0, 2))).toEqual([[null, false], [ALPHA, true]]);
       // Its description names a topic only, so nothing more is asked.
       expect(screen.queryByText('当前描述可能含敏感内容')).toBeNull();
     });
@@ -279,6 +304,48 @@ describe('PersonalMemorySection', () => {
       await user.click(privateSwitch);
       await settled();
       expect(vi.mocked(setMemoryPrivate).mock.calls).toEqual([[wiki.filename, false, null]]);
+    });
+
+    it('reports an unreadable body without showing the path', async () => {
+      const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
+      vi.mocked(readMemoryFile).mockRejectedValueOnce(new Error('/work/alpha Passport 12345678'));
+      await showList();
+      fireEvent.click(screen.getByText('Passport'));
+      await settled();
+      expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: expect.any(String) });
+      expect(JSON.stringify(notify.mock.calls)).not.toMatch(/work|Passport|12345678/);
+    });
+
+    it.each(['delete', 'private', 'description'])('notifies once and reloads after a failed %s change', async operation => {
+      disk.bodies.set(passport.filePath, 'Documents');
+      const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
+      const error = new Error('/work/alpha Passport 12345678');
+      await showList();
+      fireEvent.click(screen.getByText('Passport'));
+      await settled();
+      if (operation === 'description') {
+        fireEvent.click(screen.getByRole('switch'));
+        await settled();
+        fireEvent.change(screen.getByRole('textbox'), { target: { value: 'My draft' } });
+      }
+      disk.folders.set(null, []);
+      if (operation === 'delete') {
+        vi.mocked(deleteMemory).mockRejectedValueOnce(error);
+        fireEvent.click(deleteButton());
+        await answer('删除记忆', '删除');
+      } else if (operation === 'private') {
+        vi.mocked(setMemoryPrivate).mockRejectedValueOnce(error);
+        fireEvent.click(screen.getByRole('switch'));
+      } else {
+        vi.mocked(setMemoryDescription).mockRejectedValueOnce(error);
+        fireEvent.click(toolbar('保存'));
+      }
+      await settled();
+      expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: expect.any(String) });
+      expect(JSON.stringify(notify.mock.calls)).not.toMatch(/work|Passport|12345678/);
+      expect(screen.queryByText('Coffee order')).toBeNull();
+      if (operation === 'description') expect(screen.getByRole('textbox')).toHaveValue('My draft');
+      notify.mockRestore();
     });
 
     it('offers a topic-only description when a memory made private has a telling one, and saves the edited text', async () => {
@@ -334,7 +401,9 @@ describe('PersonalMemorySection', () => {
       await user.click(deleteButton());
       await answer('删除记忆', '删除');
       await waitFor(() => expect(screen.queryByText('Tech stack')).toBeNull());
-      expect(vi.mocked(deleteMemory).mock.calls).toEqual([[stack.filename, ALPHA]]);
+      expect(deleteMemory).toHaveBeenCalledExactlyOnceWith(stack.filename, ALPHA, false, {
+        filename: stack.filename, identity: 'original', digest: 'initial',
+      });
       expect(screen.getByText('4 条记忆')).toBeInTheDocument();
     });
   });
@@ -412,6 +481,7 @@ describe('PersonalMemorySection', () => {
     });
 
     it('goes on to the next memory when one cannot be deleted', async () => {
+      const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
       const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
       vi.mocked(deleteMemory).mockImplementationOnce(async () => { throw new Error('busy'); });
       const user = await tidy();
@@ -420,6 +490,9 @@ describe('PersonalMemorySection', () => {
       await answer('批量删除记忆', '删除');
       await waitFor(() => expect(screen.getByText('4 条记忆')).toBeInTheDocument());
       expect(deletedFiles()).toEqual([`global:${tone.filename}`, `global:${wiki.filename}`]);
+      expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: expect.stringContaining('1') });
+      expect(JSON.stringify(notify.mock.calls)).not.toMatch(/busy|tone|wiki/);
+      notify.mockRestore();
       logged.mockRestore();
     });
   });
@@ -435,6 +508,78 @@ describe('PersonalMemorySection', () => {
     const typeTag = (label: string) => screen.getAllByText(label)[0];
 
     describe('deleting', () => {
+      it('reports a changed file when its digest differs from the displayed memory', async () => {
+        disk.folders.set(ALPHA, [{ ...stack, digest: 'original' }]);
+        const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
+        const user = userEvent.setup();
+        await showList();
+        await user.click(screen.getByText(stack.name));
+        await user.click(deleteButton());
+        await answer('删除记忆', '删除');
+        await settled();
+        expect(deleteMemory).not.toHaveBeenCalled();
+        expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: getI18n().memory.deleteFailed });
+      });
+
+      it('refreshes without asking or showing an error after the file disappears', async () => {
+        const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
+        const user = userEvent.setup();
+        await showList();
+        await user.click(screen.getByText(stack.name));
+        disk.folders.set(ALPHA, [passport]);
+        vi.mocked(confirmMemory).mockResolvedValueOnce(undefined);
+        await user.click(deleteButton());
+        await settled();
+        expect(screen.queryByRole('alertdialog')).toBeNull();
+        expect(deleteMemory).not.toHaveBeenCalled();
+        expect(notify).not.toHaveBeenCalled();
+        expect(screen.queryByText(stack.name)).toBeNull();
+      });
+
+      it.each(['single', 'bulk'])('uses the file identity and digest captured before the %s question', async mode => {
+        const user = userEvent.setup();
+        const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
+        const bulk = mode === 'bulk';
+        await showList();
+        if (bulk) await user.click(toolbar('批量整理'));
+        await user.click(screen.getByText(stack.name));
+        await user.click(bulk ? toolbar('删除选中') : deleteButton());
+        const asked = await question(bulk ? '批量删除记忆' : '删除记忆');
+        expect(confirmMemory).toHaveBeenCalledExactlyOnceWith(stack.filename, ALPHA);
+        disk.bodies.set(stack.filePath, 'Replacement content');
+        vi.mocked(deleteMemory).mockRejectedValueOnce(new Error('File changed'));
+        fireEvent.click(within(asked).getByRole('button', { name: '删除' }));
+        await settled();
+        expect(deleteMemory).toHaveBeenCalledExactlyOnceWith(stack.filename, ALPHA, false, {
+          filename: stack.filename, identity: 'original', digest: 'initial',
+        });
+        expect(confirmMemory).toHaveBeenCalledTimes(1);
+        expect(notify).toHaveBeenCalledExactlyOnceWith({
+          type: 'error', title: bulk ? expect.stringContaining('1') : getI18n().memory.deleteFailed,
+        });
+        expect(screen.getByText(stack.name)).toBeInTheDocument();
+        expect(screen.queryByText('React and Vite.')).toBeNull();
+      });
+
+      it('asks only about the selected files whose identity could be read', async () => {
+        const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
+        vi.mocked(confirmMemory).mockRejectedValueOnce(new Error('/secret/path'));
+        const user = userEvent.setup();
+        await showList();
+        await user.click(toolbar('批量整理'));
+        await user.click(toolbar('勾选所有陈旧记忆'));
+        await user.click(toolbar('删除选中'));
+        const asked = await question('批量删除记忆');
+        expect(asked).toHaveTextContent('将永久删除 1 条记忆');
+        fireEvent.click(within(asked).getByRole('button', { name: '删除' }));
+        await settled();
+        expect(deleteMemory).toHaveBeenCalledExactlyOnceWith(wiki.filename, null, false, {
+          filename: wiki.filename, identity: 'original', digest: 'initial',
+        });
+        expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: expect.stringContaining('1') });
+        expect(screen.getByText(tone.name)).toBeInTheDocument();
+      });
+
       it('names the memory in the question', async () => {
         const user = userEvent.setup();
         await showList();

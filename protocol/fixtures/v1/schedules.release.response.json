@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"result":{"schedule":{"id":"schedule-1","name":"Weekly report","prompt":"Prepare the weekly report.","schedule":{"frequency":"weekly","time":{"hour":9,"minute":0},"dayOfWeek":1},"status":"active","location":"device","timezone":"Asia/Shanghai","createdAt":1796605200000,"updatedAt":1796605200000,"runs":[],"totalRuns":0}}}

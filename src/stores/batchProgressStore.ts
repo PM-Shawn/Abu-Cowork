@@ -14,6 +14,7 @@ import type {
   ToolResultContent,
 } from '@/types';
 import { makeBatchKey } from '@/types';
+import { createBatchTerminalSummary } from '@/core/agent/batchTerminalSummary';
 
 export type BatchTaskStatus = 'queued' | 'running' | BatchTaskTerminalStatus;
 export type BatchTaskStepStatus = 'running' | 'completed' | 'error' | 'cancelled';
@@ -370,27 +371,8 @@ function allTasksTerminal(entry: BatchEntry): boolean {
 }
 
 export function buildBatchTerminalSummary(entry: BatchEntry): BatchTerminalSummary | undefined {
-  const counts: Record<BatchTaskTerminalStatus, number> = {
-    succeeded: 0,
-    failed: 0,
-    stopped: 0,
-    incomplete: 0,
-  };
-  const tasks = entry.tasks.flatMap((task, taskIndex) => {
-    if (!isTerminalStatus(task.status)) return [];
-    const status = task.status;
-    const terminalReason = task.terminalReason ?? 'error';
-    counts[status]++;
-    return [{ taskIndex, status, terminalReason }];
-  });
-  if (tasks.length === 0) return undefined;
-  return {
-    version: 1,
-    batch: entry.identity,
-    taskCount: entry.tasks.length,
-    counts,
-    tasks,
-  };
+  return createBatchTerminalSummary(entry.identity, entry.tasks.length, entry.tasks.flatMap((task, taskIndex) =>
+    isTerminalStatus(task.status) ? [{ taskIndex, status: task.status, terminalReason: task.terminalReason ?? 'error' }] : []));
 }
 
 /**

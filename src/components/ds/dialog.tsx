@@ -63,11 +63,6 @@ export function DialogClose(props: ComponentProps<typeof DialogPrimitive.Close>)
   return <DialogPrimitive.Close {...props} />;
 }
 
-// An approval decides whether Abu does something. The layer registry never closes one, shows
-// one at a time, and `urgent` puts one at the front of those that wait their turn; a plain
-// dialog has no such line, so it takes no `urgent`.
-type DialogLayer = { layer?: 'dialog'; urgent?: never } | { layer: 'approval'; urgent?: boolean };
-
 // One dialog at a time (LayerProvider). Escape, the scrim, the close button and DialogClose
 // all close it, except while `dirty`: then the user is asked whether to discard what they typed.
 // With `dismissible={false}` only the dialog's own buttons and DialogClose close it.
@@ -76,8 +71,11 @@ export function Dialog({
   title, description, header, children, footer, trigger, open, defaultOpen = false, onOpenChange,
   dirty = false, busy = false, size = 'md', placement = 'center', role = 'dialog', titleHidden = false,
   closeButton: closeButtonAsked = false, dismissible = true, outsidePress = 'close', contentProps,
-  onCloseAutoFocus: callerCloseAutoFocus, onFocusUnplaced, initialFocus, layer = 'dialog', urgent = false, settles = false, settleKey,
-}: DialogLayer & {
+  onCloseAutoFocus: callerCloseAutoFocus, onFocusUnplaced, initialFocus, layer = 'dialog', settles = false, settleKey,
+}: {
+  // An approval decides whether Abu does something. The layer registry never closes one and
+  // shows one at a time.
+  layer?: 'dialog' | 'approval';
   title: ReactNode;
   // Keeps the title as the accessible name without showing it.
   titleHidden?: boolean;
@@ -100,7 +98,7 @@ export function Dialog({
   placement?: keyof typeof PLACEMENT;
   role?: 'dialog' | 'alertdialog';
   // A close button in the top right corner; data attributes given here go on that button.
-  closeButton?: boolean | DataAttributes;
+  closeButton?: boolean | (DataAttributes & { busy?: boolean });
   // false: only the dialog's own buttons (and DialogClose) close it. Escape and a press outside
   // do nothing and there is no close button; the scrim still blocks the window behind it. For a
   // one-time question that a stray key or click must not skip. The layer registry can still
@@ -220,7 +218,7 @@ export function Dialog({
       settling.free('covered');
       heldKeys.mark();
     },
-  }, urgent);
+  });
   const holdContent = useCallback((node: HTMLDivElement | null) => {
     contentRef.current = node;
     settling.attach(node);

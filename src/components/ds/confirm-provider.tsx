@@ -104,6 +104,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
           title={pending.options.title}
           message={pending.options.message}
           confirmLabel={pending.options.confirmLabel}
+          cancelLabel={pending.options.cancelLabel}
           tone={pending.options.tone}
           onCloseAutoFocus={giveFocusBack}
           onResult={(confirmed) => settle(pending.id, confirmed)}

@@ -765,8 +765,10 @@ test.describe('Electron browser view lifecycle E2E', () => {
     await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', resolve));
     const otherUrl = `http://127.0.0.1:${(other.address() as AddressInfo).port}/receive`;
     const server = createServer((req, res) => {
+      // A character split across two chunks decodes whole only when the stream decodes it.
+      req.setEncoding('utf8');
       let body = '';
-      req.on('data', (chunk: Buffer) => { body += chunk.toString(); });
+      req.on('data', (chunk: string) => { body += chunk; });
       req.on('end', () => {
         requests.push({ method: req.method, url: req.url, body, referrer: req.headers.referer, cookie: req.headers.cookie });
         if (req.url === '/result' && mode === 'slow') return; // no response: CDP initialization must remain cancellable

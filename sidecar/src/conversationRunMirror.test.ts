@@ -213,6 +213,18 @@ describe('conversationRunMirror', () => {
       expect(toolCalls?.[1].fileChange).toEqual(created);
     });
 
+    it('saves the answers of a question with its step', () => {
+      const conv = makeConversation({
+        messages: [makeMessage({ id: 'm1', toolCalls: [{ id: 'tc1', name: 'ask_user_question', input: {}, isExecuting: true }] })],
+      });
+      const mirror = createConversationRunMirror('conv-1', { conversation: conv });
+      const userQuestionAnswers = { answers: [], chatReply: 'The blue one' };
+      mirror.applyChatDeltaWrite('updateToolCall', [
+        'conv-1', 'm1', 'tc1', 'The user replied', undefined, false, undefined, { userQuestionAnswers },
+      ]);
+      expect(mirror.reader.getConversation('conv-1')?.messages[0].toolCalls?.[0]).toMatchObject({ userQuestionAnswers, isExecuting: false });
+    });
+
     it('records the background command a tool acted on from result and checkpoint metadata', () => {
       const conv = makeConversation({
         messages: [makeMessage({
@@ -604,6 +616,7 @@ describe('conversationRunMirror', () => {
 
       mirror.applyConvPatch({
         activeSkills: ['docx', 'Abu-Browser'],
+        activeSkillArgs: { docx: 'notes' },
         activeSkillInfo: [{ name: 'docx', blockedTools: ['computer'] }, { name: 'Abu-Browser' }],
       });
       expect(mirror.reader.getActiveSkills('conv-1')).toEqual([
@@ -612,6 +625,7 @@ describe('conversationRunMirror', () => {
       ]);
 
       mirror.applyConvPatch({ title: 'unrelated' });
+      expect(mirror.reader.getConversation('conv-1')?.activeSkillArgs).toEqual({ docx: 'notes' });
       expect(mirror.reader.getActiveSkills('conv-1')).toHaveLength(2);
     });
 

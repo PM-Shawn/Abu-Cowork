@@ -211,6 +211,13 @@ describe('validateUploadFilesArgument', () => {
     expect(() => validateUploadFilesArgument([{ name: 'a.txt' }])).toThrow(/non-empty `path`/);
   });
 
+  it('refuses more files than one upload attaches, as the approved list does', () => {
+    const files = (count: number) => Array.from({ length: count }, (_, index) => ({ path: `/ws/a${index}.txt` }));
+    expect(() => validateUploadFilesArgument(files(10))).not.toThrow();
+    expect(() => validateUploadFilesArgument(files(11))).toThrow('`files` holds at most 10 files');
+    expect(() => validateUploadFilesArgument(JSON.stringify(files(11)))).toThrow('`files` holds at most 10 files');
+  });
+
   it('takes an array through the tool, and still sends only the gate\'s paths', async () => {
     const { tool, sent } = harness('path');
 
@@ -291,6 +298,18 @@ describe('upload_file', () => {
 
     expect(sent).toHaveLength(0);
     expect(result.content[0].text).toContain('no approved file list');
+  });
+
+  it('marks an upload the page rejected as an error', async () => {
+    const { tool, transport } = harness('path');
+    const message = 'The file was handed to the input and the field is empty again — the page rejected it.';
+    (transport.send as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({ success: true, data: { success: false, message, attached: [] } });
+
+    const result = await tool('upload_file')(
+      UPLOAD_ARGS, APPROVED_META([{ path: '/ws/report.xlsx', name: 'report.xlsx', size: 5, ...PIN }]),
+    );
+
+    expect(result).toEqual({ content: [{ type: 'text', text: `Error: ${message}` }], isError: true });
   });
 
   it('ignores the model\'s own paths and sends the gate\'s', async () => {

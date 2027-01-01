@@ -111,6 +111,6 @@ describe('V55 saved model vision migration', () => {
 
   it('accepts an installation without configured providers', async () => {
     const migrated = await useSettingsStore.persist.getOptions().migrate!({}, 54);
-    expect(migrated).toEqual({});
+    expect(migrated).toEqual({ pendingMemoryAudit: [] });
   });
 });

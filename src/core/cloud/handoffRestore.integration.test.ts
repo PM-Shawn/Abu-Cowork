@@ -1,0 +1,1150 @@
+// @vitest-environment happy-dom
+import { createReadStream, createWriteStream, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGzip } from 'node:zlib';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+import { useChatStore } from '@/stores/chatStore';
+import { dequeueNextUserInput, drainQueuedInputs, getQueuedInputs, resumeUserInputQueue } from '@/core/agent/userInputQueue';
+import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { pendingDatabase } from '@/test/pendingDatabase';
+import { dispatchQueuedInput, dropQueuedInput, restorePendingInputs, savePausedInputs } from './opRunner';
+import { followLiveOutput } from './liveOutput';
+import { cloudConnection } from './connection';
+import { createConversationPaths } from '@/core/session/conversationPaths';
+import { testStore } from '../../../server/src/testing/fixtures';
+import { newRequestId } from '../../../server/src/testing/linkFixture';
+import { createEventLog } from '../../../server/src/link/events';
+import { registerCoreMethods } from '../../../server/src/link/coreMethods';
+import { MethodRouter, SessionRegistry } from '../../../server/src/link/session';
+import { TransferRegistry } from '../../../server/src/link/transfers';
+import { getLanguageSetting, setLanguage } from '@/i18n';
+import { appendMessage, flushWrites, loadMessages } from '@/core/session/conversationStorage';
+import { registerHandoffMethods } from '../../../server/src/daemon/handoff';
+import { addInput, digestOfInput, findInput } from '../../../server/src/daemon/inputs';
+import { registerMirrorMethods } from '../../../server/src/daemon/mirrors';
+import { packageVersion } from '../../../server/src/daemon/moves';
+import { needsEnvironmentCleanup } from '../../../server/src/daemon/queue';
+import { registerSnapshotMethod } from '../../../server/src/daemon/snapshot';
+import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
+import { RunService, registerRunMethods, startedRunService } from '../../../server/src/daemon/runs';
+import { LocalConnectorDriver, LocalEnvDriver } from '../../../server/src/daemon/testing/localEnvDriver';
+import { digestOfPackage, versionOf, type MovedPackage } from '../../../server/src/daemon/testing/conversationMoves';
+import { openFileSession, type FileSession } from '../../../server/src/daemon/testing/fileServer';
+import { sendParams, stopParams } from '../../../server/src/daemon/testing/requests';
+import { createPayload } from '../../../server/src/backup/create';
+import { unpackPayload } from '../../../server/src/backup/verify';
+import { prepareRestoreDatabase } from '../../../server/src/backup/restore';
+import { DATA_EPOCH_SQL, getSetting, setSetting } from '../../../server/src/store/settings';
+import { registerDevice, removeDevices } from '../../../server/src/store/devices';
+import { openStore, type Store } from '../../../server/src/store/store';
+import { PENDING_MIRROR_PREFIX } from '../../../server/src/daemon/mirrors';
+import moved from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
+import { packConversation, resumePendingHandoffs, useHandoffStore } from './handoff';
+import { setWritableOn } from './handoffStore';
+import { allowConversationMirror, readConversationFiles, watchConversationMirrors } from './conversationMirror';
+import type { CloudClient, PairedServer } from './client';
+
+// A server restored from a portable backup and the computer that kept working after that
+// backup: the computer's renderer steps against the real server methods, RunService, SQLite
+// and backup code. Only the desktop's connection and conversation index are in memory.
+
+type Entry = { id: string; title: string; createdAt: number; updatedAt: number; messageCount: number; readOnly: boolean;
+  importedFrom?: { schemaVersion: number; importedAt: number }; localOnly?: true };
+const host = vi.hoisted(() => ({
+  serverId: '', deviceId: '', dataEpoch: '', call: vi.fn(),
+  entry: { id: 'conversation-2', title: 'Notes', createdAt: 1, updatedAt: 2, messageCount: 1, readOnly: false } as Entry,
+  /** The computer's other conversations. */
+  others: {} as Record<string, Entry>,
+}));
+vi.mock('./connection', () => ({ cloudConnection: {
+  prepareRuns: async () => {},
+  getSnapshot: () => ({ status: 'connected', revision: 1, server: host, dataEpoch: host.dataEpoch }),
+  connectionClock: () => ({ hello: { dataEpoch: host.dataEpoch, capabilities: ['liveOutput'] }, correction: 0 }),
+  onOutput: () => () => {},
+  on: () => ({
+    prepareCall: (method: string, params: unknown) => ({ line: JSON.stringify(params), send: () => host.call(method, params) }),
+    call: host.call,
+  }),
+} }));
+vi.mock('@/core/session/conversationStorage', async original => ({ ...await original(),
+  loadIndex: async () => ({ entries: { [host.entry.id]: host.entry, ...host.others } }), flushIndex: async () => {},
+  updateIndexEntry: async (entry: Entry) => {
+    if (entry.id === host.entry.id) host.entry = JSON.parse(JSON.stringify(entry));
+    else host.others[entry.id] = entry;
+  },
+}));
+// The computer's conversation files.
+const files = vi.hoisted(() => new Map<string, string>());
+vi.mock('@/core/session/conversationFsRenderer', async original => {
+  const { rendererConversationFs: fs } = await original<typeof import('@/core/session/conversationFsRenderer')>();
+  return { rendererConversationFs: { ...fs,
+    exists: async (path: string) => files.has(path) || fs.exists(path),
+    readTextFile: async (path: string) => files.get(path) ?? fs.readTextFile(path),
+    atomicWriteText: async (path: string, content: string) => { files.set(path, content); },
+    appendText: async (path: string, content: string) => { files.set(path, (files.get(path) ?? '') + content); },
+    remove: async (path: string) => { files.delete(path); },
+  } };
+});
+
+const id = 'conversation-2';
+
+class OpeningDriver extends LocalEnvDriver {
+  readonly started = Promise.withResolvers<void>();
+  readonly release = Promise.withResolvers<void>();
+
+  override async create(...args: Parameters<LocalEnvDriver['create']>) {
+    this.started.resolve();
+    await this.release.promise;
+    return super.create(...args);
+  }
+}
+
+/** Serves `store`; the run service counts as started once `started` says so, as `startDaemon` serves it. */
+async function connect(store: Store, started = () => true, envDriver = new LocalEnvDriver(join(store.dataDir, 'env'))) {
+  const events = createEventLog(store);
+  const router = new MethodRouter();
+  const service = await RunService.start({ store, events: () => events, deviceTools: () => [],
+    settings: () => ({ revision: 1, settings: { language: 'en-US', permissionMode: 'standard', activeModel: { providerId: 'p', modelId: 'm' } } }),
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
+    cpus: 2, totalMemoryBytes: 4 * 1024 ** 3, imageVersion: 'test', resourceDir: store.dataDir,
+    envDriver, workerPath: join(store.dataDir, 'worker.mjs'),
+    egress: () => { throw new Error('Unexpected worker'); } });
+  const runs = startedRunService(() => started() ? service : undefined);
+  registerCoreMethods(router, { store, registry: new SessionRegistry(), transfers: new TransferRegistry(store.now, () => 0), gate: () => undefined });
+  registerHandoffMethods(router, store, runs, events, async () => []);
+  registerSnapshotMethod(router, store, runs);
+  registerRunMethods(router, () => service);
+  registerTaskMethods(router, createTasks(store, runs));
+  registerMirrorMethods(router, store, events);
+  const desk = await openFileSession(store, { router, events });
+  /** The desktop's connection now reaches this server. */
+  const use = () => {
+    host.serverId = desk.identity.serverId;
+    host.deviceId = desk.device.deviceId;
+    host.dataEpoch = String(getSetting(store, 'dataEpoch'));
+    host.call.mockImplementation(desk.client.call.bind(desk.client));
+  };
+  const ready = async (request: () => Promise<unknown>) => {
+    const event = Promise.withResolvers<void>();
+    const off = events.listen(e => { if (e.type === 'handoff.pendingChanged') event.resolve(); });
+    try { await request(); await event.promise; } finally { off(); }
+  };
+  return { desk, events, router, service, use, ready, close: async () => { await desk.close(); await service.halt(); } };
+}
+
+async function snapshot(store: Store) {
+  const scratch = mkdtempSync(join(store.dataDir, 'snapshot-'));
+  const staged = mkdtempSync(join(store.dataDir, 'verified-'));
+  const info = { originalSize: 0, manifestSha256: '' };
+  const file = join(scratch, 'payload.gz');
+  await pipeline(createPayload(store, scratch, true, '1', info), createGzip(), createWriteStream(file));
+  await unpackPayload(createReadStream(file), staged, info.originalSize);
+  return staged;
+}
+
+/** Restores the portable backup in `staged` and serves it. */
+async function restore(store: Store, staged: string, clock: () => number, envDriver?: LocalEnvDriver) {
+  prepareRestoreDatabase(store, staged, false);
+  const copy = openStore(join(staged, 'abu.db'), clock);
+  const restored = await connect(copy, undefined, envDriver);
+  restored.use();
+  return { ...restored, store: copy, close: async () => { await restored.close(); copy.close(); } };
+}
+
+const location = async (call: typeof host.call) =>
+  ((await call('conversations.list', {})) as { items: { id: string; location: string; deviceId?: string }[] }).items.find(item => item.id === id);
+interface Written { id: string; text: string; timestamp: number }
+/** The computer gives the conversation to the cloud, with `messages` in its queue. */
+async function giveToCloud(session: FileSession, messages: Written[], more: { clientRequestId: string; locationRevision?: number; package?: MovedPackage }) {
+  const packet = packConversation({
+    ...(more.package ?? moved.params.package as MovedPackage), goal: null, inputs: {
+      hold: 'none',
+      records: messages.map(({ id: messageId, text, timestamp }) => ({
+        conversationId: id, messageId, origin: [], source: 'user', hidden: false, digest: digestOfInput(text, []),
+        body: { content: text, timestamp }, attachments: [], fact: 'never',
+      })),
+      positions: messages.map(({ id: messageId }, position) => ({ messageId, state: 'queued', position })),
+    },
+  });
+  return session.client.call('handoff.toCloud', {
+    conversationId: id, locationRevision: more.locationRevision ?? 0, origin: { deviceId: session.device.deviceId }, clientRequestId: more.clientRequestId,
+    package: packet, packageSha256: digestOfPackage(packet),
+  });
+}
+/** What this computer keeps of a move the connected server took, with `queuedInputs`. */
+const sentMove = (queuedInputs: Written[], requestId: string = newRequestId()) => ({
+  serverId: host.serverId, deviceId: host.deviceId, dataEpoch: host.dataEpoch, conversationId: id, requestId, queuedInputs, messageCount: 1,
+});
+/** A computer takes the conversation back from a restored backup, as the person asks for it. */
+const reclaim = (session: FileSession, store: Store) =>
+  session.client.call('handoff.reclaim', { conversationId: id, version: versionOf(store, id), clientRequestId: newRequestId() });
+/** What the computer records of the server it checked last: its data number and the cursor of the deletions it read. */
+const checked = () => ({ [host.serverId]: { dataEpoch: host.dataEpoch, deletedCursor: expect.any(Number) } });
+
+/** The conversation as this computer shows it while nobody writes it: read-only, with nothing asked of the server. */
+const waitsForThePerson = () => {
+  expect(host.entry.readOnly).toBe(true);
+  for (const method of ['handoff.reclaim', 'conversations.mirror']) expect(host.call).not.toHaveBeenCalledWith(method, expect.anything());
+};
+
+let database: ReturnType<typeof pendingDatabase>;
+beforeEach(() => {
+  database = pendingDatabase();
+  vi.mocked(invoke).mockResolvedValue(null);
+  vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) =>
+    ({ ok: true, value: action === 'mirror.watch' ? null : database.dispatch(action, request) }) });
+  vi.useFakeTimers();
+  vi.setSystemTime(1800000000000);
+  host.entry = { ...host.entry, readOnly: false };
+  host.others = {};
+  useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
+  useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, epochs: {}, sent: {}, writableOn: {}, serverConversations: {} });
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  files.clear();
+  drainQueuedInputs(id);
+  vi.useRealTimers();
+});
+
+it('shows the restored conversation read-only, and keeps in a copy what this computer wrote in it after the backup', async () => {
+  const { store, dispose, clock } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    const deviceId = host.deviceId;
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,origin_device_id,created_at,updated_at)
+      VALUES(?,'Notes','cloud',${DATA_EPOCH_SQL},'waiting','standard',?,1,2)`).run(id, deviceId);
+    store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES('work',?,'user','waiting','question',1)").run(id);
+    store.db.prepare("INSERT INTO questions(id,run_id,conversation_id,tool_use_id,prompt,revision,state,created_at) VALUES('q','work',?,'ask','{}',0,'pending',1)").run(id);
+    mkdirSync(join(store.dataDir, 'conversations', id, 'runs'), { recursive: true });
+    writeFileSync(join(store.dataDir, 'conversations', id, 'runs', 'work.json'), JSON.stringify({ message: 'Review the notes', hidden: false }));
+    // The computer saw this server's data before the backup, with a read-only copy of the conversation in the cloud.
+    host.entry = { ...host.entry, readOnly: true };
+    await resumePendingHandoffs();
+    expect(useHandoffStore.getState().epochs).toEqual(checked());
+    const requestId = newRequestId();
+    await live.ready(() => live.desk.client.call('handoff.toDevice.request', { conversationId: id, deviceId, clientRequestId: requestId }));
+    const staged = await snapshot(store);
+    // After the backup the move back completes and the computer goes on writing.
+    const completion = { conversationId: id, requestId, packageVersion: packageVersion(store, id)! };
+    expect(await live.desk.client.call('handoff.toDevice.complete', { ...completion, clientRequestId: newRequestId() })).toMatchObject({ ok: true });
+    host.entry = { ...host.entry, readOnly: false };
+    await live.close();
+    const lines = [
+      { id: 'first', role: 'user', content: 'Review the notes', timestamp: 1 },
+      { id: 'newer', role: 'user', content: 'Written on the computer after the backup', timestamp: 3 },
+    ];
+    files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), lines.map(line => JSON.stringify(line) + '\n').join(''));
+    const restored = await restore(store, staged, clock);
+    try {
+      host.call.mockClear();
+      await resumePendingHandoffs();
+      waitsForThePerson();
+      expect(await location(host.call)).toMatchObject({ location: 'cloud', locationCurrent: false });
+      const [copy] = Object.values(host.others);
+      expect(copy).toMatchObject({ title: 'Notes (copy on this computer)', readOnly: false });
+      expect((await loadMessages(copy.id, { strictRead: true })).map(message => message.content)).toEqual(lines.map(line => line.content));
+      expect(restored.store.db.prepare("SELECT state,error FROM runs WHERE id='work'").get()).toEqual({ state: 'stopped', error: null });
+      expect(restored.store.db.prepare("SELECT state FROM questions WHERE id='q'").get()).toEqual({ state: 'cancelled' });
+      expect(await host.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });
+      expect(await host.call('handoff.toDevice.complete', { ...completion, clientRequestId: newRequestId() })).toMatchObject({ state: 'superseded' });
+      expect(useHandoffStore.getState().epochs).toEqual(checked());
+      // A later connection saves no second copy.
+      await resumePendingHandoffs();
+      expect(Object.values(host.others)).toEqual([copy]);
+    } finally { await restored.close(); }
+  } finally { await live.close(); dispose(); }
+});
+
+it('leaves a conversation it gave to the cloud, with its messages, to the person once a backup made during its cloud run is restored', async () => {
+  const { store, dispose, clock } = testStore();
+  const original = new OpeningDriver(join(store.dataDir, 'env'));
+  const live = await connect(store, undefined, original);
+  try {
+    live.use();
+    const deviceId = host.deviceId;
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,origin_device_id,permission_mode,created_at,updated_at)
+      VALUES(?,'Notes','cloud',${DATA_EPOCH_SQL},'finished',?,'standard',1,2)`).run(id, deviceId);
+    host.entry = { ...host.entry, readOnly: true };
+    await resumePendingHandoffs();
+    const move = newRequestId();
+    await live.ready(() => live.desk.client.call('handoff.toDevice.request', { conversationId: id, deviceId, clientRequestId: move }));
+    await live.desk.client.call('handoff.toDevice.complete', {
+      conversationId: id, requestId: move, packageVersion: packageVersion(store, id)!, clientRequestId: newRequestId(),
+    });
+    const requestId = newRequestId();
+    await giveToCloud(live.desk, queued, { locationRevision: 1, clientRequestId: requestId });
+    // Take the backup while the source server is allocating the environment.
+    await original.started.promise;
+    expect(needsEnvironmentCleanup(store, id)).toBe(true);
+    const later = await snapshot(store);
+    original.release.resolve();
+    await live.close();
+    host.entry = { ...host.entry, readOnly: true };
+    const sent = sentMove(queued, requestId);
+    useHandoffStore.setState({ sent: { [id]: sent } });
+    const after = await restore(store, later, clock);
+    try {
+      expect(after.service.activeRun(id)).toBeUndefined();
+      writeComputerLines();
+      host.call.mockClear();
+      await resumePendingHandoffs();
+      waitsForThePerson();
+      expect(await location(host.call)).toMatchObject({ location: 'cloud', locationCurrent: false });
+      // The messages wait on the server, and the record of the transfer stays with the copy.
+      expect(after.store.db.prepare("SELECT state FROM inputs WHERE conversation_id=? AND message_id='follow-up-1'").get(id)).toEqual({ state: 'waiting' });
+      expect(getQueuedInputs(id)).toEqual([]);
+      expect(useHandoffStore.getState().sent).toEqual({ [id]: sent });
+      expect(after.service.activeRun(id)).toBeUndefined();
+    } finally { await after.close(); }
+  } finally { original.release.resolve(); await live.close(); dispose(); }
+});
+
+it('leaves a conversation it gave to the cloud to the person when a server restored from before the transfer shows it on this computer', async () => {
+  const { store, dispose, clock } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    const deviceId = host.deviceId;
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+      VALUES(?,'Notes','device',${DATA_EPOCH_SQL},?,'finished',1,2)`).run(id, deviceId);
+    await resumePendingHandoffs();
+    const earlier = await snapshot(store);
+    const requestId = newRequestId();
+    const queuedInputs = [...queued, { id: 'follow-up-2', text: 'Update the chart.', timestamp: 1796860808000 }];
+    expect(await giveToCloud(live.desk, queuedInputs, { clientRequestId: requestId })).toMatchObject({ ok: true });
+    // The computer after its accepted transfer: read-only, with the record of what it sent.
+    host.entry = { ...host.entry, readOnly: true };
+    useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
+    useHandoffStore.setState({ sent: { [id]: sentMove(queuedInputs, requestId) } });
+    await resumePendingHandoffs();
+    expect(host.entry.readOnly).toBe(true);
+    expect(getQueuedInputs(id)).toEqual([]);
+    await live.close();
+    writeComputerLines();
+    const restored = await restore(store, earlier, clock);
+    try {
+      host.call.mockClear();
+      await resumePendingHandoffs();
+      waitsForThePerson();
+      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: false });
+      expect(useHandoffStore.getState().conversations[id]).toBe('device');
+      // What only this computer has of the transfer stays: its record, and the messages in a copy.
+      expect(useHandoffStore.getState().sent[id]).toMatchObject({ requestId, queuedInputs });
+      const [copy] = Object.values(host.others);
+      expect((await loadMessages(copy.id, { strictRead: true })).map(message => message.id)).toEqual(computerLines.map(line => line.id));
+      expect(getQueuedInputs(id)).toEqual([]);
+    } finally { await restored.close(); }
+  } finally { await live.close(); dispose(); }
+});
+
+it('keeps a read-only conversation that the server shows on another computer', async () => {
+  const { store, dispose } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    const office = registerDevice(store, { publicKey: 'office', name: 'Office', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+      VALUES(?,'Notes','device',${DATA_EPOCH_SQL},?,'finished',1,2)`).run(id, office.deviceId);
+    host.entry = { ...host.entry, readOnly: true };
+    useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
+    host.call.mockClear();
+    await resumePendingHandoffs();
+    expect(host.entry.readOnly).toBe(true);
+    expect(host.call).not.toHaveBeenCalledWith('conversations.mirror', expect.anything());
+  } finally { await live.close(); dispose(); }
+});
+
+/**
+ * The computer gave the conversation to the cloud with `queuedInputs`, and has taken it back from
+ * the backup the server restored, without hearing the answer, while its copy holds `lines`.
+ * Returns the inputs queued on the computer once the conversation is its own again.
+ */
+async function takeBackAfterRestore(queuedInputs: { id: string; text: string; timestamp: number }[], lines: Record<string, unknown>[]) {
+  const { store, dispose } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,origin_device_id,created_at,updated_at)
+      VALUES(?,'Notes','cloud','epoch-of-the-backup','finished','standard',?,1,2)`).run(id, host.deviceId);
+    host.entry = { ...host.entry, readOnly: true };
+    useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
+    useHandoffStore.setState({ sent: { [id]: sentMove(queuedInputs) } });
+    files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), lines.map(line => JSON.stringify(line) + '\n').join(''));
+    await reclaim(live.desk, store);
+    await resumePendingHandoffs();
+    expect(host.entry.readOnly).toBe(false);
+    expect(useHandoffStore.getState().sent[id]).toBeUndefined();
+    return getQueuedInputs(id).map(input => ({ id: input.id, text: input.text }));
+  } finally { await live.close(); dispose(); }
+}
+
+const beforeTransfer = [
+  { id: 'message-1', role: 'user', content: 'Collect the project notes.', timestamp: 1796860800000 },
+  { id: 'moved', role: 'system', content: 'Moved to the cloud', timestamp: 1796860809000 },
+];
+
+it('returns, of two queued inputs with the same text, the one the cloud never wrote into the conversation', async () => {
+  const queuedInputs = [{ id: 'again-1', text: 'Continue.', timestamp: 1796860807000 }, { id: 'again-2', text: 'Continue.', timestamp: 1796860808000 }];
+  expect(await takeBackAfterRestore(queuedInputs, [...beforeTransfer,
+    { id: 'again-1', role: 'user', content: 'Continue.', timestamp: 1796860810000 },
+    { id: 'cloud-2', role: 'assistant', content: 'Done with the first part.', timestamp: 1796860811000 },
+  ])).toEqual([{ id: 'again-2', text: 'Continue.' }]);
+});
+
+it('returns a queued input whose text a phone also sent to the cloud', async () => {
+  const queuedInputs = [{ id: 'follow-up-1', text: 'Check the numbers.', timestamp: 1796860807000 }];
+  expect(await takeBackAfterRestore(queuedInputs, [...beforeTransfer,
+    { id: '5b0c9a52-7f3e-4b8f-9d61-2e4a1c3b5d70', role: 'user', content: 'Check the numbers.', timestamp: 1796860810000 },
+    { id: 'cloud-2', role: 'assistant', content: 'The numbers add up.', timestamp: 1796860811000 },
+  ])).toEqual([{ id: 'follow-up-1', text: 'Check the numbers.' }]);
+});
+
+it('keeps an accepted transfer read-only, with its queued inputs in the cloud, when another computer holds the conversation', async () => {
+  const { store, dispose } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    const deviceId = host.deviceId;
+    const office = registerDevice(store, { publicKey: 'office', name: 'Office', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    const requestId = newRequestId();
+    // The server's records: this computer's transfer was accepted, then Office moved the conversation back.
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,origin_device_id,status,created_at,updated_at)
+      VALUES(?,'Notes','device',${DATA_EPOCH_SQL},?,?,'stopped',1,2)`).run(id, office.deviceId, deviceId);
+    store.db.prepare("INSERT INTO handoff_receipts(device_id,request_id,state,conversation_id,created_at) VALUES(?,?,'accepted',?,1)").run(deviceId, requestId, id);
+    const queuedInputs = [{ id: 'follow-up-1', text: 'Check the numbers.', timestamp: 1796860807000 }];
+    host.entry = { ...host.entry, readOnly: true };
+    useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
+    useHandoffStore.setState({ sent: { [id]: sentMove(queuedInputs, requestId) } });
+    await resumePendingHandoffs();
+    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId: office.deviceId });
+    expect(host.entry.readOnly).toBe(true);
+    expect(getQueuedInputs(id)).toEqual([]);
+    // The conversation is on another computer: no restore can give it back to this one.
+    expect(useHandoffStore.getState().sent).toEqual({});
+  } finally { await live.close(); dispose(); }
+});
+
+it('keeps the record of an accepted transfer while the conversation is in the cloud and drops it once the server deleted the conversation', async () => {
+  const { store, dispose } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    const deviceId = host.deviceId;
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,origin_device_id,status,permission_mode,created_at,updated_at)
+      VALUES(?,'Notes','cloud',${DATA_EPOCH_SQL},?,'finished','standard',1,2)`).run(id, deviceId);
+    host.entry = { ...host.entry, readOnly: true };
+    useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
+    const move = sentMove([]);
+    useHandoffStore.setState({ sent: { [id]: move }, epochs: { [host.serverId]: { dataEpoch: host.dataEpoch, deletedCursor: 0 } } });
+    await resumePendingHandoffs();
+    expect(useHandoffStore.getState().sent).toEqual({ [id]: move });
+    store.db.prepare('UPDATE conversations SET deleted_at=3 WHERE id=?').run(id);
+    await resumePendingHandoffs();
+    expect(useHandoffStore.getState().sent).toEqual({});
+  } finally { await live.close(); dispose(); }
+});
+
+const queued = [{ id: 'follow-up-1', text: 'Check the numbers.', timestamp: 1796860807000 }];
+const computerLines = [
+  { id: 'message-1', role: 'user', content: 'Collect the project notes.', timestamp: 1796860800000 },
+  { id: 'cloud-2', role: 'assistant', content: 'The notes are collected.', timestamp: 1796860811000 },
+];
+const writeComputerLines = () =>
+  files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), computerLines.map(line => JSON.stringify(line) + '\n').join(''));
+
+async function continueAndCheckMirror(store: Store) {
+  resumeUserInputQueue(id);
+  let next;
+  while ((next = dequeueNextUserInput(id))) {
+    const item = next;
+    await dispatchQueuedInput(id, item, async () => {
+      const writing = appendMessage(id, { id: item.id, role: 'user', content: item.text, timestamp: item.timestamp });
+      await vi.advanceTimersByTimeAsync(500);
+      await writing;
+      await flushWrites();
+      return { reason: 'completed' };
+    });
+  }
+  const controller = new AbortController();
+  try {
+    await watchConversationMirrors({ call: host.call, hello: { dataEpoch: host.dataEpoch } } as unknown as CloudClient,
+      { serverId: host.serverId, deviceId: host.deviceId } as PairedServer, controller.signal);
+  } finally { controller.abort(); }
+  expect.soft(JSON.stringify(await loadMessages(id, { strictRead: true }))).not.toContain('Private P');
+  expect.soft(JSON.stringify(host.call.mock.calls.filter(([method]) => method.startsWith('conversations.mirror')))).not.toContain('Private P');
+  expect.soft(readFileSync(join(store.dataDir, 'conversations', id, 'messages.jsonl'), 'utf8')).not.toContain('Private P');
+}
+
+/** The person stops the conversation and takes the messages that wait there back to this computer. */
+async function stopAndTakeMessages({ desk, service }: Pick<Awaited<ReturnType<typeof connect>>, 'desk' | 'service'>, owner: Parameters<typeof savePausedInputs>[1]) {
+  await desk.client.call('tasks.stop', stopParams(service, id));
+  const waiting = service.queuedInputs(id).map(({ id: messageId, text, timestamp }) => ({ id: messageId, text, timestamp }));
+  for (const { id: messageId } of waiting) service.withdrawInput(id, findInput(service.store, id, messageId)!);
+  await savePausedInputs(id, owner, waiting, newRequestId());
+}
+
+it('keeps a stopped and cancelled transfer out of a restored mirror through restart and resume', async () => {
+  const { store, dispose, clock } = testStore();
+  const driver = new OpeningDriver(join(store.dataDir, 'env'));
+  const live = await connect(store, undefined, driver);
+  try {
+    live.use();
+    writeComputerLines();
+    host.entry = { ...host.entry, createdAt: clock() + 1, updatedAt: clock() + 2 };
+    const { serverId, deviceId, dataEpoch } = host;
+    allowConversationMirror(serverId, deviceId, id);
+    await resumePendingHandoffs();
+    await continueAndCheckMirror(store);
+    const earlier = await snapshot(store);
+    const owner = { serverId, deviceId, dataEpoch, conversationId: id };
+    // The conversation goes to the cloud with two messages.
+    const requestId = newRequestId();
+    const queuedInputs = [{ id: 'Q', text: 'Check numbers', timestamp: 5 }, { id: 'P', text: 'Private P', timestamp: 6 }];
+    const { items } = await live.desk.client.call('conversations.list', {});
+    await giveToCloud(live.desk, queuedInputs, {
+      locationRevision: items.find(item => item.id === id)!.locationRevision, clientRequestId: requestId,
+      package: { formatVersion: 1, files: await readConversationFiles(host.entry), goal: null, todos: [], plannedSteps: [], permissionMode: 'standard' },
+    });
+    await savePausedInputs(id, owner, queuedInputs, requestId);
+    database.taken(id);
+    drainQueuedInputs(id);
+    host.entry = { ...host.entry, readOnly: true };
+    useChatStore.setState({ conversationIndex: { [id]: host.entry } });
+    useHandoffStore.setState({ conversations: { [id]: 'cloud' }, writableOn: {}, sent: { [id]: {
+      ...owner, requestId, queuedInputs: queuedInputs.map(item => ({ ...item, cloudOrigin: owner })), messageCount: computerLines.length,
+    } } });
+    await driver.started.promise;
+    database.restart();
+    const transferred = () => database.dispatch('inputs.list', { localConversationId: id, messageIds: ['P'] });
+    expect.soft(transferred()).toMatchObject([{ ...owner, accepted: true, record: { messageId: 'P', body: { content: 'Private P' } } }]);
+    await stopAndTakeMessages(live, { serverId, deviceId, dataEpoch, conversationId: id });
+    const paused = getQueuedInputs(id).find(item => item.id === 'P')!;
+    expect(paused.text).toBe('Private P');
+    await dropQueuedInput(id, paused);
+    expect(getQueuedInputs(id).some(item => item.id === 'P')).toBe(false);
+    driver.release.resolve();
+    await live.close();
+    const restored = await restore(store, earlier, clock);
+    try {
+      expect(host.dataEpoch).not.toBe(dataEpoch);
+      host.call.mockClear();
+      await resumePendingHandoffs();
+      waitsForThePerson();
+      expect.soft(getQueuedInputs(id).map(item => item.id)).not.toContain('P');
+      drainQueuedInputs(id);
+      database.restart();
+      await useHandoffStore.persist.rehydrate();
+      await restorePendingInputs();
+      expect.soft(getQueuedInputs(id).map(item => item.id)).not.toContain('P');
+      expect(transferred()).toMatchObject([{ ...owner, state: 'ended' }]);
+      // This computer writes it again once the person took it back.
+      await reclaim(restored.desk, restored.store);
+      await resumePendingHandoffs();
+      expect(host.entry.readOnly).toBe(false);
+      expect(getQueuedInputs(id).map(item => item.id)).not.toContain('P');
+      await continueAndCheckMirror(restored.store);
+    } finally { await restored.close(); }
+  } finally { driver.release.resolve(); await live.close(); dispose(); }
+});
+
+it.each(['restore', 'server', 'device'])('isolates a stopped input on a writable copy across a %s change and its mirror', async change => {
+  const { store, dispose, clock } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    const { serverId, deviceId, dataEpoch } = host;
+    const earlier = await snapshot(store);
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,origin_device_id,created_at,updated_at)
+      VALUES(?,'Notes','cloud',${DATA_EPOCH_SQL},'finished','standard',?,1,2)`).run(id, deviceId);
+    host.entry = { ...host.entry, readOnly: true };
+    await resumePendingHandoffs();
+    live.service.setUpdatePause(true);
+    store.transaction(() => {
+      addInput(store, id, { messageId: 'P', source: 'user', hidden: false, content: 'Private P', timestamp: 5 });
+      live.service.inputsChanged(id);
+    });
+    await stopAndTakeMessages(live, { serverId, deviceId, dataEpoch, conversationId: id });
+    live.service.setUpdatePause(false);
+    // The conversation moves back and is written here.
+    const move = newRequestId();
+    await live.ready(() => live.desk.client.call('handoff.toDevice.request', { conversationId: id, deviceId, clientRequestId: move }));
+    await live.desk.client.call('handoff.toDevice.complete', {
+      conversationId: id, requestId: move, packageVersion: packageVersion(store, id)!, clientRequestId: newRequestId(),
+    });
+    host.entry = { ...host.entry, readOnly: false };
+    writeComputerLines();
+    useChatStore.setState({ conversationIndex: { [id]: host.entry } });
+    setWritableOn(id, { serverId, deviceId, dataEpoch, conversationId: id });
+    expect(getQueuedInputs(id)).toMatchObject([{ id: 'P' }]);
+    await live.close();
+    const second = testStore();
+    const restored = change === 'server' ? { ...await connect(second.store), store: second.store } : await restore(store, earlier, clock);
+    // Isolate a change of device without a change of epoch.
+    if (change === 'device') setSetting(restored.store, 'dataEpoch', dataEpoch);
+    restored.use();
+    const other = change === 'device' ? await openFileSession(restored.store, { router: restored.router, name: 'another-device' }) : null;
+    if (other) {
+      host.deviceId = other.device.deviceId;
+      host.call.mockImplementation(other.client.call.bind(other.client));
+      expect(host.deviceId).not.toBe(deviceId);
+      expect(host.serverId).toBe(serverId);
+      expect(host.dataEpoch).toBe(dataEpoch);
+    }
+    if (change === 'server') expect(host.serverId).not.toBe(serverId);
+    if (change === 'restore') expect(host.dataEpoch).not.toBe(dataEpoch);
+    host.entry = { ...host.entry, createdAt: clock() + 100, updatedAt: clock() + 101 };
+    try {
+      host.call.mockClear();
+      await resumePendingHandoffs();
+      database.restart();
+      drainQueuedInputs(id);
+      await useHandoffStore.persist.rehydrate();
+      await restorePendingInputs();
+      allowConversationMirror(host.serverId, host.deviceId, id);
+      await continueAndCheckMirror(restored.store);
+      const kept = getQueuedInputs(id)[0];
+      expect(kept).toMatchObject({ id: 'P', cloudOrigin: { serverId, deviceId, dataEpoch, conversationId: id } });
+      await dropQueuedInput(id, kept);
+      database.restart();
+      expect(database.dispatch('inputs.list', {})).toEqual([]);
+    } finally { await other?.close(); await restored.close(); second.dispose(); }
+  } finally { await live.close(); dispose(); }
+});
+
+it('sends nothing of a conversation it took back, with a message it ran here since, to a server restored from before the conversation', async () => {
+  const { store, dispose, clock } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    const { serverId, deviceId, dataEpoch } = host;
+    const earlier = await snapshot(store);
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,permission_mode,origin_device_id,created_at,updated_at)
+      VALUES(?,'Notes','device',${DATA_EPOCH_SQL},?,'finished','standard',?,1,2)`).run(id, deviceId, deviceId);
+    writeComputerLines();
+    host.entry = { ...host.entry, readOnly: false, createdAt: clock() + 100, updatedAt: clock() + 101 };
+    useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
+    // As the move back leaves it: this computer writes the conversation and mirrors it.
+    setWritableOn(id, { serverId, deviceId, dataEpoch, conversationId: id });
+    allowConversationMirror(serverId, deviceId, id);
+    await savePausedInputs(id, { serverId, deviceId, dataEpoch, conversationId: id }, [{ id: 'P', text: 'Private P', timestamp: 5 }], newRequestId());
+    await live.close();
+    // Without the server, the person goes on with the message here.
+    const running = dispatchQueuedInput(id, getQueuedInputs(id)[0], async () => {
+      const writing = appendMessage(id, { id: 'P', role: 'user', content: 'Private P', timestamp: 5 });
+      await vi.advanceTimersByTimeAsync(500);
+      await writing;
+      await flushWrites();
+      return { reason: 'completed' };
+    });
+    await running;
+    drainQueuedInputs(id);
+
+    const restored = await restore(store, earlier, clock);
+    try {
+      host.call.mockClear();
+      await resumePendingHandoffs();
+      const controller = new AbortController();
+      await watchConversationMirrors({ call: host.call, hello: { dataEpoch: host.dataEpoch } } as unknown as CloudClient,
+        { serverId: host.serverId, deviceId: host.deviceId } as PairedServer, controller.signal);
+      controller.abort();
+      expect(JSON.stringify(await loadMessages(id, { strictRead: true }))).toContain('Private P');
+      expect(host.entry).toMatchObject({ readOnly: false, localOnly: true });
+      expect(host.call.mock.calls.map(([method]) => method)).not.toContain('conversations.mirror');
+      expect(await location(host.call)).toBeUndefined();
+    } finally { await restored.close(); }
+  } finally { await live.close(); dispose(); }
+});
+
+it.each(['closed', 'open with live steps'])('goes on in a copy with a conversation it sent to the cloud when the server restored a backup taken before the conversation reached it (%s)', async mode => {
+  const { store, dispose, clock } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    await resumePendingHandoffs();
+    // The backup: the server has no record of this conversation yet.
+    const earlier = await snapshot(store);
+    const requestId = newRequestId();
+    expect(await giveToCloud(live.desk, queued,{ clientRequestId: requestId })).toMatchObject({ ok: true });
+    // The computer after its accepted transfer: read-only, with the record of what it sent.
+    host.entry = { ...host.entry, readOnly: true };
+    useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
+    useHandoffStore.setState({ conversations: { [id]: 'cloud' }, sent: { [id]: sentMove(queued, requestId) } });
+    writeComputerLines();
+    const saved = await loadMessages(id, { strictRead: true });
+    if (mode !== 'closed') {
+      useChatStore.setState({ activeConversationId: id, conversations: { [id]: { ...host.entry, messages: saved, status: 'idle' } } });
+      useCloudTaskStore.setState({ conversations: { [id]: { id, serverId: host.serverId, runId: 'r', location: 'cloud',
+        title: 'Notes', updatedAt: 2, status: 'running' } } });
+      live.events.viewers.attach(id, async watching => watching ? {
+        conversationId: id, runId: 'r', attemptId: 'a', number: 0, frames: [
+          { p: 'chat', m: 'message', a: [id, { id: 'unsaved', loopId: 'r', timestamp: 3, content: { at: 0, text: 'In progress' }, isStreaming: true }] },
+          { p: 'chat', m: 'setAgentStatus', a: [id, 'streaming'] },
+          { p: 'exec', m: 'step', a: [id, 'r', { id: 's', type: 'tool', toolName: 'read', label: 'Read', source: 'agent', status: 'running' }] },
+        ],
+      } : null);
+      const leave = followLiveOutput(id, id, cloudConnection.getSnapshot());
+      onTestFinished(() => {
+        leave();
+        useCloudTaskStore.setState({ conversations: {} });
+        useChatStore.setState({ activeConversationId: null });
+      });
+      await vi.waitFor(() => expect(useChatStore.getState().conversations[id].messages.at(-1)?.id).toBe('unsaved'));
+      expect(useTaskExecutionStore.getState().getExecutionByLoopId('r')?.steps[0].status).toBe('running');
+      expect(useChatStore.getState().agentStates.get(id)?.status).toBe('streaming');
+    }
+    await live.close();
+    clock.advance(60_000);
+    const restored = await restore(store, earlier, clock);
+    try {
+      const listed = (await host.call('conversations.list', {})) as { items: { id: string }[]; deletedIds: string[] };
+      expect(listed.items.map(item => item.id)).not.toContain(id);
+      expect(listed.deletedIds).not.toContain(id);
+      const asked = host.call.mock.calls.length;
+      await resumePendingHandoffs();
+      const [copy] = Object.values(host.others);
+      expect(copy).toMatchObject({ title: 'Notes (copy on this computer)', readOnly: false, savedCopy: true });
+      expect((await loadMessages(copy.id, { strictRead: true })).map(message => message.content)).toEqual(saved.map(message => message.content));
+      // One conversation is left, and nothing of it runs or goes to the server.
+      expect(Object.keys(useChatStore.getState().conversationIndex)).toEqual([copy.id]);
+      expect(useChatStore.getState().conversations[id]).toBeUndefined();
+      expect(useHandoffStore.getState().sent).toEqual({});
+      expect(host.call.mock.calls.slice(asked).map(([method]) => method)).not.toContain('conversations.mirror');
+      expect(await location(host.call)).toBeUndefined();
+      if (mode !== 'closed') {
+        expect(useChatStore.getState().activeConversationId).toBe(copy.id);
+        expect(useChatStore.getState().conversations[copy.id]).toMatchObject({ readOnly: false, status: 'idle' });
+        expect(useTaskExecutionStore.getState().getExecutionByLoopId('r')).toBeFalsy();
+      }
+    } finally { await restored.close(); }
+  } finally { await live.close(); dispose(); }
+});
+
+/**
+ * The restored server shows the conversation on Office from before the restore, at location
+ * revision 1; this computer later gave it to the cloud from revision 3.
+ */
+async function sentAfterTheBackup(store: Store, office: string) {
+  store.db.prepare("INSERT INTO conversations(id,title,location,location_epoch,device_id,origin_device_id,status,created_at,updated_at) VALUES(?,'Notes','device','epoch-of-the-backup',?,?,'stopped',1,2)")
+    .run(id, office, office);
+  store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES(?, '1', 1)").run('handoff:revision:' + id);
+  mkdirSync(join(store.dataDir, 'conversations', id), { recursive: true });
+  host.entry = { ...host.entry, readOnly: true };
+  useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
+  useHandoffStore.setState({ epochs: { [host.serverId]: { dataEpoch: 'epoch-before-the-restore', deletedCursor: 0 } },
+    sent: { [id]: { ...sentMove(queued), dataEpoch: 'epoch-before-the-restore' } } });
+  writeComputerLines();
+}
+
+it('keeps read-only a conversation whose transfer the restored server never received, with the record of what it sent', async () => {
+  const { store, dispose } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    const office = registerDevice(store, { publicKey: 'office', name: 'Office', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    await sentAfterTheBackup(store, office.deviceId);
+    host.call.mockClear();
+    await resumePendingHandoffs();
+    waitsForThePerson();
+    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId: office.deviceId, locationCurrent: false });
+    expect(useHandoffStore.getState().sent[id]).toMatchObject({ queuedInputs: queued });
+  } finally { await live.close(); dispose(); }
+});
+
+it('keeps read-only a conversation whose transfer the restored server never received once the computer the backup shows took it back first', async () => {
+  const { store, dispose } = testStore();
+  const live = await connect(store);
+  const office = await openFileSession(store, { router: live.router, events: live.events, name: 'Office' });
+  try {
+    live.use();
+    await sentAfterTheBackup(store, office.device.deviceId);
+    expect(await reclaim(office, store)).toMatchObject({ place: 'taken' });
+    host.call.mockClear();
+    await resumePendingHandoffs();
+    expect(host.call).not.toHaveBeenCalledWith('handoff.reclaim', expect.anything());
+    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId: office.device.deviceId, locationCurrent: true });
+    expect(host.entry.readOnly).toBe(true);
+    expect(getQueuedInputs(id)).toEqual([]);
+    expect(useHandoffStore.getState().sent).toEqual({});
+  } finally { await office.close(); await live.close(); dispose(); }
+});
+
+it('goes on with the other conversations when reading one fails, and handles that one at the next connection', async () => {
+  const { store, dispose } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    const office = registerDevice(store, { publicKey: 'office', name: 'Office', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    const insert = store.db.prepare("INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at) VALUES(?,'Notes','device','epoch-of-the-backup',?,'stopped',1,2)");
+    insert.run(id, office.deviceId);
+    insert.run('conversation-3', office.deviceId);
+    host.others = { 'conversation-3': { ...host.entry, id: 'conversation-3', title: 'Plans' } };
+    writeComputerLines();
+    const call = host.call.getMockImplementation()!;
+    host.call.mockImplementation(async (method: string, params: { id?: string }) => {
+      if (method === 'conversations.read' && params.id === id) throw new Error('The connection dropped');
+      return call(method, params);
+    });
+    await resumePendingHandoffs();
+    expect(host.entry.readOnly).toBe(false);
+    expect(host.others['conversation-3'].readOnly).toBe(true);
+    expect(useHandoffStore.getState().epochs).toEqual(checked());
+    host.call.mockImplementation(call);
+    await resumePendingHandoffs();
+    expect(host.entry.readOnly).toBe(true);
+  } finally { await live.close(); dispose(); }
+});
+
+/**
+ * Office's mirror of the conversation reaches the server after this computer read the list and
+ * before this computer's own mirror. Returns Office's answer once it was sent.
+ */
+function officeMirrorsFirst(office: Awaited<ReturnType<typeof openFileSession>>) {
+  const forward = host.call.getMockImplementation()!;
+  const answer: { value?: unknown } = {};
+  host.call.mockImplementation(async (method: string, params: { id?: string }) => {
+    if (method === 'conversations.mirror' && params.id === id && !('value' in answer)) {
+      answer.value = await office.client.call('conversations.mirror', {
+        id, index: { version: 1, entries: { [id]: { id, title: 'Notes', createdAt: 1, updatedAt: 5 } } }, ledgerFromLine: 0,
+        lines: [{ id: 'office-1', role: 'user', content: 'Written on Office', timestamp: 5 }], checkpoint: null, clientRequestId: newRequestId() });
+    }
+    return forward(method, params);
+  });
+  return answer;
+}
+
+it('makes read-only a copy it can write that the restored server does not know, once another computer\'s mirror made the conversation there first', async () => {
+  const { store, dispose, clock } = testStore();
+  const live = await connect(store);
+  const officeBefore = await openFileSession(store, { router: live.router, events: live.events, name: 'Office' });
+  const officeId = officeBefore.device.deviceId;
+  await officeBefore.close();
+  try {
+    live.use();
+    await resumePendingHandoffs();
+    const earlier = await snapshot(store);
+    await live.close();
+    // The computer mirrors its writable copy to this server; the restored backup is from before that.
+    allowConversationMirror(host.serverId, host.deviceId, id);
+    writeComputerLines();
+    clock.advance(60_000);
+    const restored = await restore(store, earlier, clock);
+    const office = await openFileSession(restored.store, { router: restored.router, events: restored.events, name: 'Office' });
+    try {
+      expect(office.device.deviceId).toBe(officeId);
+      const officeAnswer = officeMirrorsFirst(office);
+      await resumePendingHandoffs();
+      expect(officeAnswer.value).toEqual({ ok: true });
+      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId: officeId, locationCurrent: true });
+      expect(host.entry.readOnly).toBe(true);
+      expect(useHandoffStore.getState().conversations[id]).toBe('cloud');
+    } finally { await office.close(); await restored.close(); }
+  } finally { await live.close(); dispose(); }
+});
+
+it('mirrors from the first line and then writes a read-only conversation the server shows here after a take-back whose answer never arrived', async () => {
+  const { store, dispose } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    const deviceId = host.deviceId;
+    // The restored backup shows the conversation in the cloud from before the restore; this computer holds its transfer record and a read-only copy.
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,origin_device_id,created_at,updated_at)
+      VALUES(?,'Notes','cloud','epoch-of-the-backup','finished','standard',?,1,2)`).run(id, deviceId);
+    mkdirSync(join(store.dataDir, 'conversations', id), { recursive: true });
+    writeFileSync(join(store.dataDir, 'conversations', id, 'messages.jsonl'), JSON.stringify({ id: 'backup-1', role: 'user', content: 'From the backup', timestamp: 1 }) + '\n');
+    host.entry = { ...host.entry, readOnly: true };
+    useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
+    useHandoffStore.setState({ conversations: { [id]: 'cloud' }, sent: { [id]: sentMove(queued) } });
+    writeComputerLines();
+    await reclaim(live.desk, store);
+    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true });
+    host.call.mockClear();
+    await resumePendingHandoffs();
+    const mirrors = host.call.mock.calls.filter(([method]) => method === 'conversations.mirror');
+    expect(mirrors.length).toBeGreaterThan(0);
+    expect(mirrors[0][1]).toMatchObject({ ledgerFromLine: 0 });
+    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true, receivedLines: computerLines.length });
+    const ledger = readFileSync(join(store.dataDir, 'conversations', id, 'messages.jsonl'), 'utf8');
+    expect(ledger).toContain('The notes are collected.');
+    expect(ledger).not.toContain('From the backup');
+    expect(host.entry.readOnly).toBe(false);
+    expect(getQueuedInputs(id).map(input => input.text)).toEqual(['Check the numbers.']);
+    expect(useHandoffStore.getState().sent).toEqual({});
+  } finally { await live.close(); dispose(); }
+});
+
+it('reads each deletion once while the server keeps its data number, and every deletion again after a restore', async () => {
+  const { store, dispose, clock } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    const deviceId = host.deviceId;
+    const insert = store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,origin_device_id,created_at,updated_at)
+      VALUES(?,'Notes','cloud',${DATA_EPOCH_SQL},'finished','standard',?,1,2)`);
+    insert.run(id, deviceId);
+    insert.run('conversation-5', deviceId);
+    store.db.prepare('UPDATE conversations SET deleted_at=? WHERE id=?').run(clock(), 'conversation-5');
+    host.entry = { ...host.entry, readOnly: true };
+    useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
+    useHandoffStore.setState({ sent: { [id]: sentMove([]) } });
+    // The different lists a connection read: each with what it sent and the deletions it got.
+    const lists = async () => [...new Set(await Promise.all(host.call.mock.calls.flatMap(([method, params], index) => method === 'conversations.list'
+      ? [host.call.mock.results[index].value.then((result: { deletedIds: string[] }) => JSON.stringify([params, result.deletedIds]))] : [])))]
+      .map(list => JSON.parse(list));
+    host.call.mockClear();
+    await resumePendingHandoffs();
+    expect(await lists()).toEqual([[{}, ['conversation-5']]]);
+    const first = useHandoffStore.getState().epochs[host.serverId];
+    expect(first).toEqual({ dataEpoch: host.dataEpoch, deletedCursor: clock() });
+    const staged = await snapshot(store);
+    // The server deletes the conversation this computer sent to it.
+    clock.advance(1_000);
+    store.db.prepare('UPDATE conversations SET deleted_at=? WHERE id=?').run(clock(), id);
+    host.call.mockClear();
+    await resumePendingHandoffs();
+    expect(await lists()).toEqual([[{ deletedSince: first.deletedCursor }, [id]]]);
+    expect(useHandoffStore.getState().sent).toEqual({});
+    host.call.mockClear();
+    await resumePendingHandoffs();
+    expect(await lists()).toEqual([[{ deletedSince: clock() }, []]]);
+    await live.close();
+    // The restored server has another data number: the computer reads every deletion it keeps.
+    const restored = await restore(store, staged, clock);
+    try {
+      host.call.mockClear();
+      await resumePendingHandoffs();
+      expect(await lists()).toEqual([[{}, ['conversation-5']]]);
+      expect(useHandoffStore.getState().epochs).toEqual(checked());
+    } finally { await restored.close(); }
+  } finally { await live.close(); dispose(); }
+});
+
+it.each(['this computer connects first', 'Office is unpaired first'] as const)(
+  'keeps in a copy what this computer wrote when the restored server shows the conversation on another computer and %s', async order => {
+    const { store, dispose } = testStore();
+    const live = await connect(store);
+    const office = await openFileSession(store, { router: live.router, events: live.events, name: 'Office' });
+    try {
+      live.use();
+      // The restored backup shows the conversation on Office. Since that backup Office moved it to
+      // the cloud and keeps a read-only copy, and this computer moved it back and went on writing.
+      store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,origin_device_id,status,created_at,updated_at)
+        VALUES(?,'Notes','device','epoch-of-the-backup',?,?,'running',1,2)`).run(id, office.device.deviceId, office.device.deviceId);
+      mkdirSync(join(store.dataDir, 'conversations', id), { recursive: true });
+      writeFileSync(join(store.dataDir, 'conversations', id, 'messages.jsonl'), JSON.stringify({ id: 'backup-1', role: 'user', content: 'From the backup', timestamp: 1 }) + '\n');
+      writeComputerLines();
+      if (order === 'Office is unpaired first') removeDevices(store, [office.device.deviceId]);
+      host.call.mockClear();
+      await resumePendingHandoffs();
+      waitsForThePerson();
+      expect(await location(host.call)).toMatchObject({ locationCurrent: false });
+      expect(readFileSync(join(store.dataDir, 'conversations', id, 'messages.jsonl'), 'utf8')).toContain('From the backup');
+      const [copy] = Object.values(host.others);
+      expect((await loadMessages(copy.id, { strictRead: true })).map(message => message.id)).toEqual(computerLines.map(line => line.id));
+      expect(useHandoffStore.getState().epochs).toEqual(checked());
+    } finally { await office.close(); await live.close(); dispose(); }
+  });
+
+it('leaves an imported conversation the restored server shows on this computer to the person, as one that can be taken back', async () => {
+  const { store, dispose } = testStore();
+  const live = await connect(store);
+  const entry = host.entry;
+  try {
+    live.use();
+    const deviceId = host.deviceId;
+    host.entry = { ...host.entry, importedFrom: { schemaVersion: 1, importedAt: 1 } };
+    useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
+    // The computer mirrored the imported conversation to this server before the backup.
+    allowConversationMirror(host.serverId, deviceId, id);
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+      VALUES(?,'Notes','device','epoch-of-the-backup',?,'finished',1,2)`).run(id, deviceId);
+    mkdirSync(join(store.dataDir, 'conversations', id), { recursive: true });
+    writeComputerLines();
+    host.call.mockClear();
+    await resumePendingHandoffs();
+    waitsForThePerson();
+    // The copy of the server's conversation is read again and taken back like any other; what was imported is in the copy beside it.
+    expect(host.entry).not.toHaveProperty('importedFrom');
+    expect(useChatStore.getState().conversationIndex[id]).not.toHaveProperty('importedFrom');
+    expect(Object.values(host.others)).toMatchObject([{ readOnly: false, importedFrom: { schemaVersion: 1, importedAt: 1 } }]);
+  } finally { host.entry = entry; await live.close(); dispose(); }
+});
+
+it('keeps a read-only copy read-only while the server has no room for its mirror, and writes it once a later connection mirrors it', async () => {
+  const { store, dispose } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    const deviceId = host.deviceId;
+    // The restored backup shows the conversation in the cloud; this computer holds its transfer record and a read-only copy.
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,origin_device_id,created_at,updated_at)
+      VALUES(?,'Notes','cloud','epoch-of-the-backup','finished','standard',?,1,2)`).run(id, deviceId);
+    mkdirSync(join(store.dataDir, 'conversations', id), { recursive: true });
+    host.entry = { ...host.entry, readOnly: true };
+    useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
+    useHandoffStore.setState({ conversations: { [id]: 'cloud' }, sent: { [id]: sentMove(queued) } });
+    writeComputerLines();
+    await reclaim(live.desk, store);
+    // The computer's other mirrors fill its room on the server.
+    const reservation = PENDING_MIRROR_PREFIX + 'conversation-9';
+    store.db.prepare('INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,1,?)').run(reservation, String(2 * 1024 ** 3), deviceId);
+    await resumePendingHandoffs();
+    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true });
+    expect(await location(host.call)).not.toHaveProperty('receivedLines');
+    expect(host.entry.readOnly).toBe(true);
+    expect(useHandoffStore.getState().sent).toHaveProperty(id);
+    expect(getQueuedInputs(id)).toEqual([]);
+    store.db.prepare('DELETE FROM settings WHERE key=?').run(reservation);
+    await resumePendingHandoffs();
+    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true, receivedLines: computerLines.length });
+    expect(host.entry.readOnly).toBe(false);
+    expect(getQueuedInputs(id).map(input => input.text)).toEqual(['Check the numbers.']);
+    expect(useHandoffStore.getState().sent).toEqual({});
+  } finally { await live.close(); dispose(); }
+});
+
+it.each([
+  ['zh-CN', 'Notes（这台电脑上的副本）'],
+  ['en-US', 'Notes (copy on this computer)'],
+] as const)('saves a local copy with its messages when a conversation released after a restore was sent to in the cloud (%s)', async (locale, expectedTitle) => {
+  const previousLocale = getLanguageSetting();
+  setLanguage(locale);
+  const { store, dispose } = testStore();
+  const live = await connect(store);
+  const office = await openFileSession(store, { router: live.router, events: live.events, name: 'Office' });
+  try {
+    live.use();
+    const holder = registerDevice(store, { publicKey: 'holder', name: 'Studio', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,origin_device_id,status,created_at,updated_at)
+      VALUES(?,'Notes','device','epoch-of-the-backup',?,?,'running',1,2)`).run(id, holder.deviceId, holder.deviceId);
+    const serverDir = join(store.dataDir, 'conversations', id);
+    mkdirSync(serverDir, { recursive: true });
+    const backupLine = { id: 'backup-1', role: 'user', content: 'Before the backup', timestamp: 1 };
+    writeFileSync(join(serverDir, 'messages.jsonl'), JSON.stringify(backupLine) + '\n');
+    // 1. After the restore, the removal of its computer releases the conversation to the cloud.
+    removeDevices(store, [holder.deviceId]);
+    // 2. This computer holds a writable copy with content written after the backup.
+    const localLines = [
+      backupLine,
+      { id: 'local-after-backup', role: 'user', content: 'Written on this computer after the backup', timestamp: 3 },
+    ];
+    files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), localLines.map(line => JSON.stringify(line) + '\n').join(''));
+    const bindings = { triggerId: 'trigger-1', scheduledTaskId: 'schedule-1', imChannelId: 'im-1', imPlatform: 'feishu' };
+    host.entry = { ...host.entry, ...bindings };
+    // 3. Someone sends a message in the cloud, setting the place under the current data number.
+    expect(await office.client.call('tasks.send', sendParams(id, 'Continue in the cloud'))).toMatchObject({ ok: true });
+    // 4. This computer connects: its copy is saved as a new local conversation before the original becomes read-only.
+    // The in-process server switched the shared i18n singleton to its synced settings language when the run started.
+    setLanguage(locale);
+    await resumePendingHandoffs();
+    const copies = Object.values(host.others);
+    expect(copies).toHaveLength(1);
+    const [copy] = copies;
+    expect(copy.id).not.toBe(id);
+    expect(copy.title).toBe(expectedTitle);
+    expect(copy.readOnly).toBe(false);
+    // The schedule, trigger and IM channel stay with the original conversation.
+    for (const key of Object.keys(bindings)) expect(copy).not.toHaveProperty(key);
+    expect(host.entry).toMatchObject(bindings);
+    expect(useChatStore.getState().conversationIndex[copy.id]).toMatchObject({ id: copy.id, title: expectedTitle, readOnly: false });
+    const savedMessages = await loadMessages(copy.id, { strictRead: true });
+    expect(savedMessages.map(m => ({ id: m.id, role: m.role, content: m.content }))).toEqual([
+      { id: 'backup-1', role: 'user', content: 'Before the backup' },
+      { id: 'local-after-backup', role: 'user', content: 'Written on this computer after the backup' },
+    ]);
+    expect(host.entry.readOnly).toBe(true);
+    expect(useChatStore.getState().conversationIndex[id].readOnly).toBe(true);
+    expect(useHandoffStore.getState().conversations[id]).toBe('cloud');
+  } finally {
+    const { triggerId: _trigger, scheduledTaskId: _schedule, imChannelId: _im, imPlatform: _platform, ...entry } = host.entry;
+    host.entry = entry;
+    setLanguage(previousLocale);
+    await office.close();
+    await live.close();
+    dispose();
+  }
+});
+
+it('does not save a local copy when the server already holds every message of the computer copy', async () => {
+  const { store, dispose } = testStore();
+  const live = await connect(store);
+  const office = await openFileSession(store, { router: live.router, events: live.events, name: 'Office' });
+  try {
+    live.use();
+    const holder = registerDevice(store, { publicKey: 'holder', name: 'Studio', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,origin_device_id,status,created_at,updated_at)
+      VALUES(?,'Notes','device','epoch-of-the-backup',?,?,'running',1,2)`).run(id, holder.deviceId, holder.deviceId);
+    const serverDir = join(store.dataDir, 'conversations', id);
+    mkdirSync(serverDir, { recursive: true });
+    const backupLine = { id: 'backup-1', role: 'user', content: 'Before the backup', timestamp: 1 };
+    const cloudLine = { id: 'cloud-2', role: 'user', content: 'Continue in the cloud', timestamp: 4 };
+    writeFileSync(join(serverDir, 'messages.jsonl'), [backupLine, cloudLine].map(line => JSON.stringify(line) + '\n').join(''));
+    removeDevices(store, [holder.deviceId]);
+    files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), JSON.stringify(backupLine) + '\n');
+    expect(await office.client.call('tasks.send', sendParams(id, 'Continue in the cloud'))).toMatchObject({ ok: true });
+    host.call.mockClear();
+    await resumePendingHandoffs();
+    expect(host.call).toHaveBeenCalledWith('conversations.read', expect.objectContaining({ id }));
+    expect(Object.values(host.others)).toEqual([]);
+    expect(host.entry.readOnly).toBe(true);
+    expect(useHandoffStore.getState().conversations[id]).toBe('cloud');
+  } finally {
+    await office.close();
+    await live.close();
+    dispose();
+  }
+});
+
+it('keeps the original conversation writable when saving the local copy fails, and handles it on the next connection', async () => {
+  const { store, dispose } = testStore();
+  const live = await connect(store);
+  const office = await openFileSession(store, { router: live.router, events: live.events, name: 'Office' });
+  try {
+    live.use();
+    const holder = registerDevice(store, { publicKey: 'holder', name: 'Studio', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,origin_device_id,status,created_at,updated_at)
+      VALUES(?,'Notes','device','epoch-of-the-backup',?,?,'running',1,2)`).run(id, holder.deviceId, holder.deviceId);
+    const serverDir = join(store.dataDir, 'conversations', id);
+    mkdirSync(serverDir, { recursive: true });
+    const backupLine = { id: 'backup-1', role: 'user', content: 'Before the backup', timestamp: 1 };
+    writeFileSync(join(serverDir, 'messages.jsonl'), JSON.stringify(backupLine) + '\n');
+    removeDevices(store, [holder.deviceId]);
+    const localLines = [
+      backupLine,
+      { id: 'local-after-backup', role: 'user', content: 'Written on this computer after the backup', timestamp: 3 },
+    ];
+    files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), localLines.map(line => JSON.stringify(line) + '\n').join(''));
+    expect(await office.client.call('tasks.send', sendParams(id, 'Continue in the cloud'))).toMatchObject({ ok: true });
+    const originalSet = files.set.bind(files);
+    let failed = false;
+    files.set = ((key: string, value: string) => {
+      if (!failed && !key.includes(id)) {
+        failed = true;
+        throw new Error('Disk write failed');
+      }
+      return originalSet(key, value);
+    }) as typeof files.set;
+    try {
+      await resumePendingHandoffs();
+      expect(failed).toBe(true);
+      expect(host.entry.readOnly).toBe(false);
+      expect(useHandoffStore.getState().conversations[id]).not.toBe('cloud');
+      expect(Object.values(host.others)).toEqual([]);
+    } finally {
+      files.set = originalSet;
+    }
+    await resumePendingHandoffs();
+    expect(Object.values(host.others)).toHaveLength(1);
+    expect(host.entry.readOnly).toBe(true);
+    expect(useHandoffStore.getState().conversations[id]).toBe('cloud');
+  } finally {
+    await office.close();
+    await live.close();
+    dispose();
+  }
+});

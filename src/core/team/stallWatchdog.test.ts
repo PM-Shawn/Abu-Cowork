@@ -51,6 +51,14 @@ describe('team stall watchdog (lease expiry, one hand-off at a time)', () => {
     expect(findStalledDispatches(now)).toEqual([]);
   });
 
+  it('never cancels or notifies for a read-only team execution', () => {
+    useChatStore.setState({ conversations: { team: { ...conversation('team', 't1'), readOnly: true } } });
+    useTaskExecutionStore.setState({ executions: { team: execution('team', MIN, []) } });
+    expect(runStallCheck((STALL_STOP_MINUTES + 2) * MIN)).toBe(0);
+    expect(requestDispatchCancel).not.toHaveBeenCalled();
+    expect(notifyTeamStallStopped).not.toHaveBeenCalled();
+  });
+
   it('stops a stalled hand-off once, with a reason the leader can read, and notifies', () => {
     const now = 100 * MIN;
     const old = now - STALL_STOP_MINUTES * MIN;

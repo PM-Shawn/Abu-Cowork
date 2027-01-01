@@ -1,4 +1,5 @@
-import { memo, useRef, useState } from 'react';
+import { memo, useRef, useState, type ReactNode } from 'react';
+import { cn } from '@/lib/utils';
 import { Button } from '@/components/ds/button';
 import { Pressable } from '@/components/ds/pressable';
 import { format, useI18n } from '@/i18n';
@@ -14,6 +15,8 @@ import TurnUndoDialog from './TurnUndoDialog';
 
 /** File rows shown before the rest is asked for. */
 const MAX_ROWS_SHOWN = 4;
+
+const CARD = 'overflow-hidden rounded-panel border border-separator bg-surface';
 
 function changeStatusLabel(t: TranslationDict, status: TurnChangedFile['status']): string {
   if (status === 'created') return t.chat.changeCreated;
@@ -64,10 +67,15 @@ function rowMark(t: TranslationDict, record: TurnUndoRecord | null, path: string
  * A turn with a file to restore has one button beside the title: it undoes the
  * turn's file changes or, once the turn is undone, puts them back. Either asks
  * first, with the plan read at that moment.
+ *
+ * The write-back of a cloud task passes `notes`, what it did besides changing
+ * files; they close the card, and are a card of their own for a write-back
+ * that changed no file (`loopId` null, or a turn with no entry).
  */
-function ChangedFilesCard({ conversationId, loopId }: { conversationId: string; loopId: string }) {
+function ChangedFilesCard({ conversationId, loopId: turnLoopId, notes }: { conversationId: string; loopId: string | null; notes?: ReactNode }) {
   const { t } = useI18n();
-  const entry = useTurnChangesEntry(conversationId, loopId, true);
+  const loopId = turnLoopId ?? '';
+  const entry = useTurnChangesEntry(conversationId, loopId, turnLoopId !== null);
   const many = entry !== null && entry.total > 1;
   const restorable = (entry?.restorable ?? 0) > 0;
   const record = useTurnUndoRecord(conversationId, loopId, restorable);
@@ -83,7 +91,7 @@ function ChangedFilesCard({ conversationId, loopId }: { conversationId: string; 
   const [questionOpen, setQuestionOpen] = useState(false);
   const planning = useRef(false);
 
-  if (!entry) return null;
+  if (!entry) return notes ? <div data-testid="write-back-notes" className={cn('mt-2', CARD)}>{notes}</div> : null;
   if (undone && !record) return null;
 
   const tabTitle = many
@@ -153,13 +161,13 @@ function ChangedFilesCard({ conversationId, loopId }: { conversationId: string; 
   };
 
   return (
-    <div data-testid="changed-files-card" className="mt-2 overflow-hidden rounded-panel border border-separator bg-surface">
+    <div data-testid="changed-files-card" className={cn('mt-2', CARD)}>
       <div className="flex items-center">
         <Pressable
           onClick={() => open(0)}
           className="peer flex min-w-0 flex-1 items-center gap-3 px-3 py-2 text-left text-ui text-label transition-colors duration-fast hover:bg-fill-hover"
         >
-          <span className="min-w-0 flex-1 truncate">{title}</span>
+          <span className="min-w-0 flex-1 truncate" title={undone || undoneWithoutCopies ? undoneName : many ? undefined : entry.firstFile}>{title}</span>
           {entry.added + entry.deleted > 0 && <LineCounts added={entry.added} deleted={entry.deleted} />}
         </Pressable>
         {restorable && (
@@ -213,6 +221,7 @@ function ChangedFilesCard({ conversationId, loopId }: { conversationId: string; 
           </Pressable>
         </div>
       )}
+      {notes && <div className="border-t border-separator">{notes}</div>}
       {question && (
         <TurnUndoDialog
           open={questionOpen}

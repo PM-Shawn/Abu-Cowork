@@ -14,12 +14,11 @@ import { LAYER_FADE_MS } from './styles';
 
 interface PendingDiscard { onDiscard: () => void; onKeep?: () => void }
 
-function FakeLayer({ name, kind, dirty = false, busy = false, urgent = false, defaultOpen = false, onOpenChange, children }: {
+function FakeLayer({ name, kind, dirty = false, busy = false, defaultOpen = false, onOpenChange, children }: {
   name: string;
   kind: LayerKind;
   dirty?: boolean;
   busy?: boolean;
-  urgent?: boolean;
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
   children?: ReactNode;
@@ -43,7 +42,7 @@ function FakeLayer({ name, kind, dirty = false, busy = false, urgent = false, de
         },
         escape: () => setOpen(false),
       }
-    : undefined, urgent);
+    : undefined);
   const shown = open && !held;
   // This layer has no fade: it has left the page as soon as it is no longer shown or no longer
   // rendered, and says so the way a ds layer does once its fade has ended.
@@ -754,7 +753,6 @@ function spy(log: string[], name: string, kind: LayerKind, options: {
   ancestors?: string[];
   dirty?: boolean;
   busy?: boolean;
-  urgent?: boolean;
 } = {}): Spy {
   // `painted`: the layer's content is still on the page after it closed (it fades out).
   const state = { dirty: options.dirty ?? false, busy: options.busy ?? false, painted: false };
@@ -773,7 +771,6 @@ function spy(log: string[], name: string, kind: LayerKind, options: {
     id: name,
     kind,
     ancestors: options.ancestors ?? [],
-    urgent: options.urgent ?? false,
     returnFocus: { current: null },
     close: () => { log.push(`${name}.close`); },
     escape: () => { log.push(`${name}.escape`); },
@@ -1383,18 +1380,18 @@ describe('approval layers', () => {
     expect(log).toEqual(['form.close']);
   });
 
-  it('puts an urgent approval at the front of the line, and never in place of the one on screen', () => {
+  it('shows the approvals in line in the order they arrived, and none in place of the one on screen', () => {
     const log: string[] = [];
     const { registry } = mountRegistry();
     registry.register(spy(log, 'command', 'approval').entry);
     registry.register(spy(log, 'file', 'approval').entry);
-    registry.register(spy(log, 'workspace', 'approval', { urgent: true }).entry);
+    registry.register(spy(log, 'workspace', 'approval').entry);
     expect(log).toEqual(['file.hold', 'workspace.hold']);
 
     registry.unregister('command');
-    expect(log).toEqual(['file.hold', 'workspace.hold', 'workspace.release', 'command.focusTaken']);
-    registry.unregister('workspace');
-    expect(calls(log, 'file')).toEqual(['file.hold', 'file.release']);
+    expect(log).toEqual(['file.hold', 'workspace.hold', 'file.release', 'command.focusTaken']);
+    registry.unregister('file');
+    expect(calls(log, 'workspace')).toEqual(['workspace.hold', 'workspace.release']);
   });
 
   it('never shows nor releases an approval that left the line before its turn', () => {
@@ -1605,13 +1602,13 @@ describe('approval layers', () => {
   it('never closes an approval, whatever arrives or leaves around it', () => {
     const log: string[] = [];
     const { registry } = mountRegistry();
-    const approvals = ['shown', 'queued', 'urgent', 'asking', 'kept', 'nested-owner'];
+    const approvals = ['shown', 'queued', 'last', 'asking', 'kept', 'nested-owner'];
     const closed = () => log.filter((line) => line.endsWith('.close') && approvals.some((name) => line === `${name}.close`));
 
     // On screen, with every other kind arriving and leaving.
     registry.register(spy(log, 'shown', 'approval').entry);
     registry.register(spy(log, 'queued', 'approval').entry);
-    registry.register(spy(log, 'urgent', 'approval', { urgent: true }).entry);
+    registry.register(spy(log, 'last', 'approval').entry);
     registry.register(spy(log, 'dialog', 'dialog').entry);
     registry.register(spy(log, 'dirty', 'dialog', { dirty: true }).entry);
     registry.register(spy(log, 'busy', 'dialog', { busy: true }).entry);
@@ -1628,7 +1625,7 @@ describe('approval layers', () => {
     registry.unregister('queued');
     registry.unregister('shown');
     registry.left('shown');
-    registry.unregister('urgent');
+    registry.unregister('last');
     expect(closed()).toEqual([]);
 
     // Asking over unsaved input: discard, keep, the dialog leaving, another dialog and another approval arriving.
@@ -1768,13 +1765,13 @@ describe('approval layers on the page', () => {
     expect(onSecond.mock.calls).toEqual([[true], [false]]);
   });
 
-  it('shows queued approvals one at a time, the urgent one first', () => {
+  it('shows queued approvals one at a time, in the order they arrived', () => {
     function Queue({ shown }: { shown: boolean }) {
       return (
         <LayerProvider>
           {shown && <FakeLayer name="command" kind="approval" defaultOpen />}
           <FakeLayer name="file" kind="approval" />
-          <FakeLayer name="workspace" kind="approval" urgent />
+          <FakeLayer name="workspace" kind="approval" />
         </LayerProvider>
       );
     }
@@ -1786,10 +1783,10 @@ describe('approval layers on the page', () => {
     expect(screen.queryByTestId('workspace')).toBeNull();
 
     view.rerender(<Queue shown={false} />);
-    expect(screen.getByTestId('workspace')).toBeInTheDocument();
-    expect(screen.queryByTestId('file')).toBeNull();
-    act(() => { screen.getByText('close workspace').click(); });
     expect(screen.getByTestId('file')).toBeInTheDocument();
+    expect(screen.queryByTestId('workspace')).toBeNull();
+    act(() => { screen.getByText('close file').click(); });
+    expect(screen.getByTestId('workspace')).toBeInTheDocument();
   });
 });
 

@@ -45,6 +45,14 @@ describe('new permission execution gate', () => {
   it.each(['read-only', 'interactive', 'upload', 'scripting'] as const)('blocks high-risk unattended %s even with explicit allow', (opClass) => {
     expect(evaluateBrowserPermissionGate({ ...base, opClass, runMode: 'unattended', highRisk: true }).denialReason).toBe('high-risk-site');
   });
+  it('can pause unattended operations on a high-risk site for the user to complete payment', () => {
+    const highRiskFacts = { ...base, highRisk: true, highRiskDisposition: 'pauseForPayment' } as const;
+    expect(evaluateBrowserPermissionGate({ ...highRiskFacts, runMode: 'unattended' }))
+      .toMatchObject({ outcome: 'pauseForPayment', denialReason: null, ask: null });
+    expect(evaluateBrowserPermissionGate(highRiskFacts).ask?.channel).toBe('dialog');
+    expect(evaluateBrowserPermissionGate({ ...highRiskFacts, runMode: 'unattended', configured: { decision: 'deny', source: 'site-block' } }))
+      .toMatchObject({ outcome: 'deny', denialReason: 'site-denied' });
+  });
   it('allows reading a login wall but refuses unattended state changes there', () => {
     expect(evaluateBrowserPermissionGate({ ...base, opClass: 'read-only', runMode: 'unattended', loginRequired: true }).outcome).toBe('allow');
     expect(evaluateBrowserPermissionGate({ ...base, runMode: 'unattended', loginRequired: true }).denialReason).toBe('login-required');

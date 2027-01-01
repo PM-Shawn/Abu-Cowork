@@ -6,9 +6,11 @@
  * back to the placeholder even though a plan existed one turn earlier. It now
  * keeps showing the most recent execution that actually has planned steps.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@testing-library/react';
-import { initLanguage } from '@/i18n';
+import { getI18n, initLanguage } from '@/i18n';
+import { cloudConnection } from '@/core/cloud/connection';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import TaskProgressPanel from './TaskProgressPanel';
 import { useChatStore } from '@/stores/chatStore';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
@@ -40,8 +42,71 @@ function titleButton() {
 describe('TaskProgressPanel', () => {
   beforeEach(() => {
     initLanguage('en-US');
-    useChatStore.setState({ activeConversationId: 'conv-1' });
+    useChatStore.setState({ activeConversationId: 'conv-1', conversations: {} });
     useTaskExecutionStore.setState({ executions: {} });
+  });
+
+  it.each([
+    ['local', undefined], ['cloud', 'running'], ['cloud', 'waiting'], ['cloud', 'queued'], ['cloud', 'retrying'],
+  ] as const)('shows the latest accepted report_plan and its progress in a %s conversation (%s)', (location, state = 'running') => {
+    const cloud = location === 'cloud';
+    const server = { serverId: 's', deviceId: 'd', serverName: 'Office', serverEndpointId: 'endpoint' };
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ status: 'connected', revision: 1, server });
+    try {
+      if (cloud) {
+        useCloudTaskStore.getState().link('conv-1', 'remote', 's');
+        useCloudTaskStore.getState().applyRunState({ conversationId: 'remote', state, runId: 'loop-current' }, 's');
+      }
+      useTaskExecutionStore.setState({ executions: { old: makeExec('old', 1, ['Earlier execution']),
+        current: { ...makeExec('current', 2, []), status: 'running' } } });
+      useChatStore.setState({ conversations: { 'conv-1': {
+        id: 'conv-1', title: 'Report', readOnly: cloud, createdAt: 1, updatedAt: 2, status: cloud ? 'idle' : 'running',
+        messages: [{ id: 'm', role: 'assistant', content: '', timestamp: 2, loopId: 'loop-current',
+          plannedSteps: [{ index: 1, description: 'Earlier snapshot', status: 'pending' }],
+          toolCalls: [{ id: 'plan', name: 'report_plan', hidden: true, result: getI18n().toolResult.memory.planApproved,
+            input: { steps: [{ content: 'Read notes', status: 'completed' }, { content: 'Draft report', status: 'in_progress' }] } }],
+        }],
+      } } });
+      render(<TaskProgressPanel />);
+      expect(screen.getByText('Read notes')).toBeVisible();
+      expect(screen.getByText('Draft report').closest('li')).toHaveAttribute('aria-current', 'step');
+      expect(screen.getByText('1/2')).toBeVisible();
+      expect(titleButton().querySelector('[data-ds-spinner]')).toBeInTheDocument();
+      expect(screen.queryByText(/Earlier/)).toBeNull();
+    } finally {
+      cleanup();
+      vi.restoreAllMocks();
+      useCloudTaskStore.setState({ links: {}, conversations: {} });
+    }
+  });
+
+  it.each(['local', 'cloud'])('keeps the completed plan still during a later %s run without a plan', location => {
+    const cloud = location === 'cloud';
+    const server = { serverId: 's', deviceId: 'd', serverName: 'Office', serverEndpointId: 'endpoint' };
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ status: 'connected', revision: 1, server });
+    try {
+      if (cloud) {
+        useCloudTaskStore.getState().link('conv-1', 'remote', 's');
+        useCloudTaskStore.getState().applyRunState({ conversationId: 'remote', state: 'running', runId: 'loop-next' }, 's');
+      } else {
+        useTaskExecutionStore.setState({ executions: { next: { ...makeExec('next', 3, []), status: 'running' } } });
+      }
+      useChatStore.setState({ conversations: { 'conv-1': {
+        id: 'conv-1', title: 'Report', readOnly: cloud, createdAt: 1, updatedAt: 3, status: 'running',
+        messages: [{ id: 'm', role: 'assistant', content: '', timestamp: 2, loopId: 'loop-old',
+          toolCalls: [{ id: 'plan', name: 'report_plan', result: getI18n().toolResult.memory.planApproved,
+            input: { steps: [{ content: 'Draft report', status: 'completed' }] } }],
+        }, { id: 'next', role: 'user', content: 'Next', timestamp: 3, loopId: 'loop-next' }],
+      } } });
+      render(<TaskProgressPanel />);
+      expect(screen.getByText('Draft report')).toBeVisible();
+      expect(screen.getByText('1/1')).toBeVisible();
+      expect(titleButton().querySelector('[data-ds-spinner]')).toBeNull();
+    } finally {
+      cleanup();
+      vi.restoreAllMocks();
+      useCloudTaskStore.setState({ links: {}, conversations: {} });
+    }
   });
 
   it('keeps showing the most recent execution WITH planned steps', () => {
@@ -116,6 +181,9 @@ describe('TaskProgressPanel', () => {
   // spinner, on the title row. The step being worked on is marked as the current
   // step and stays still.
   it('shows one spinner on the title row while the execution is live', () => {
+    useChatStore.setState({ conversations: { 'conv-1': {
+      id: 'conv-1', title: 'Report', createdAt: 1, updatedAt: 2, status: 'running', messages: [],
+    } } });
     useTaskExecutionStore.setState({
       executions: {
         e1: {

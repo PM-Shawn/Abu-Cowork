@@ -29,7 +29,7 @@ describe('V56 image-generation watermark setting', () => {
     expect(migrated.imageGeneration).toBeUndefined();
   });
 
-  it('writes a V55 store back at version 56 with the watermark on, and keeps a later choice to turn it off', async () => {
+  it('upgrades a V55 store with the watermark on and keeps a later choice to turn it off', async () => {
     // The settings store saves under a web lock; run each save as soon as it is asked for.
     let queue: Promise<unknown> = Promise.resolve();
     vi.stubGlobal('navigator', {
@@ -48,7 +48,7 @@ describe('V56 image-generation watermark setting', () => {
       await useSettingsStore.persist.rehydrate();
       await queue;
       const upgraded = JSON.parse(localStorage.getItem('abu-settings')!);
-      expect(upgraded.version).toBe(56);
+      expect(upgraded.version).toBe(57);
       expect(upgraded.state.imageGeneration).toEqual({ backends: [], watermark: true });
 
       useSettingsStore.getState().setImageGenWatermark(false);
@@ -56,7 +56,7 @@ describe('V56 image-generation watermark setting', () => {
       await useSettingsStore.persist.rehydrate();
       await queue;
       const reopened = JSON.parse(localStorage.getItem('abu-settings')!);
-      expect(reopened.version).toBe(56);
+      expect(reopened.version).toBe(57);
       expect(reopened.state.imageGeneration.watermark).toBe(false);
       expect(useSettingsStore.getState().imageGeneration.watermark).toBe(false);
     } finally {

@@ -4,6 +4,8 @@
 import { act, cleanup, fireEvent, render as renderBare, screen, waitFor } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { exists as fileExists } from '@tauri-apps/plugin-fs';
+import { loadLocalImage } from '@/utils/pathUtils';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { initLanguage } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
@@ -17,13 +19,6 @@ const exists = vi.fn<(path: string) => Promise<boolean>>();
 vi.mock('@/core/tools/fsBridge', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/core/tools/fsBridge')>()),
   exists: (path: string) => exists(path),
-}));
-
-vi.mock('@/core/session/outputSnapshots', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/core/session/outputSnapshots')>()),
-  resolveFileSource: vi.fn(async (_conversationId: unknown, filePath: string) => ({
-    status: 'available', path: filePath, isFromSnapshot: false,
-  })),
 }));
 
 vi.mock('@/utils/pathUtils', async (importOriginal) => ({
@@ -343,6 +338,45 @@ describe('MessageGroup file cards', () => {
   });
 
   describe('turn without the declared marker', () => {
+    beforeEach(() => {
+      vi.mocked(fileExists).mockClear().mockImplementation(async (path) => /\.(docx|md)$/.test(String(path)));
+      vi.mocked(loadLocalImage).mockClear();
+    });
+
+    afterEach(() => { vi.mocked(fileExists).mockReset().mockResolvedValue(false); });
+
+    it.each([
+      ['//host/share/报告.docx', 'text'],
+      ['//host/share/图.png', 'text'],
+      ['//host/share/output.docx', 'tool'],
+    ])('shows no card for a network share named in an earlier reply (%s, %s)', async (path, source) => {
+      const messages = source === 'tool'
+        ? turn([writeCall(path)], { declared: false })
+        : turn([], { declared: false, answer: '已保存到 ' + path });
+      setConversation(messages);
+
+      render(<MessageGroup conversationId={CONVERSATION_ID} messages={messages} isLastGroup />);
+      await act(async () => {});
+
+      expect(fileExists).not.toHaveBeenCalledWith(path);
+      expect(exists).not.toHaveBeenCalledWith(path);
+      expect(loadLocalImage).not.toHaveBeenCalledWith(path);
+      expect(cardButtons()).toHaveLength(0);
+      expect(screen.queryByRole('img', { name: '图.png' })).toBeNull();
+    });
+
+    it('keeps the card of a local file named in an earlier reply', async () => {
+      const messages = turn([], { declared: false, answer: '已保存到 /workspace/报告.docx' });
+      setConversation(messages);
+
+      render(<MessageGroup conversationId={CONVERSATION_ID} messages={messages} isLastGroup />);
+      await act(async () => {});
+
+      expect(fileExists).toHaveBeenCalledWith('/workspace/报告.docx');
+      expect(screen.getByTitle('报告.docx')).toBeInTheDocument();
+      expect(cardButtons()).toHaveLength(1);
+    });
+
     it('still infers a card from a written file', async () => {
       const messages = turn([writeCall('/ws/report.md')], { declared: false });
       setConversation(messages);

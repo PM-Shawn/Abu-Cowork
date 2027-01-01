@@ -225,6 +225,7 @@ export default defineConfig([
   globalIgnores([
     '.agent/',
     'dist',
+    'server/dist', // esbuild output of scripts/build-server.mjs and scripts/build-worker.mjs
     'dist-electron-spike', // vite build output for the Electron shell (bundled, never hand-edited)
     'release-electron', // electron-builder packaged output
     'release-electron-e2e', // pre-fuse packaged clone used only by local Playwright smoke tests
@@ -235,10 +236,14 @@ export default defineConfig([
     '.wt-*/',
     '.claude/worktrees/',
     'sidecar/index.mjs',
+    // scripts/build-server.mjs bundles the server program here the same way.
+    'server/dist',
     // electron/generated/ holds esbuild output too (scripts/gen-ledger-reader.mjs
     // bundles src/core/session/ledgerReader.ts for the main process). Generated,
     // tracked, never hand-edited — same treatment as the bundle above.
     'electron/generated',
+    // Runtimes that `npm run setup:electron-dev` downloads (Python and its packages).
+    'electron/.runtime/',
     'abu-browser-bridge/dist',
     'electron/browser-runtime/dist',
     'electron/chrome-bridge-runtime/dist',
@@ -258,6 +263,25 @@ export default defineConfig([
     ignores: [DESIGN_SYSTEM_LIBRARY],
     rules: {
       'no-restricted-imports': ['error', DESIGN_IMPORT_RESTRICTION],
+    },
+  },
+  {
+    files: [
+      'src/core/{goal,scheduler,trigger}/**/*.{ts,tsx}',
+      'src/core/safety/reviewer.ts',
+    ],
+    ignores: ['**/desktopPorts.ts', '**/*.test.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        ...DESIGN_IMPORT_RESTRICTION,
+        patterns: [
+          ...DESIGN_IMPORT_RESTRICTION.patterns,
+          {
+            group: ['@/stores', '@/stores/**', '@/components', '@/components/**', '**/stores/**', '**/components/**'],
+            message: 'Background runtime code must use host ports for stores and UI.',
+          },
+        ],
+      }],
     },
   },
   // Interface code: the size, value and structure groups.

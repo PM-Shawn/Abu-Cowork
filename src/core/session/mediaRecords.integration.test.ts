@@ -58,6 +58,25 @@ describe('media message records', () => {
     expect(message.imageEditRequest).toEqual(request);
   });
 
+  it('branches a cloud edit as a message of its words, since its pictures stay on the server', () => {
+    const cloud: ImageEditRequest = { ...request, id: request.messageId, attachmentRefs: request.attachmentRefs.map(item => ({
+      ...item, fileRef: { ...item.fileRef, originalPath: `/workspace/.abu-attachments/${request.messageId}/image-edit-${item.kind}.png` },
+    })) };
+    const tool = { id: 'edit-tool', name: 'edit_image', input: { request_id: cloud.id }, result: 'Image saved to: /workspace/abu-image-1.png' };
+    const reply: Message = { id: 'reply', role: 'assistant', content: 'Ready', timestamp: 2, toolCalls: [tool] };
+    let sequence = 0;
+    const child = buildConversationBranchHistory({
+      sourceConversationId: 'conversation-1', childConversationId: 'child', sourceTitle: 'Images',
+      messages: [{ ...message, runState: 'completed', imageEditRequest: cloud }, reply], targetMessageId: reply.id,
+      accessAllowed: true, createId: kind => `child-${kind}-${++sequence}`,
+    });
+    expect(child.messages[0]).toMatchObject({ content: request.prompt, inheritedFromBranch: true });
+    expect(child.messages[0]).not.toHaveProperty('imageEditRequest');
+    expect(child.messages[1].toolCalls![0].result).toBe(tool.result);
+    const ledgerText = child.messages.map(value => serializeLedgerPut('child', value, undefined, options)).join('');
+    expect(projectLedger({ ledgerText }).messages).toHaveLength(2);
+  });
+
   it.each([true, false])('keeps tool request references consistent when their inputs share identity: %s', shared => {
     const input = { request_id: request.id };
     const tool = { id: 'edit-tool', name: 'edit_image', input, result: 'Completed' };

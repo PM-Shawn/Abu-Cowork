@@ -24,7 +24,7 @@ export interface MockRequest {
 
 export type MockReplyPlan =
   /** `chunks`: how many streamed deltas carry the text (default 2). */
-  | { kind: 'complete'; responseText: string; chunks?: number }
+  | { kind: 'complete'; responseText: string; chunks?: number; afterChunk?: (index: number) => Promise<void> }
   | {
       arguments: Record<string, unknown>;
       kind: 'tool-call';
@@ -165,8 +165,10 @@ export async function startOpenAiMock(
     res.once('close', () => activeResponses.delete(res));
 
     const requestUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    // A character split across two chunks decodes whole only when the stream decodes it.
+    req.setEncoding('utf8');
     let rawBody = '';
-    for await (const chunk of req) rawBody += String(chunk);
+    for await (const chunk of req) rawBody += chunk;
 
     let body: unknown = rawBody;
     try {
@@ -294,7 +296,8 @@ export async function startOpenAiMock(
     // frame; preserve that ordering across the renderer's RAF token buffer.
     for (let start = 0; start < responseText.length; start += chunkLength) {
       res.write(sseChunk(responseText.slice(start, start + chunkLength), null));
-      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      if (replyPlan.afterChunk) await replyPlan.afterChunk(start / chunkLength);
+      else await new Promise<void>((resolve) => setTimeout(resolve, 50));
     }
     res.write(sseChunk('', 'stop'));
     res.end('data: [DONE]\n\n');

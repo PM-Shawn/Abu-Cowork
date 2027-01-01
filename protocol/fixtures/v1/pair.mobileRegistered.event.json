@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"event","params":{"seq":48,"type":"pair.mobileRegistered","payload":{"deviceId":"mobile-1","name":"Office phone","model":"Phone"}}}

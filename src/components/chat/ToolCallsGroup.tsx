@@ -12,6 +12,7 @@ import { readFileImagesAreViews } from '@/core/tools/fileRead';
 import { useChatStore } from '@/stores/chatStore';
 import { useImageLightboxStore } from '@/stores/imageLightboxStore';
 import { useI18n } from '@/i18n';
+import { deviceToolLabel } from '@/utils/toolLabels';
 import { getBaseName, loadLocalImage } from '@/utils/pathUtils';
 import { resolveOutputRefSource } from '@/core/session/outputSnapshots';
 import { cn } from '@/lib/utils';
@@ -99,7 +100,8 @@ export default function ToolCallsGroup({ toolCalls, conversationId }: ToolCallsG
   // When the in-flight tool is an ask_user_question awaiting the user, show a
   // static "waiting" state rather than a spinner — the model isn't working.
   const isAwaitingUserCurrent = !!currentTool && isAwaitingUser(currentTool);
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const currentName = deviceToolLabel(currentTool?.name, locale) ?? currentTool?.name;
 
   if (visibleToolCalls.length === 0) return null;
 
@@ -141,14 +143,14 @@ export default function ToolCallsGroup({ toolCalls, conversationId }: ToolCallsG
             ) : allCompleted ? (
               <span className="text-ui-sm text-label-secondary">
                 {totalCount === 1 ? (
-                  <span className="font-code">{currentTool?.name}</span>
+                  <span className="font-code">{currentName}</span>
                 ) : (
                   `${totalCount} tools completed`
                 )}
               </span>
             ) : (
               <span className="font-code text-ui-sm text-label truncate">
-                {currentTool?.name}
+                {currentName}
               </span>
             )}
           </div>
@@ -196,7 +198,7 @@ function ToolCallItem({
   isLast: boolean;
   conversationId?: string;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [showDetails, setShowDetails] = useState(false);
   const awaitingUser = isAwaitingUser(toolCall);
   const isExecuting = toolCall.isExecuting && !awaitingUser;
@@ -230,7 +232,7 @@ function ToolCallItem({
           "font-code text-ui-sm truncate flex-1",
           isCompleted || isExecuting || awaitingUser ? "text-label" : "text-label-tertiary"
         )}>
-          {toolCall.name}
+          {deviceToolLabel(toolCall.name, locale) ?? toolCall.name}
           {awaitingUser && (
             <span className="ml-2 font-sans text-caption text-label-secondary">
               · {t.userQuestion.waitingForAnswer}

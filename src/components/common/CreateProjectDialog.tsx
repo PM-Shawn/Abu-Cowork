@@ -16,6 +16,7 @@ import { focusIsOnWindow } from '@/components/toolbox/cardFocus';
 import { useI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { useProjectStore } from '@/stores/projectStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { getBaseName, joinPath } from '@/utils/pathUtils';
@@ -227,6 +228,7 @@ export default function CreateProjectDialog({
       }
 
       if (!finalFolder) return;
+      await registerProject(finalFolder);
 
       // The folder is there (made above, or chosen): the project is created even when the window
       // was closed meanwhile. A folder that was made stays on disk without a project only when

@@ -57,6 +57,16 @@ function ctx(files: ToolFileAccess, extra: Partial<ToolExecutionContext> = {}): 
 
 const refusal = (path: string) => format(getI18n().toolResult.file.errWriteNeedsRead, { path });
 
+it('refuses a remote file over 50 MiB before reading any contents', async () => {
+  const { files } = memoryFiles({ '/work/report.pdf': '' });
+  const original = await files.stat('/work/report.pdf');
+  vi.spyOn(files, 'stat').mockResolvedValue({ ...original, size: 50 * 1024 * 1024 + 1 });
+  const bytes = vi.spyOn(files, 'readFile');
+  expect(await readFileTool.execute({ path: '/work/report.pdf' }, ctx(files, { remoteDeviceRead: true })))
+    .toBe('Error: ' + getI18n().cloudRun.deviceFileTooLarge);
+  expect(bytes).not.toHaveBeenCalled();
+});
+
 describe('write_file — overwriting needs a read of the current version', () => {
   it('refuses to overwrite a file the agent has not read, and leaves it untouched', async () => {
     const { files, disk } = memoryFiles({ '/work/a.txt': 'user text' });

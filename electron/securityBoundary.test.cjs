@@ -9,6 +9,65 @@ const os = require('node:os');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
+test('cloud identity survives generic secret operations and forgetting a server', async (t) => {
+  fs.mkdirSync(path.join(process.cwd(), '.agent'), { recursive: true });
+  const dir = fs.mkdtempSync(path.join(process.cwd(), '.agent/cloud-key-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let readable = true;
+  const safeStorage = {
+    isEncryptionAvailable: () => true,
+    encryptString: (value) => Buffer.from(value),
+    decryptString: (value) => {
+      if (!readable) throw new Error('Keychain locked');
+      return value.toString();
+    },
+  };
+  const exports = {};
+  const scopedRequire = (name) => {
+    if (name === 'electron') return { safeStorage };
+    if (name === './appEnv.cjs') return { abuAppDataDir: () => dir };
+    return require(name);
+  };
+  const mod = { exports };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'secretStore.cjs'), 'utf8'), { module: mod, require: scopedRequire, Buffer, console });
+  const { initSecretStore, secretDispatch, deviceSecrets } = mod.exports;
+  initSecretStore({ isPackaged: true });
+  const { createCloudHost } = require('./cloud/linkHost.cjs');
+  const native = {
+    generateSecretKey: () => Buffer.alloc(32, 1),
+    LinkEndpoint: { bind: async () => ({ endpointId: 'public', close: async () => {} }) },
+  };
+  const host = createCloudHost({ native, secrets: deviceSecrets, dataDir: dir });
+  fs.writeFileSync(path.join(dir, 'server.json'), JSON.stringify({
+    deviceId: 'desktop', serverId: 'office', serverName: 'Office', serverEndpointId: 'registered',
+  }));
+  for (const action of ['link.open', 'bulk.download', 'bulk.upload', 'takeover.open', 'deviceSkills.list', 'deviceSkills.upload']) {
+    await assert.rejects(host.dispatch(action, { serverId: 'office', serverEndpointId: 'other' }), /paired server/i);
+    await assert.rejects(host.dispatch(action, { serverId: 'office', ownAddress: 'other' }), /paired server/i);
+  }
+  const upload = { kind: 'upload', transferId: 'skill-1', offset: 0 };
+  for (const header of [{ ...upload, kind: 'download' }, { ...upload, transferId: 'x'.repeat(1025) }]) {
+    await assert.rejects(host.dispatch('deviceSkills.upload', { serverId: 'office', sha256: 'a'.repeat(64), header }), /Invalid skill upload/);
+  }
+  await host.dispatch('device.describe');
+  const { assertAllowed } = require('./fsHost.cjs');
+  assert.throws(() => assertAllowed(path.join(dir, 'cloud', 'device.key')), /private/);
+  assert.throws(() => assertAllowed(path.join(dir, 'cloud', 'server.json')), /private/);
+  assert.throws(() => assertAllowed(dir, { remove: true }), /private/);
+  const key = 'cloud:deviceKey';
+  const original = deviceSecrets.get(key);
+  for (const command of ['secret_get', 'secret_set', 'secret_delete']) {
+    assert.throws(() => secretDispatch(command, { key, value: 'other' }), /private/);
+  }
+  secretDispatch('secret_clear_all');
+  await host.dispatch('server.forget');
+  assert.equal(deviceSecrets.get(key), original);
+  readable = false;
+  await assert.rejects(host.dispatch('device.describe'), /Keychain locked/);
+  readable = true;
+  assert.equal(deviceSecrets.get(key), original);
+});
+
 const {
   registerPrivilegedWebContents,
   assertTrustedIpcSender,
@@ -19,6 +78,121 @@ const {
   canonicalFilePage,
   isWindowsAbsolutePath,
 } = require('./securityBoundary.cjs');
+
+test('cloud startup and server lookup work without loading native networking', async () => {
+  const { createCloudHost } = require('./cloud/linkHost.cjs');
+  const host = createCloudHost({
+    get native() { throw new Error('unexpected native load'); },
+    dataDir: path.join(__dirname, 'unused-cloud-test-dir'),
+  });
+  assert.equal(await host.dispatch('server.get'), null);
+  await assert.rejects(host.dispatch('link.open', { serverId: 'unknown' }), /paired server/i);
+  await assert.rejects(host.dispatch('bulk.download', { serverId: 'unknown' }), /paired server/i);
+  await assert.rejects(host.dispatch('bulk.upload', { serverId: 'unknown', path: 'memory/note.md' }), /paired server/i);
+  await assert.rejects(host.dispatch('takeover.open', { serverId: 'unknown' }), /paired server/i);
+  await assert.rejects(host.dispatch('deviceSkills.list', { serverId: 'unknown', skills: [] }), /paired server/i);
+  await assert.rejects(host.dispatch('pair.register', { code: 'a'.repeat(256), ownAddress: null }), /pairing code/i);
+  await assert.rejects(host.dispatch('link.send', { linkId: 1, line: 'not json\n' }), /Invalid JSON/);
+  await assert.rejects(host.dispatch('link.send', { linkId: 1, line: '{"jsonrpc":"2.0","id":1,"result":"unexpected"}\n' }), /control request/i);
+  for (const action of ['server.save', 'pair.write', 'pair.read', 'pair.unseal']) {
+    await assert.rejects(host.dispatch(action), /unsupported action/);
+  }
+  await host.dispose();
+});
+
+test('preload sends success, refusal and approval replies through the cloud host', async t => {
+  const { createCloudHost, cloudReply } = require('./cloud/linkHost.cjs');
+  const { createInterruptions } = require('./cloud/interruptions.cjs');
+  const dir = fs.mkdtempSync(path.join(process.cwd(), '.agent/cloud-control-'));
+  const dataDir = path.join(dir, 'cloud');
+  const interruptions = createInterruptions(dataDir);
+  interruptions.mark([{ conversationId: 'notes', state: 'running' }]);
+  fs.writeFileSync(path.join(dataDir, 'server.json'), JSON.stringify({
+    deviceId: 'desktop', serverId: 'office', serverName: 'Office', serverEndpointId: 'registered',
+  }));
+  const sent = [];
+  const stream = { write: async bytes => sent.push(bytes.toString()), finish: async () => {} };
+  const connection = { openBi: async () => stream, close: () => {} };
+  const native = { LinkEndpoint: { bind: async () => ({ connect: async () => connection, close: async () => {} }) } };
+  const host = createCloudHost({ dataDir, interruptions, native, secrets: { get: () => Buffer.alloc(32).toString('base64') },
+    onConversationChanged() {} });
+  t.after(async () => { await host.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const bridge = loadShellBridgeWithArgv([], (channel, payload) => {
+    assert.equal(channel, 'abu:cloud');
+    return cloudReply(host, payload);
+  });
+  const { value: linkId } = await bridge.cloud('link.open', { serverId: 'office' });
+  const replies = [
+    { result: { ok: true } }, { error: { code: -32602, message: 'Denied' } },
+    { result: { approvalRequired: { toolName: 'read_device_file', summary: 'Read?' } } },
+  ].map((reply, i) => JSON.stringify({ jsonrpc: '2.0', id: 'device-' + (i + 1), ...reply }) + '\n');
+  for (const line of replies) assert.equal((await bridge.cloud('link.send', { linkId, line })).ok, true);
+  assert.deepEqual(sent, replies);
+  assert.deepEqual(await bridge.cloud('mirror.watch', { serverId: 'office' }), { ok: true, value: null });
+  assert.deepEqual((await bridge.cloud('interruptions.list')).value, ['notes']);
+  assert.equal((await bridge.cloud('interruptions.dismiss', { conversationId: 'notes' })).ok, true);
+  assert.deepEqual((await bridge.cloud('interruptions.list')).value, []);
+  const step = { serverId: 'office', deviceId: 'desktop', conversationId: 'notes', toolUseId: 'step-1',
+    argsSha256: '0'.repeat(64), tool: 'read_device_file' };
+  assert.deepEqual(await bridge.cloud('localStep.lookup', step), { ok: true, value: null });
+  assert.equal((await bridge.cloud('localStep.begin', step)).ok, true);
+  assert.equal((await bridge.cloud('localStep.complete', { ...step, reply: { result: 'note' } })).ok, true);
+  const reopened = createCloudHost({ dataDir });
+  try {
+    assert.deepEqual(await reopened.dispatch('localStep.lookup', step), { result: 'note' });
+  } finally { await reopened.dispose(); }
+});
+
+test('a failed control stream propagates its own error without waiting for the connection', async () => {
+  const { createLinkHost } = require('./cloud/linkHost.cjs');
+  const failure = new Error('Stream reset');
+  const connection = {
+    openBi: async () => ({ read: async () => { throw failure; } }),
+    closed: () => { throw new Error('unexpected connection wait'); },
+    close: () => {},
+  };
+  const host = createLinkHost({ LinkEndpoint: { bind: async () => ({ connect: async () => connection, close: async () => {} }) } },
+    { deviceSeed: () => Buffer.alloc(32) });
+  const id = await host.open({ deviceId: 'test', serverId: 'test', serverName: 'test', serverEndpointId: 'test' });
+  await assert.rejects(host.read(id), failure);
+  await host.closeAll();
+});
+
+test('the desktop validates the screen header before reading or allocating its JPEG', async () => {
+  const { createLinkHost } = require('./cloud/linkHost.cjs');
+  const frame = { frameId: 1, size: 2, width: 10, height: 10, url: 'https://shop.example/', focusOrigin: null };
+  const chunks = [];
+  const stream = { write: async () => {}, read: async () => chunks.shift() ?? null };
+  const connection = { openBi: async () => stream, close() {} };
+  const host = createLinkHost({ LinkEndpoint: { bind: async () => ({ connect: async () => connection, close() {} }) } },
+    { deviceSeed: () => Buffer.alloc(32) });
+  const server = { deviceId: 'desktop', serverId: 'server', serverName: 'Office', serverEndpointId: 'paired' };
+  const header = { transferId: 'screen', kind: 'screencast', offset: 0 };
+  chunks.push(Buffer.from(JSON.stringify({ ...frame, size: 12 * 2 ** 20 + 1 }) + '\n'), Buffer.from([1]));
+  await assert.rejects(host.screencast(server, header).next(), /size/);
+  assert.equal(chunks.length, 1);
+  chunks.length = 0;
+  chunks.push(Buffer.from(JSON.stringify(frame)), Buffer.from([10, 1]), Buffer.from([2]));
+  const cast = host.screencast(server, header);
+  assert.deepEqual(await cast.next(), { done: false, value: { header: frame, jpeg: Buffer.from([1, 2]) } });
+  assert.equal((await cast.next()).done, true);
+});
+
+test('a connection the server closes before the control stream opens reports its close code', async () => {
+  const { createLinkHost } = require('./cloud/linkHost.cjs');
+  let endpointClosed = false;
+  const connection = {
+    openBi: async () => { throw new Error('connection lost'); },
+    closed: async () => ({ code: 4001, reason: 'not paired' }),
+    close: () => {},
+  };
+  const host = createLinkHost({ LinkEndpoint: { bind: async () => ({ connect: async () => connection, close: async () => { endpointClosed = true; } }) } },
+    { deviceSeed: () => Buffer.alloc(32) });
+  const id = await host.open({ deviceId: 'test', serverId: 'test', serverName: 'test', serverEndpointId: 'test' });
+  await assert.rejects(host.send(id, '{}\n'), { code: 'closed' });
+  assert.deepEqual(await host.read(id), { closeCode: 4001 });
+  assert.equal(endpointClosed, true);
+});
 
 class FakeWebContents extends EventEmitter {
   constructor(url) {
@@ -746,6 +920,7 @@ test('preload exposes only narrow file, media, diagnostics, and receive-only sid
     'appPage',
     'authorizeUserAttachment',
     'canonicalizePathForPolicy',
+    'cloud',
     'conversationBranch',
     'deepLinkScheme',
     'fileOperation',
@@ -769,6 +944,7 @@ test('preload exposes only narrow file, media, diagnostics, and receive-only sid
     'saveImageAttachment',
     'selectUserAttachments',
     'speech',
+    'subscribeCloudTakeoverEvents',
     'subscribeSidecarEvents',
     'subscribeSpeechEvents',
     'windowMaterial',
@@ -815,6 +991,19 @@ test('preload exposes only narrow file, media, diagnostics, and receive-only sid
   assert.deepEqual(Object.entries(invoked.at(-1).payload.request), [['source', 'hf-mirror']]);
   invoked.pop();
   invoked.pop(); // keep the invocation log below scoped to the file bridges
+  // Cloud: only named actions cross; the main process validates each request.
+  await assert.rejects(shellBridge.cloud('exec', {}), /unsupported action/);
+  await shellBridge.cloud('server.get');
+  assert.deepEqual(JSON.parse(JSON.stringify(invoked.pop())), { channel: 'abu:cloud', payload: { action: 'server.get', request: {} } });
+  await shellBridge.cloud('takeover.close', { transferId: 'screen-1' });
+  assert.deepEqual(JSON.parse(JSON.stringify(invoked.pop())), { channel: 'abu:cloud', payload: { action: 'takeover.close', request: { transferId: 'screen-1' } } });
+  const takeoverEvents = [];
+  const untakeover = shellBridge.subscribeCloudTakeoverEvents((event) => takeoverEvents.push(event));
+  ipcListeners.get('abu:cloud-takeover-event')({}, { type: 'closed', transferId: 'screen-1' });
+  assert.deepEqual(JSON.parse(JSON.stringify(takeoverEvents)), [{ type: 'closed', transferId: 'screen-1' }]);
+  untakeover();
+  ipcListeners.get('abu:cloud-takeover-event')({}, { type: 'closed', transferId: 'screen-2' });
+  assert.equal(takeoverEvents.length, 1);
   // This sandbox has no `process`, which is the point: assembling the bridge
   // must never depend on a Node global. Without the launch flag the scheme
   // stays on the production default rather than throwing at preload eval.
@@ -1129,7 +1318,7 @@ test('preload exposes only narrow file, media, diagnostics, and receive-only sid
 });
 
 // Evaluates preload.cjs with the given launch arguments and returns the shell bridge.
-function loadShellBridgeWithArgv(argv) {
+function loadShellBridgeWithArgv(argv, invoke = async () => undefined) {
   const exposed = new Map();
   const context = {
     process: { argv },
@@ -1138,7 +1327,7 @@ function loadShellBridgeWithArgv(argv) {
       return {
         contextBridge: { exposeInMainWorld: (key, value) => exposed.set(key, value) },
         ipcRenderer: {
-          invoke: async () => undefined,
+          invoke,
           on: () => {},
           send: () => {},
           sendSync: () => null,

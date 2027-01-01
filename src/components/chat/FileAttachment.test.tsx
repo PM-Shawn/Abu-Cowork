@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
-import { render, cleanup, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, cleanup, screen, fireEvent, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { openPath, revealItemInDir } from '@tauri-apps/plugin-opener';
 import { initLanguage } from '@/i18n';
@@ -38,7 +38,7 @@ vi.mock('@tauri-apps/plugin-opener', () => ({
   revealItemInDir: vi.fn().mockResolvedValue(undefined),
 }));
 
-const { default: FileAttachment, ImagePreviewCard } = await import('./FileAttachment');
+const { default: FileAttachment, ImagePreviewCard, ImageThumbnail } = await import('./FileAttachment');
 
 beforeEach(() => { initLanguage('en-US'); });
 
@@ -57,6 +57,45 @@ afterEach(() => {
 function Group({ tick, children }: { tick: number; children: ReactNode }) {
   return <DesignSystemProvider><span data-tick={tick} />{children}</DesignSystemProvider>;
 }
+
+describe('ImageThumbnail', () => {
+  beforeEach(() => { vi.mocked(loadLocalImage).mockClear(); });
+
+  it.each([
+    '//host/share/a.png',
+    '\\\\host\\share\\a.png',
+    '\\\\?\\UNC\\host\\share\\a.png',
+    '//?/UNC/host/share/a.png',
+    'file://host/share/a.png',
+    'FILE:///C:/work/a.png',
+    '/\\host/share/a.png',
+    '\\/host/share/a.png',
+    ' \\\\host\\share\\a.png',
+    '\u0001//host/share/a.png',
+  ])('reads no image from a network share (%s)', async (src) => {
+    const createElement = vi.spyOn(document, 'createElement');
+    const { container } = render(<ImageThumbnail src={src} />);
+    const createdImage = createElement.mock.calls.some(([tag]) => tag === 'img');
+    createElement.mockRestore();
+    await act(async () => {});
+    expect(loadLocalImage).not.toHaveBeenCalled();
+    expect(createdImage).toBe(false);
+    expect(container.querySelector('img')).toBeNull();
+  });
+
+  it.each([
+    ['/workspace/a.png', 'blob:chart'],
+    ['C:/work/a.png', 'blob:chart'],
+    ['https://example.com/a.png', 'https://example.com/a.png'],
+    ['data:image/png;base64,AAAA', 'data:image/png;base64,AAAA'],
+  ])('still shows a local image and a web image (%s)', async (src, expected) => {
+    const { container } = render(<ImageThumbnail src={src} />);
+    await act(async () => {});
+    expect(container.querySelector('img')).toHaveAttribute('src', expected);
+    if (expected === 'blob:chart') expect(loadLocalImage).toHaveBeenCalledWith(src);
+    else expect(loadLocalImage).not.toHaveBeenCalled();
+  });
+});
 
 describe('ImagePreviewCard', () => {
   it('skips re-rendering while a later reply streams', async () => {
@@ -132,8 +171,9 @@ describe('ImagePreviewCard', () => {
     await screen.findByRole('img', { name: 'chart.png' });
     const edit = screen.getByRole('button', { name: 'Edit image' });
     const save = screen.getByRole('button', { name: 'Save as…' });
-    expect(edit.parentElement).toBe(save.parentElement);
-    expect(edit.parentElement).toHaveClass('opacity-0', 'group-hover/card:opacity-100', 'group-focus-within/card:opacity-100');
+    const actions = edit.parentElement!;
+    expect(save.parentElement).toBe(actions);
+    expect(actions.parentElement).toHaveClass('opacity-0', 'group-hover/card:opacity-100', 'group-focus-within/card:opacity-100');
     fireEvent.click(save);
     const { save: saveDialog } = await import('@tauri-apps/plugin-dialog');
     expect(saveDialog).toHaveBeenCalledWith({ defaultPath: 'chart.png' });

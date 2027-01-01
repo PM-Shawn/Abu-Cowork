@@ -1,4 +1,5 @@
-import type { ToolExecutionContext, ToolResultContent } from '@/types';
+import type { ToolResultContent } from '@/types';
+import type { ReadFileContext } from '@/core/tools/fileOperationHost';
 import { getBaseName } from '@/utils/pathUtils';
 import { format, getI18n } from '@/i18n';
 import {
@@ -286,7 +287,7 @@ function probeFailure(outcome: Exclude<ProbeOutcome<unknown>, { status: 'ok' }>,
 export async function readPdf(
   filePath: string,
   params: DocumentReadParams,
-  context?: ToolExecutionContext,
+  context?: ReadFileContext,
 ): Promise<DocumentReadOutcome> {
   const vision = context?.supportsVision !== false;
   const fileName = getBaseName(filePath);

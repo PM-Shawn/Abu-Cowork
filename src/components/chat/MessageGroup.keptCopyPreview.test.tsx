@@ -87,6 +87,16 @@ describe('MessageGroup preview at the end of a run whose file cards are inferred
     await waitFor(() => expect(openPreview.mock.calls).toEqual([[ORIGINAL]]));
   });
 
+  it('never opens a local preview when live cloud output ends', async () => {
+    vi.mocked(resolveFileSource).mockResolvedValue({ status: 'available', path: ORIGINAL, isFromSnapshot: false });
+    seed('running');
+    useChatStore.setState(state => { state.conversations[CONVERSATION].readOnly = true; });
+    render(<MessageGroup conversationId={CONVERSATION} messages={[userMessage, assistantMessage]} isLastGroup cloudConversation />);
+    endRun();
+    await vi.dynamicImportSettled();
+    expect(openPreview).not.toHaveBeenCalled();
+  });
+
   it('opens the kept copy of a file that is gone from its path, and says which file it is a copy of', async () => {
     vi.mocked(resolveFileSource).mockResolvedValue({ status: 'available', path: COPY, isFromSnapshot: true });
     seed('running');

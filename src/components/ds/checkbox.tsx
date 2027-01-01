@@ -6,10 +6,12 @@ import { Icon } from './icon';
 import { AppIcons } from './icons';
 import { DISABLED, FOCUS_RING } from './styles';
 
-export function Checkbox({ checked, onCheckedChange, label, disabled, id, 'aria-describedby': describedBy }: {
+export function Checkbox({ checked, onCheckedChange, label, disabled, id, truncate = false, 'aria-describedby': describedBy }: {
   checked: boolean | 'indeterminate';
   onCheckedChange: (checked: boolean) => void;
   label?: ReactNode;
+  // Keeps a long name on one line, with the whole name on hover.
+  truncate?: boolean;
   disabled?: boolean;
   id?: string;
   // The id of the text that explains the box, when the page shows one beside it.
@@ -18,7 +20,7 @@ export function Checkbox({ checked, onCheckedChange, label, disabled, id, 'aria-
   const autoId = useId();
   const boxId = id ?? autoId;
   return (
-    <span className="inline-flex items-center gap-2">
+    <span className={cn('inline-flex items-center gap-2', truncate && 'min-w-0')}>
       <CheckboxPrimitive.Root
         id={boxId}
         checked={checked}
@@ -37,7 +39,7 @@ export function Checkbox({ checked, onCheckedChange, label, disabled, id, 'aria-
           <Icon icon={checked === 'indeterminate' ? AppIcons.mixed : AppIcons.done} size="sm" />
         </CheckboxPrimitive.Indicator>
       </CheckboxPrimitive.Root>
-      {label && <label htmlFor={boxId} className="text-ui text-label">{label}</label>}
+      {label && <label htmlFor={boxId} title={truncate && typeof label === 'string' ? label : undefined} className={cn('text-ui text-label', truncate && 'min-w-0 truncate')}>{label}</label>}
     </span>
   );
 }

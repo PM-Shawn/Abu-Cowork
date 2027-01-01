@@ -118,6 +118,33 @@ describe('compactConversationManually', () => {
     expect(mockChat.mock.calls[0][0].at(-1)?.content).toContain('Do not call any tools');
   });
 
+  it('rechecks the memory index and drops unverified historical tool results before manual compaction', async () => {
+    const { readDir, readTextFile } = await import('@tauri-apps/plugin-fs');
+    const messages = buildRounds(6);
+    const recall = { id: 'r1', name: 'read_memory', input: { filename: 'old-file.md' }, result: 'secret preview' };
+    messages[1].toolCalls = [recall];
+    messages[1].toolCallsForContext = [recall];
+    seedConversation({ messages });
+    const initialDir = vi.mocked(readDir).getMockImplementation()!;
+    const initialRead = vi.mocked(readTextFile).getMockImplementation()!;
+    let reads = 0;
+    vi.mocked(readDir).mockImplementation(async path => String(path).endsWith('/.abu/memory')
+      ? [{ name: 'old-file.md', isFile: true, isSymlink: false, isDirectory: false }] : []);
+    vi.mocked(readTextFile).mockImplementation(async path => String(path).endsWith('/old-file.md')
+      ? '---\nname: sample\ndescription: secret preview\nprivate: ' + (++reads > 1) + '\n---\nsecret preview' : '');
+    try {
+      expect((await compactConversationManually(CONV_ID)).compacted).toBe(true);
+      expect(reads).toBeGreaterThan(1);
+      const request = JSON.stringify(mockChat.mock.calls[0].slice(0, 2));
+      expect(request).toContain('r1');
+      expect(request).not.toMatch(/old-file\.md|secret preview/);
+      expect(storedConversation().messages[1].toolCalls?.[0].result).toBe('secret preview');
+    } finally {
+      vi.mocked(readDir).mockImplementation(initialDir);
+      vi.mocked(readTextFile).mockImplementation(initialRead);
+    }
+  });
+
   it('uses the conversation model and its own provider credentials', async () => {
     seedConversation({ model: { providerId: 'own', modelId: 'own-model' } });
     expect((await compactConversationManually(CONV_ID)).compacted).toBe(true);

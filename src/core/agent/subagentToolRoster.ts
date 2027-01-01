@@ -16,6 +16,9 @@ const ALWAYS_BLOCKED_SUBAGENT_TOOLS = new Set<string>([
   TOOL_NAMES.RUN_AGENT_BATCH,
   TOOL_NAMES.UPDATE_SOUL,
   TOOL_NAMES.ASK_USER_QUESTION,
+  // The plan is the conversation's own: a risky one asks the user, and only the
+  // conversation's loop holds its writes back until the answer.
+  TOOL_NAMES.REPORT_PLAN,
   // Goal mode belongs to the conversation's own loop (the team leader in a
   // team conversation); a member must not re-scope or settle the user's goal.
   TOOL_NAMES.MANAGE_GOAL,

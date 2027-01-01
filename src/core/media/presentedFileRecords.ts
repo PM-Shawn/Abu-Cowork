@@ -38,7 +38,7 @@ export function isToolResultError(result: string): boolean {
 
 export function mediaToolAnnouncedPath(tc: ToolCall): string | null {
   if (!tc.result) return null;
-  if (tc.name === TOOL_NAMES.GENERATE_IMAGE) {
+  if (tc.name === TOOL_NAMES.GENERATE_IMAGE || tc.name === TOOL_NAMES.EDIT_IMAGE) {
     const match = tc.result.match(/(?:图片已保存到|Image saved to): (.+?)(?:\n|$)/);
     return match ? match[1].trim() : null;
   }

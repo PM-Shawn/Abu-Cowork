@@ -12,9 +12,13 @@
  *       ├── before/manifest.json   while the turn runs: captured paths and what each held
  *       ├── before/{pathHash}      the bytes one captured file held before the turn
  *       ├── undo.json              once settled: the files that can be restored
- *       └── after/{pathHash}       the bytes a file held when the turn was undone
+ *       ├── after/{pathHash}       the bytes a file held when the turn was undone
+ *       └── write-back/            a cloud task's write-back: what the main process kept of
+ *                                  every file it changed, at any size (`writeBackCopies.cjs`)
  *
- * A settled turn keeps its directory only when it has a file to restore.
+ * A settled turn keeps its directory only when it has a file to restore. A
+ * write-back's turn takes its undo record from `write-back/entries.json`, and
+ * its copies stay for as long as the turn's record: the copy limit leaves them.
  *
  * Runs in the renderer. The user's files are read through the fs bridge, the
  * conversation directory through plugin-fs, as the rest of the conversation
@@ -24,10 +28,7 @@ import { exists, mkdir, readDir, readFile, readTextFile, remove, stat, writeFile
 import { appDataDir, homeDir } from '@tauri-apps/api/path';
 import { exists as fileExists, readFile as readFileBytes, stat as fileStat } from '@/core/tools/fsBridge';
 import { atomicWrite } from '@/utils/atomicFs';
-import { diffTexts, MAX_COMPARABLE_TEXT_BYTES } from '@/core/files/fileChange';
-import { utf8Length } from '@/core/files/fileChangeBudget';
 import { listConversationWorkspaceFiles, type WorkspaceFileEntry } from '@/core/files/workspaceFiles';
-import type { FileChangeHunk } from '@/types/fileChange';
 import { FileOperationDenied, type ToolFileAccess, type FileOperationGuard } from '@/core/tools/fileOperation';
 import { openAuthorizedFileOperation } from '@/core/tools/authorizedFileOperation';
 import { captureFileOperationOwner, captureToolOperationOwner, canRecoverUnownedFiles, type ToolOperationOwner } from '@/core/tools/operationAuthorization';
@@ -40,113 +41,59 @@ import {
   type ConversationPaths,
 } from './conversationPaths';
 import {
+  AFTER_DIRNAME,
+  BEFORE_DIRNAME,
+  compareDisplay,
+  compareSides,
+  compareWorkspaceLists,
+  fileNameOf,
+  FORMAT_VERSION,
+  INDEX_FILENAME,
+  indexEntryOf,
+  indexFilesOf,
+  isInside,
+  MANIFEST_FILENAME,
+  MAX_CONVERSATION_COPY_BYTES,
+  MAX_TURN_FILE_BYTES,
+  parseManifest,
+  parseTurnChanges,
+  parseTurnIndex,
+  putIndexEntry,
+  turnChangesOf,
+  turnsOverCopyLimit,
+  UNDO_FILENAME,
+  undoEntryOf,
+  undoMarksOf,
+  workspaceRelativePath,
+  type BeforeManifest,
+  type FileSide,
+  type HunkBudget,
+  type ManifestEntry,
+  type TurnChangedFile,
+  type TurnChanges,
+  type TurnIndex,
+  type TurnIndexEntry,
+  type TurnIndexFile,
+  type TurnUndoMarks,
+} from './turnRules';
+import {
   createTurnUndoRecord,
   isAbsoluteFilePath,
-  jsonValueOf,
   parseTurnUndoRecord,
+  parseWriteBackCopies,
   pathHashOf,
-  sha256Hex,
   type TurnUndoEntry,
   type TurnUndoRecord,
+  type WriteBackCopies,
 } from './turnUndoRecord';
 
-/** Files kept in one saved turn; the rest are counted in `moreFiles`. */
-export const MAX_TURN_FILES = 500;
-/** A file larger than this on either side is listed without line counts. */
-export const MAX_TURN_FILE_BYTES = MAX_COMPARABLE_TEXT_BYTES;
-/** Hunk lines one saved turn holds. */
-export const MAX_TURN_HUNK_LINES = 20000;
-/** Serialized hunk bytes one saved turn holds. */
-export const MAX_TURN_HUNK_BYTES = 5 * 1024 * 1024;
+export { MAX_CONVERSATION_COPY_BYTES, MAX_TURN_FILE_BYTES, MAX_TURN_FILES, MAX_TURN_HUNK_BYTES, MAX_TURN_HUNK_LINES } from './turnRules';
+export type { FileSide, TurnChangedFile, TurnChanges, TurnIndex, TurnIndexEntry, TurnIndexFile } from './turnRules';
 
-const FORMAT_VERSION = 1 as const;
-const INDEX_FILENAME = 'index.json';
-const BEFORE_DIRNAME = 'before';
-const AFTER_DIRNAME = 'after';
-const MANIFEST_FILENAME = 'manifest.json';
-const UNDO_FILENAME = 'undo.json';
+const WRITE_BACK_DIRNAME = 'write-back';
+const WRITE_BACK_ENTRIES_FILENAME = 'entries.json';
 
-/** Bytes of before and after copies one conversation keeps; beyond it the oldest turns lose theirs. */
-export const MAX_CONVERSATION_COPY_BYTES = 200 * 1024 * 1024;
 let copyLimitBytes = MAX_CONVERSATION_COPY_BYTES;
-
-export interface TurnChangedFile {
-  /** Absolute, '/' separators. */
-  path: string;
-  /** Relative to the workspace; '~/…' under home; absolute otherwise. */
-  display: string;
-  status: 'created' | 'modified' | 'deleted';
-  /** Absent for a file without a line comparison. */
-  added?: number;
-  deleted?: number;
-  hunks?: FileChangeHunk[];
-}
-
-export interface TurnChanges {
-  loopId: string;
-  /** Sorted by display path, at most MAX_TURN_FILES. */
-  files: TurnChangedFile[];
-  /** Changed files beyond the ones kept. */
-  moreFiles?: number;
-  /** Counts over every changed file, kept or not. */
-  total: number;
-  added: number;
-  deleted: number;
-}
-
-/** One file of a turn as the index lists it. */
-export interface TurnIndexFile {
-  path: string;
-  display: string;
-  status: TurnChangedFile['status'];
-  /** The line counts of `TurnChangedFile`; absent for a file without a line comparison. */
-  added?: number;
-  deleted?: number;
-}
-
-export interface TurnIndexEntry {
-  total: number;
-  added: number;
-  deleted: number;
-  /** File name of the first file by display path. */
-  firstFile: string;
-  /** The files of `TurnChanges.files`, in its order and within the same limit. */
-  files: TurnIndexFile[];
-  /** Files of the turn that can be restored; absent when there is none. */
-  restorable?: number;
-  /** True while the turn is undone. */
-  undone?: boolean;
-  /**
-   * For an undone turn whose copies were removed to keep the copy limit, which
-   * leaves it with nothing to restore: how many files the undo restored.
-   */
-  undoneCount?: number;
-  /** With `undoneCount` 1: the name of that file. */
-  undoneName?: string;
-  /** The turn's place in the order restorable turns were settled; the lowest is the oldest. */
-  settledAt?: number;
-  /** Bytes of the copies the turn keeps on disk. */
-  copyBytes?: number;
-}
-
-/** loopId → totals of a turn that changed at least one file. */
-export type TurnIndex = Record<string, TurnIndexEntry>;
-
-type BeforeState = 'file' | 'absent' | 'oversized';
-
-interface ManifestEntry {
-  path: string;
-  originalPath?: string;
-  hash: string;
-  state: BeforeState;
-}
-
-interface BeforeManifest {
-  version: typeof FORMAT_VERSION;
-  loopId: string;
-  workspaceRoots: string[];
-  entries: ManifestEntry[];
-}
 
 interface TurnScope {
   operationOwner?: ToolOperationOwner;
@@ -179,11 +126,6 @@ interface OpenTurn extends TurnScope {
   ended: Promise<void>;
   markEnded: () => void;
 }
-
-type Side =
-  | { state: 'absent' }
-  | { state: 'oversized' }
-  | { state: 'file'; bytes: Uint8Array };
 
 type TurnChangesListener = (conversationId: string, loopId: string) => void;
 
@@ -264,169 +206,9 @@ function enqueue<T>(conversationId: string, task: () => Promise<T>): Promise<T> 
   return run;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isCount(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
-}
-
-function parseManifest(text: string): BeforeManifest {
-  const value: unknown = JSON.parse(text);
-  if (
-    !isRecord(value)
-    || value.version !== FORMAT_VERSION
-    || typeof value.loopId !== 'string'
-    || !Array.isArray(value.workspaceRoots)
-    || !value.workspaceRoots.every((root: unknown) => typeof root === 'string' && isAbsoluteFilePath(root))
-    || !Array.isArray(value.entries)
-  ) {
-    throw new Error('Turn changes manifest is not in the saved format');
-  }
-  const entries = value.entries.map((entry: unknown): ManifestEntry => {
-    if (
-      !isRecord(entry)
-      || typeof entry.path !== 'string'
-      || !isAbsoluteFilePath(entry.path)
-      || (entry.originalPath !== undefined && (typeof entry.originalPath !== 'string' || !isAbsoluteFilePath(entry.originalPath)))
-      || typeof entry.hash !== 'string'
-      || !/^[0-9a-f]{16}$/.test(entry.hash)
-      || !(entry.state === 'file' || entry.state === 'absent' || entry.state === 'oversized')
-    ) {
-      throw new Error('Turn changes manifest entry is not in the saved format');
-    }
-    return { path: entry.path, ...(entry.originalPath !== undefined ? { originalPath: entry.originalPath } : {}), hash: entry.hash, state: entry.state };
-  });
-  return { version: FORMAT_VERSION, loopId: value.loopId, workspaceRoots: value.workspaceRoots as string[], entries };
-}
-
-function isIndexFile(value: unknown): value is TurnIndexFile {
-  return isRecord(value)
-    && typeof value.path === 'string'
-    && isAbsoluteFilePath(value.path)
-    && typeof value.display === 'string'
-    && (value.status === 'created' || value.status === 'modified' || value.status === 'deleted')
-    && (value.added === undefined || isCount(value.added))
-    && (value.deleted === undefined || isCount(value.deleted));
-}
-
-function indexFileOf(value: TurnIndexFile): TurnIndexFile {
-  return {
-    path: value.path,
-    display: value.display,
-    status: value.status,
-    ...(value.added !== undefined ? { added: value.added } : {}),
-    ...(value.deleted !== undefined ? { deleted: value.deleted } : {}),
-  };
-}
-
-interface ParsedTurnIndex {
-  index: TurnIndex;
-  /** Turns of an index written before entries had a file list; theirs is empty until it is filled in. */
-  withoutFiles: string[];
-  /**
-   * Turns of an index written before the file list carried line counts: the
-   * entry counts lines, and no file of its list does.
-   */
-  withoutCounts: string[];
-}
-
-/** The index `text` holds, or null when it is no JSON or not in the saved format. */
-function parseTurnIndex(text: string): ParsedTurnIndex | null {
-  const value = jsonValueOf(text);
-  if (!isRecord(value) || value.version !== FORMAT_VERSION || !isRecord(value.turns)) return null;
-  const index: TurnIndex = {};
-  const withoutFiles: string[] = [];
-  const withoutCounts: string[] = [];
-  for (const [loopId, entry] of Object.entries(value.turns)) {
-    if (
-      !isRecord(entry)
-      || !isCount(entry.total)
-      || !isCount(entry.added)
-      || !isCount(entry.deleted)
-      || typeof entry.firstFile !== 'string'
-      || !(entry.files === undefined || (Array.isArray(entry.files) && entry.files.every(isIndexFile)))
-      || !(entry.restorable === undefined || isCount(entry.restorable))
-      || !(entry.undone === undefined || typeof entry.undone === 'boolean')
-      || !(entry.settledAt === undefined || isCount(entry.settledAt))
-      || !(entry.copyBytes === undefined || isCount(entry.copyBytes))
-      || !(entry.undoneCount === undefined || isCount(entry.undoneCount))
-      || !(entry.undoneName === undefined || typeof entry.undoneName === 'string')
-    ) {
-      return null;
-    }
-    if (entry.files === undefined) withoutFiles.push(loopId);
-    const files = (entry.files as TurnIndexFile[] | undefined)?.map(indexFileOf) ?? [];
-    if (files.length > 0 && entry.added + entry.deleted > 0 && files.every((file) => file.added === undefined && file.deleted === undefined)) {
-      withoutCounts.push(loopId);
-    }
-    const totals = { total: entry.total, added: entry.added, deleted: entry.deleted, firstFile: entry.firstFile, files };
-    if (entry.restorable) {
-      index[loopId] = {
-        ...totals,
-        restorable: entry.restorable,
-        ...(entry.undone ? { undone: true } : {}),
-        settledAt: entry.settledAt ?? 0,
-        copyBytes: entry.copyBytes ?? 0,
-      };
-    } else if (entry.undone && entry.undoneCount) {
-      index[loopId] = {
-        ...totals,
-        undone: true,
-        undoneCount: entry.undoneCount,
-        ...(entry.undoneCount === 1 && entry.undoneName !== undefined ? { undoneName: entry.undoneName } : {}),
-      };
-    } else {
-      index[loopId] = totals;
-    }
-  }
-  return { index, withoutFiles, withoutCounts };
-}
-
 /** Whether `entry` is an undone turn that has no copies left, so nothing to restore. */
 function isUndoneWithoutCopies(entry: TurnIndexEntry): boolean {
   return entry.restorable === undefined && entry.undone === true;
-}
-
-/** The saved turn `text` holds, or null when it is no JSON or not in the saved format. */
-function parseTurnChanges(text: string): TurnChanges | null {
-  const value = jsonValueOf(text);
-  if (
-    !isRecord(value)
-    || typeof value.loopId !== 'string'
-    || !Array.isArray(value.files)
-    || !isCount(value.total)
-    || !isCount(value.added)
-    || !isCount(value.deleted)
-    || !(value.moreFiles === undefined || isCount(value.moreFiles))
-  ) {
-    return null;
-  }
-  for (const file of value.files as unknown[]) {
-    if (
-      !isRecord(file)
-      || typeof file.path !== 'string'
-      || typeof file.display !== 'string'
-      || !(file.status === 'created' || file.status === 'modified' || file.status === 'deleted')
-      || !(file.added === undefined || isCount(file.added))
-      || !(file.deleted === undefined || isCount(file.deleted))
-      || !(file.hunks === undefined || (Array.isArray(file.hunks) && file.hunks.every(isSavedHunk)))
-    ) {
-      return null;
-    }
-  }
-  return value as unknown as TurnChanges;
-}
-
-function isSavedHunk(value: unknown): value is FileChangeHunk {
-  return isRecord(value)
-    && isCount(value.oldStart)
-    && isCount(value.oldLines)
-    && isCount(value.newStart)
-    && isCount(value.newLines)
-    && Array.isArray(value.lines)
-    && value.lines.every((line: unknown) => typeof line === 'string' && /^[ +-]/.test(line));
 }
 
 async function loadIndex(dir: string): Promise<TurnIndex> {
@@ -494,72 +276,10 @@ async function saveIndex(dir: string, index: TurnIndex): Promise<void> {
   await atomicWrite(joinConversationPath(dir, INDEX_FILENAME), JSON.stringify({ version: FORMAT_VERSION, turns: index }));
 }
 
-function fileNameOf(display: string): string {
-  return display.slice(display.lastIndexOf('/') + 1);
-}
-
-/** What the index says about a turn's undo record. */
-interface TurnUndoMarks {
-  restorable: number;
-  undone: boolean;
-  copyBytes: number;
-}
-
-function undoMarksOf(record: TurnUndoRecord, copyBytes: number): TurnUndoMarks {
-  return { restorable: record.entries.length, undone: record.state === 'undone', copyBytes };
-}
-
-/**
- * Puts a turn into `index`: its totals and, with `marks` that name a file to
- * restore, the marks and the turn's place in settle order. A turn that already
- * has a place keeps it; a new one goes after every other.
- */
-function putIndexEntry(index: TurnIndex, loopId: string, entry: TurnIndexEntry, marks: TurnUndoMarks | null): void {
-  const totals = { total: entry.total, added: entry.added, deleted: entry.deleted, firstFile: entry.firstFile, files: entry.files };
-  if (!marks || marks.restorable === 0) {
-    index[loopId] = totals;
-    return;
-  }
-  const latest = Object.values(index).reduce((max, other) => Math.max(max, other.settledAt ?? 0), 0);
-  index[loopId] = {
-    ...totals,
-    restorable: marks.restorable,
-    ...(marks.undone ? { undone: true } : {}),
-    settledAt: index[loopId]?.settledAt ?? latest + 1,
-    copyBytes: marks.copyBytes,
-  };
-}
-
 async function saveIndexEntry(dir: string, loopId: string, entry: TurnIndexEntry, marks: TurnUndoMarks | null): Promise<void> {
   const index = await loadIndex(dir);
   putIndexEntry(index, loopId, entry, marks);
   await saveIndex(dir, index);
-}
-
-function indexFilesOf(turn: TurnChanges): TurnIndexFile[] {
-  return turn.files.map(indexFileOf);
-}
-
-function indexEntryOf(turn: TurnChanges): TurnIndexEntry {
-  return {
-    total: turn.total,
-    added: turn.added,
-    deleted: turn.deleted,
-    firstFile: fileNameOf(turn.files[0].display),
-    files: indexFilesOf(turn),
-  };
-}
-
-function isInside(root: string, path: string): boolean {
-  return path.startsWith(`${root}/`);
-}
-
-/** `absolute` relative to the workspace, or null when it is outside every spelling of it. */
-function workspaceRelativePath(absolute: string, workspaceRoots: readonly string[]): string | null {
-  for (const root of workspaceRoots) {
-    if (isInside(root, absolute)) return absolute.slice(root.length + 1);
-  }
-  return null;
 }
 
 function displayPathOf(absolute: string, workspaceRoots: readonly string[], home: string): string {
@@ -569,11 +289,7 @@ function displayPathOf(absolute: string, workspaceRoots: readonly string[], home
   return absolute;
 }
 
-function compareDisplay(a: { display: string }, b: { display: string }): number {
-  return a.display < b.display ? -1 : a.display > b.display ? 1 : 0;
-}
-
-async function readCurrentSide(path: string, files?: ToolFileAccess): Promise<Side> {
+async function readCurrentSide(path: string, files?: ToolFileAccess): Promise<FileSide> {
   const io = files ?? { exists: fileExists, stat: fileStat, readFile: readFileBytes };
   if (!(await io.exists(path))) return { state: 'absent' };
   const info = await io.stat(path);
@@ -583,108 +299,13 @@ async function readCurrentSide(path: string, files?: ToolFileAccess): Promise<Si
   return bytes.length > MAX_TURN_FILE_BYTES ? { state: 'oversized' } : { state: 'file', bytes };
 }
 
-async function readBeforeSide(dir: string, loopId: string, entry: ManifestEntry): Promise<Side> {
+async function readBeforeSide(dir: string, loopId: string, entry: ManifestEntry): Promise<FileSide> {
   if (entry.state !== 'file') return { state: entry.state };
   return { state: 'file', bytes: await readFile(joinConversationPath(beforeDirPath(dir, loopId), entry.hash)) };
 }
 
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-
-function decodeText(side: Side): string | null {
-  if (side.state === 'absent') return '';
-  if (side.state === 'oversized') return null;
-  // ignoreBOM keeps a byte order mark as a character, as the file tools see it.
-  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(side.bytes);
-}
-
-interface HunkBudget {
-  lines: number;
-  bytes: number;
-}
-
-function hunkLineCount(hunks: FileChangeHunk[]): number {
-  return hunks.reduce((sum, hunk) => sum + hunk.lines.length, 0);
-}
-
-/**
- * The entry of one captured path, or null when its content ends the turn as it
- * began. A file whose hunks do not fit in what is left of the turn's hunk
- * budget keeps its line counts and is saved without hunks.
- */
-function compareSides(
-  path: string,
-  display: string,
-  before: Side,
-  after: Side,
-  budget: HunkBudget,
-): TurnChangedFile | null {
-  if (before.state === 'absent' && after.state === 'absent') return null;
-  if (before.state === 'file' && after.state === 'file' && sameBytes(before.bytes, after.bytes)) return null;
-  const status: TurnChangedFile['status'] = before.state === 'absent' ? 'created' : after.state === 'absent' ? 'deleted' : 'modified';
-  const uncounted: TurnChangedFile = { path, display, status };
-
-  const beforeText = decodeText(before);
-  const afterText = decodeText(after);
-  if (beforeText === null || afterText === null) return uncounted;
-  const diff = diffTexts(beforeText, afterText);
-  if (!diff || diff.hunks.length === 0) return uncounted;
-
-  const lines = hunkLineCount(diff.hunks);
-  const bytes = utf8Length(JSON.stringify(diff.hunks));
-  if (budget.lines + lines > MAX_TURN_HUNK_LINES || budget.bytes + bytes > MAX_TURN_HUNK_BYTES) {
-    return { path, display, status, added: diff.added, deleted: diff.deleted };
-  }
-  budget.lines += lines;
-  budget.bytes += bytes;
-  return { path, display, status, added: diff.added, deleted: diff.deleted, hunks: diff.hunks };
-}
-
-/**
- * Files whose presence, size or modification time differs between two lists
- * of the workspace under `root`. `alreadyCompared` holds the workspace-relative
- * paths that were compared by content and are left out here.
- */
-function compareWorkspaceLists(
-  root: string,
-  before: WorkspaceFileEntry[],
-  after: WorkspaceFileEntry[],
-  alreadyCompared: ReadonlySet<string>,
-): TurnChangedFile[] {
-  const changed: TurnChangedFile[] = [];
-  const add = (relative: string, status: TurnChangedFile['status']): void => {
-    if (alreadyCompared.has(relative)) return;
-    changed.push({ path: `${root}/${relative}`, display: relative, status });
-  };
-  const beforeByPath = new Map(before.map((entry) => [entry.path, entry]));
-  for (const entry of after) {
-    const earlier = beforeByPath.get(entry.path);
-    if (!earlier) add(entry.path, 'created');
-    else if (earlier.size !== entry.size || earlier.mtimeMs !== entry.mtimeMs) add(entry.path, 'modified');
-    beforeByPath.delete(entry.path);
-  }
-  for (const relative of beforeByPath.keys()) add(relative, 'deleted');
-  return changed;
-}
-
 function emitSaved(conversationId: string, loopId: string): void {
   for (const listener of [...listeners]) listener(conversationId, loopId);
-}
-
-/** The undo entry of a changed path, or null when either side is larger than a copy may be. */
-async function undoEntryOf(entry: ManifestEntry, before: Side, after: Side): Promise<TurnUndoEntry | null> {
-  if (before.state === 'oversized' || after.state === 'oversized') return null;
-  return {
-    path: entry.path,
-    hash: entry.hash,
-    before: before.state,
-    after: after.state,
-    ...(before.state === 'file' ? { beforeSha256: await sha256Hex(before.bytes) } : {}),
-    ...(after.state === 'file' ? { afterSha256: await sha256Hex(after.bytes) } : {}),
-  };
 }
 
 interface CapturedComparison {
@@ -751,16 +372,7 @@ async function compareWorkspaceWithBaseline(turn: TurnScope, entries: ManifestEn
 }
 
 async function saveTurn(dir: string, loopId: string, changed: TurnChangedFile[], marks: TurnUndoMarks | null, turn: TurnScope): Promise<void> {
-  const files = [...changed].sort(compareDisplay);
-  const kept = files.slice(0, MAX_TURN_FILES);
-  const saved: TurnChanges = {
-    loopId,
-    files: kept,
-    ...(files.length > kept.length ? { moreFiles: files.length - kept.length } : {}),
-    total: files.length,
-    added: files.reduce((sum, file) => sum + (file.added ?? 0), 0),
-    deleted: files.reduce((sum, file) => sum + (file.deleted ?? 0), 0),
-  };
+  const saved = turnChangesOf(loopId, changed);
   await assertTurnFiles(turn);
   assertTurnActive(turn);
   await atomicWrite(turnFilePath(dir, loopId), JSON.stringify(saved));
@@ -844,14 +456,9 @@ async function measureCopies(dir: string, loopId: string): Promise<number> {
  */
 async function trimCopies(conversationId: string, dir: string, settling: string, turn?: TurnScope): Promise<string[]> {
   const index = await loadIndex(dir);
-  const kept = Object.entries(index)
-    .filter(([, entry]) => entry.restorable)
-    .sort(([, a], [, b]) => (a.settledAt ?? 0) - (b.settledAt ?? 0));
-  let bytes = kept.reduce((sum, [, entry]) => sum + (entry.copyBytes ?? 0), 0);
-  const dropped: string[] = [];
-  for (const [loopId, entry] of kept) {
-    if (bytes <= copyLimitBytes) break;
-    bytes -= entry.copyBytes ?? 0;
+  const dropped = turnsOverCopyLimit(index, copyLimitBytes);
+  for (const loopId of dropped) {
+    const entry = index[loopId];
     const record = entry.undone ? await loadUndoRecord(dir, loopId) : null;
     const restored = record?.state === 'undone' ? record.entries.filter((file) => file.last === 'done') : [];
     putIndexEntry(index, loopId, entry, null);
@@ -863,7 +470,6 @@ async function trimCopies(conversationId: string, dir: string, settling: string,
         ...(restored.length === 1 ? { undoneName: fileNameOf(restored[0].path) } : {}),
       };
     }
-    dropped.push(loopId);
   }
   if (dropped.length === 0) return dropped;
   if (turn) { await assertTurnFiles(turn); assertTurnActive(turn); }
@@ -880,12 +486,14 @@ async function trimCopies(conversationId: string, dir: string, settling: string,
 /**
  * Leaves in a turn's before directory only the copies its record names: the
  * manifest and the copies of the other captured files are removed, and the
- * directory itself when no copy is left.
+ * directory itself when no copy is left. A write-back's record names the
+ * copies of `write-back/`, so its before directory goes whole.
  */
 async function pruneBeforeCopies(dir: string, loopId: string, record: TurnUndoRecord): Promise<void> {
   const beforeDir = beforeDirPath(dir, loopId);
   if (!(await exists(beforeDir))) return;
-  const kept = new Set(record.entries.filter((entry) => entry.before === 'file').map((entry) => entry.hash));
+  const named = record.copies === 'writeBack' ? [] : record.entries.filter((entry) => entry.before === 'file');
+  const kept = new Set(named.map((entry) => entry.hash));
   for (const item of await readDir(beforeDir)) {
     if (!kept.has(item.name)) await remove(joinConversationPath(beforeDir, item.name), { recursive: true });
   }
@@ -916,15 +524,45 @@ async function releaseTurnFiles(turn: TurnScope): Promise<void> {
   if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'Turn file release failed');
 }
 
+/** What a write-back kept in the turn (`write-back/entries.json`), or null for a turn of the file tools. */
+async function readWriteBackCopies(dir: string, loopId: string): Promise<WriteBackCopies | null> {
+  const path = joinConversationPath(turnDirPath(dir, loopId), WRITE_BACK_DIRNAME, WRITE_BACK_ENTRIES_FILENAME);
+  if (!(await exists(path))) return null;
+  return parseWriteBackCopies(await readTextFile(path));
+}
+
+/**
+ * The files a write-back changed that no capture compared, such as a cloud copy
+ * saved beside a file: listed without line counts.
+ */
+async function uncapturedWriteBackFiles(turn: TurnScope, copies: WriteBackCopies, captured: TurnChangedFile[]): Promise<TurnChangedFile[]> {
+  const home = await homeDirectory();
+  const compared = new Set(captured.map((file) => file.path));
+  return copies.entries.filter((entry) => !compared.has(entry.path)).map((entry) => writeBackFileOf(entry, turn.workspaceRoots, home));
+}
+
+function writeBackFileOf({ path, before, after }: TurnUndoEntry, workspaceRoots: readonly string[], home: string): TurnChangedFile {
+  return {
+    path,
+    display: displayPathOf(path, workspaceRoots, home),
+    status: before === 'absent' ? 'created' : after === 'absent' ? 'deleted' : 'modified',
+  };
+}
+
 async function settleTurnContent(turn: TurnScope, entries: ManifestEntry[]): Promise<string[]> {
   if (!turn.isConversationPresent()) return [];
   const dir = await changesDir(turn.conversationId);
   try {
     await assertTurnFiles(turn);
-    const { files: captured, restorable, tooLarge, copyBytes } = await compareCapturedFiles(dir, turn, entries);
+    const compared = await compareCapturedFiles(dir, turn, entries);
+    const { restorable, tooLarge, copyBytes } = compared;
+    const writeBack = await readWriteBackCopies(dir, turn.loopId);
+    const captured = writeBack ? [...compared.files, ...(await uncapturedWriteBackFiles(turn, writeBack, compared.files))] : compared.files;
     if (!turn.isConversationPresent()) return [];
-    const record = restorable.length > 0 ? createTurnUndoRecord(turn.loopId, restorable, tooLarge) : null;
-    let marks = record ? undoMarksOf(record, copyBytes) : null;
+    const record = writeBack
+      ? (writeBack.entries.length > 0 ? { ...createTurnUndoRecord(turn.loopId, writeBack.entries, []), copies: 'writeBack' as const } : null)
+      : restorable.length > 0 ? createTurnUndoRecord(turn.loopId, restorable, tooLarge) : null;
+    let marks = record ? undoMarksOf(record, writeBack ? 0 : copyBytes) : null;
     let dropped: string[] = [];
     if (captured.length > 0) await saveTurn(dir, turn.loopId, captured, marks, turn);
     if (record) {
@@ -942,7 +580,8 @@ async function settleTurnContent(turn: TurnScope, entries: ManifestEntry[]): Pro
     assertTurnActive(turn);
     if (captured.length > 0) emitSaved(turn.conversationId, turn.loopId);
 
-    const listed = await compareWorkspaceWithBaseline(turn, entries);
+    const listedPaths = new Set(captured.map((file) => file.path));
+    const listed = (await compareWorkspaceWithBaseline(turn, entries)).filter((file) => !listedPaths.has(file.path));
     if (!turn.isConversationPresent()) return dropped;
     if (listed.length > 0) await saveTurn(dir, turn.loopId, [...captured, ...listed], marks, turn);
     await assertTurnFiles(turn);
@@ -1096,7 +735,7 @@ export async function captureBefore(loopId: string, absolutePath: string, files?
 }
 
 /** What `path` holds, or null when it is neither absent nor a regular file. */
-async function readCurrentBeforeWrite(path: string, files?: ToolFileAccess): Promise<Side | null> {
+async function readCurrentBeforeWrite(path: string, files?: ToolFileAccess): Promise<FileSide | null> {
   const io = files ?? { exists: fileExists, stat: fileStat, readFile: readFileBytes };
   if (!(await io.exists(path))) return { state: 'absent' };
   const info = await io.stat(path);
@@ -1174,22 +813,24 @@ async function recoverInterruptedTurns(conversationId: string): Promise<void> {
       continue;
     }
     const manifestPath = joinConversationPath(beforeDirPath(dir, loopId), MANIFEST_FILENAME);
-    if (!(await exists(manifestPath))) {
+    const manifest = (await exists(manifestPath)) ? parseManifest(await readTextFile(manifestPath)) : null;
+    // A write-back that stopped before any capture still kept what it changed.
+    const writeBack = manifest ? null : await readWriteBackCopies(dir, loopId);
+    if (!manifest && !writeBack) {
       await removeTurnDir(dir, loopId);
       continue;
     }
-    const manifest = parseManifest(await readTextFile(manifestPath));
     const dropped = await settleTurn(
       {
         conversationId,
         loopId,
         workspacePath: null,
-        workspaceRoots: manifest.workspaceRoots,
+        workspaceRoots: manifest ? manifest.workspaceRoots : [writeBack!.root],
         scopeId: undefined,
         baseline: null,
         isConversationPresent: () => true,
       },
-      manifest.entries,
+      manifest ? manifest.entries : [],
     );
     for (const droppedLoopId of dropped) records.delete(droppedLoopId);
     const record = await loadUndoRecord(dir, loopId);
@@ -1292,7 +933,6 @@ export function onTurnChangesSaved(listener: TurnChangesListener): () => void {
 
 // ── What turnUndo.ts builds on ──
 
-export type FileSide = Side;
 export { assertLoopId, changesDir, enqueue, ensureRecovered, loadUndoRecord, readCurrentSide };
 
 /** Whether a turn of the conversation is running. */
@@ -1316,6 +956,46 @@ export async function saveUndoRecord(conversationId: string, dir: string, record
     await saveIndex(dir, index);
   }
   emitSaved(conversationId, record.loopId);
+}
+
+/**
+ * What a write-back changed, once a later restore gave files of it other
+ * content and the main process keeps it so: such a file is listed without line
+ * counts, and one that holds what it held before the write-back not at all.
+ */
+export async function refreshWriteBackTurn(conversationId: string, loopId: string): Promise<void> {
+  assertConversationId(conversationId);
+  assertLoopId(loopId);
+  await ensureRecovered(conversationId);
+  await enqueue(conversationId, async () => {
+    const dir = await changesDir(conversationId);
+    const copies = await readWriteBackCopies(dir, loopId);
+    const record = await loadUndoRecord(dir, loopId);
+    if (!copies || !record) return;
+    const listed = new Map(((await readTurnChanges(conversationId, loopId))?.files ?? []).map((file) => [file.path, file]));
+    const recorded = new Map(record.entries.map((entry) => [entry.path, entry]));
+    const home = await homeDirectory();
+    const files = copies.entries.map((entry): TurnChangedFile => {
+      const file = listed.get(entry.path);
+      if (file && recorded.get(entry.path)?.afterSha256 === entry.afterSha256) return file;
+      return writeBackFileOf(entry, [copies.root], home);
+    });
+    const index = await loadIndex(dir);
+    if (files.length === 0) {
+      await remove(turnFilePath(dir, loopId));
+      await removeTurnDir(dir, loopId);
+      delete index[loopId];
+    } else {
+      const saved = turnChangesOf(loopId, files);
+      const entries = copies.entries.map((entry) => ({ ...entry, ...(recorded.get(entry.path)?.last && { last: recorded.get(entry.path)!.last }) }));
+      const next: TurnUndoRecord = { ...record, entries };
+      await atomicWrite(turnFilePath(dir, loopId), JSON.stringify(saved));
+      await atomicWrite(undoRecordPath(dir, loopId), JSON.stringify(next));
+      putIndexEntry(index, loopId, indexEntryOf(saved), undoMarksOf(next, await measureCopies(dir, loopId)));
+    }
+    await saveIndex(dir, index);
+    emitSaved(conversationId, loopId);
+  });
 }
 
 /** @internal — exposed for unit tests only */

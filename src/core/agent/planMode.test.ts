@@ -10,6 +10,7 @@ import {
   READONLY_FALLBACK_TOOLS,
   onPlanModeChange,
   applyPlanModeState,
+  teamPlanNeedsUser,
   type PlanModeState,
 } from './planMode';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
@@ -225,7 +226,7 @@ describe('evaluatePlanGate', () => {
       });
       expect(result.allow).toBe(false);
       expect(result.reason).toBeDefined();
-      expect(result.reason).toMatch(/计划模式/);
+      expect(result.reason).toMatch(/Planning mode: .*report_plan/);
       expect(result.reason).toMatch(/report_plan/);
     });
 
@@ -384,6 +385,17 @@ describe('READONLY_FALLBACK_TOOLS', () => {
     expect(READONLY_FALLBACK_TOOLS.has(TOOL_NAMES.WRITE_FILE)).toBe(false);
     expect(READONLY_FALLBACK_TOOLS.has(TOOL_NAMES.RUN_COMMAND)).toBe(false);
     expect(READONLY_FALLBACK_TOOLS.has(TOOL_NAMES.EDIT_FILE)).toBe(false);
+  });
+});
+
+describe('teamPlanNeedsUser', () => {
+  it('asks in a window and in a cloud run that waits for the user, and in no unattended run', () => {
+    const strict = { teamRequirePlanApproval: true };
+    expect(teamPlanNeedsUser({ ...strict, interactionMode: 'foreground' })).toBe(true);
+    expect(teamPlanNeedsUser({ ...strict, interactionMode: 'background', waitsForUser: true })).toBe(true);
+    expect(teamPlanNeedsUser({ ...strict, interactionMode: 'background' })).toBe(false);
+    expect(teamPlanNeedsUser({ interactionMode: 'foreground', waitsForUser: true })).toBe(false);
+    expect(teamPlanNeedsUser(undefined)).toBe(false);
   });
 });
 

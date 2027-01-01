@@ -1,24 +1,33 @@
 import { useState, useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, useMemo } from 'react';
-import { getConversationAgentState, useChatStore, useActiveConversation } from '@/stores/chatStore';
-import type { Message, ImageAttachment } from '@/types';
+import { displayCloudConversation, getConversationAgentState, useChatStore, useActiveConversation, waitForConversationPersistence } from '@/stores/chatStore';
+import type { Conversation, Message, ImageAttachment } from '@/types';
+import type { CloudTaskRequest } from '@/core/cloud/uploadRecords';
 import {
   runAgentLoopDispatched,
   type AgentLoopDispatchResult,
 } from '@/core/agent/agentLoopRunner';
 import { AgentLoopDispatchError } from '@/core/agent/agentLoopDispatchError';
+import { buildUserMessageContent } from '@/core/agent/agentLoop';
+import { extractFileReferences } from '@/utils/fileReference';
 import { failureIsOwnedByTranscript, shouldRestoreComposerAfterDispatch } from './composerSendResult';
 import { getPendingCommandConfirmation, resolveCommandConfirmation, subscribeToCommandConfirmation, getPendingFilePermission, resolveFilePermission, subscribeToFilePermission, getPendingWorkspaceRequest, resolveWorkspaceRequest, resolveWorkspaceRequestById, subscribeToWorkspaceRequest, getPendingUserQuestions, subscribeUserQuestion } from '@/core/agent/permissionBridge';
 import { getDefaultImageBackend, useSettingsStore } from '@/stores/settingsStore';
-import type { ImageEditDraft, MediaJobRecord } from '@/types/media';
+import type { ImageEditDraft, ImageEditRequest, MediaJobRecord } from '@/types/media';
+import type { ImageGenBackend } from '@/types/provider';
 import { invokeElectronMedia } from '@/utils/electronHost';
 import { imageEditCapabilities } from '@/core/media/imageEditCapabilities';
-import { discardPreparedImageEdit, refreshMediaJobs } from '@/core/media/mediaJobs';
+import { discardCloudImageEdit, discardPreparedImageEdit, refreshMediaJobs } from '@/core/media/mediaJobs';
 import { providerHasCredentials } from '@/utils/settingsSelectors';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import type { PermissionDuration } from '@/stores/permissionStore';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { useI18n } from '@/i18n';
+import { format, getI18n, useI18n } from '@/i18n';
+import { readTranscript } from '@/core/cloud/serverTranscript';
+import { runFailureText } from '@/core/cloud/runFailure';
+import { followLiveOutput, mergeCloudMessages, supportsLiveOutput } from '@/core/cloud/liveOutput';
+import type { TranslationDict } from '@/i18n/types';
 import MessageGroup from './MessageGroup';
 import MessageBubble from './MessageBubble';
 import { expertIdentity, teamIdentity, isIntroductionMessage } from '@/core/team/expertContact';
@@ -36,18 +45,24 @@ import { isCompactBoundary } from '@/core/context/compactBoundary';
 import { isBrowserRunReportMessage } from '@/core/observability/browserRunReport';
 import { isMaxTurnsNoticeMessage } from '@/core/agent/maxTurnsNotice';
 import { compactConversationManually } from '@/core/context/compactionService';
-import { applyGoalCommand, checkGoalCreatable, clearGoalForReplacement, createGoalFromCommand, parseGoalCommand } from '@/core/goal/goalCommand';
+import { applyGoalCommand, checkGoalCreatable, clearGoalForReplacement, createGoalFromCommand, parseGoalCommand, type GoalCommand } from '@/core/goal/goalCommand';
+import { normalizeObjective } from '@/core/goal/goalTransitions';
+import { compactCloudTask } from '@/core/cloud/cloudCompaction';
+import { applyCloudGoalCommand, useCloudGoalConversation } from '@/core/cloud/cloudGoals';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { useToastStore } from '@/stores/toastStore';
 import { useBackgroundCommandStore } from '@/stores/backgroundCommandStore';
 import { isTauriEnv } from '@/utils/tauriEnv';
 import { ensureConversationModelUsable } from './sendModelGuard';
-import ChatInput from './ChatInput';
-import { focusComposer, focusComposerAfterPageChange, focusComposerFromWindow } from './composerFocus';
+import ChatInput, { type CloudSendOptions } from './ChatInput';
+import { deletedByThisComputer } from '@/core/cloud/conversationDeletion';
+import { useHandoffStore } from '@/core/cloud/handoffStore';
+import { refreshCloudCopy } from '@/core/cloud/handoff';
+import { focusComposer, focusComposerAfterPageChange } from './composerFocus';
 import { ConversationBranchOrigin } from './ConversationBranchOrigin';
 import { getComposerDraftKey, getComposerDraftScopeForEnterpriseMode, readComposerDraft } from '@/stores/composerDraftStore';
 import UserQuestionDock, { type ArrivedQuestion } from './UserQuestionDock';
-import { findDockedQuestion } from './dockedQuestion';
+import { answersCloudQuestion, findDockedQuestion } from './dockedQuestion';
 import AgentStatusStrip from './AgentStatusStrip';
 import TeamMemberBar from './TeamMemberBar';
 import TeamConfirmationsStrip from './TeamConfirmationsStrip';
@@ -55,14 +70,20 @@ import QueuedMessagesStrip from './QueuedMessagesStrip';
 import ScenarioGuide from './ScenarioGuide';
 import { PROMPT_GRID_CLASS, PROMPT_ITEM_CLASS } from './promptGrid';
 import { agentRegistry } from '@/core/agent/registry';
-import { matchTeamMention } from '@/core/team/chatEntry';
+import { matchTeamMention, type TeamMentionMatch } from '@/core/team/chatEntry';
+import { serverTeamId } from '@/core/cloud/conversationTeams';
+import { cloudTeamRefusal, cloudTeamRefusalText, teamsRead } from '@/core/cloud/teamSync';
+import { useChangeCloudTaskSettings } from '@/hooks/useCloudTaskSettings';
+import { useRenameBlocked } from '@/hooks/useRenameBlocked';
+import { renameConversation } from '@/core/cloud/renameConversation';
 import { getVisibleTeamById } from '@/stores/teamStore';
 import { useVisibleTeams } from '@/core/team/useVisibleTeams';
 import { localizedTeam } from '@/core/team/localizedTeam';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { effectiveRoleId } from '@/core/team/roleIdentity';
-import PermissionDialog from '@/components/common/PermissionDialog';
-import CommandConfirmDialog from '@/components/common/CommandConfirmDialog';
+import CommandApproval from './CommandApproval';
+import FileApproval from './FileApproval';
+import FolderApproval from './FolderApproval';
 import { pickVisibleApproval } from '@/components/common/approvalQueueView';
 import abuAvatar from '@/assets/abu-avatar.png';
 import WelcomeAvatar from '@/components/chat/WelcomeAvatar';
@@ -91,6 +112,40 @@ import TeamAvatar from '@/components/team/TeamAvatar';
 import AppHome, { AppHomeScenes } from './AppHome';
 import ConversationAppBadge from './ConversationAppBadge';
 import ConversationAppNotice from './ConversationAppNotice';
+import ConversationLocationMenu from '@/components/cloud/ConversationLocationMenu';
+import ConversationLocationBadge from '@/components/cloud/ConversationLocationBadge';
+import DeletingBar from '@/components/cloud/DeletingBar';
+import HandoffWaitingBar from '@/components/cloud/HandoffWaitingBar';
+import HandedMessages from '@/components/cloud/HandedMessages';
+import TakeBackBar from '@/components/cloud/TakeBackBar';
+import CloudSendNotice from '@/components/cloud/CloudSendNotice';
+import CloudMessageNotice from '@/components/cloud/CloudMessageNotice';
+import CloudTaskStatus from '@/components/cloud/CloudTaskStatusCard';
+import type { ComposerAnswer } from '@/components/cloud/CloudTaskWait';
+import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
+import { RpcErrorCode, type ConversationSnapshot } from '@abu/protocol';
+import { isConnectionLoss } from '@/core/cloud/bridge';
+import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
+import { lineOf, sameLine, type DataLine } from '@/core/cloud/dataLine';
+import { waitingRows } from '@/core/cloud/copyMerge';
+import { filesOf, keepCopyState, readSnapshot } from '@/core/cloud/copyRead';
+import { projectLedger } from '@/core/session/ledgerReader';
+import { cloudChangeBlocked } from '@/hooks/useCloudRun';
+import {
+  cloudSendFailureReason,
+  sendFailure,
+} from '@/core/cloud/cloudTaskRuntime';
+import {
+  askedOn, continueCloud, decideInput, pauseCloudGoal, resumeCloudGoal, retryNow, runMessageHere, sendFollowUp, sendGoal, shownMessage, type LaterMessage,
+} from '@/core/cloud/cloudFollowUp';
+import { currentDestination, sendNewTask } from '@/core/cloud/cloudSend';
+import { savedImagePaths } from '@/core/cloud/messageFiles';
+import type { LocalOffer, LocalTask } from '@/core/cloud/operations';
+import { acknowledgeInstalled } from '@/core/cloud/installedMessages';
+import { saveBeforeReplacing } from '@/core/cloud/savedCopy';
+import { useCloudConversationId, useConversationDeletion, useConversationPlace, useIsCloudConversation } from '@/hooks/useConversationMove';
+import { useCloudTaskStore, type CloudConversationState, type CloudMessage } from '@/stores/cloudTaskStore';
+import { sameCloudOrigin, getQueuedInputs, subscribeToInputQueue } from '@/core/agent/userInputQueue';
 import { appBindingShown, useAppsLabOn, useSelectedApp } from '@/stores/appStore';
 import { GENERAL_APP_ID } from '@/types/app';
 import {
@@ -195,7 +250,7 @@ function syncElementToBottom(element: HTMLElement): number {
 // button and the message field takes the focus. The same holds when another caller's read
 // succeeds while a control of this page has the focus: the page leaves under it, so the message
 // field takes it, and only when it would otherwise be on the window.
-function ConversationLoadError({ convId }: { convId: string }) {
+function ConversationLoadError({ convId, retryServer }: { convId: string; retryServer?: () => Promise<boolean> }) {
   const { t } = useI18n();
   const [retrying, setRetrying] = useState(false);
   const pageRef = useRef<HTMLDivElement>(null);
@@ -210,11 +265,18 @@ function ConversationLoadError({ convId }: { convId: string }) {
   }, [convId]);
   const retry = useCallback(() => {
     setRetrying(true);
+    if (retryServer) {
+      void retryServer().then((loaded) => {
+        setRetrying(false);
+        if (loaded && useChatStore.getState().activeConversationId === convId) focusComposerAfterPageChange();
+      });
+      return;
+    }
     void useChatStore.getState().retryLoadConversation(convId).finally(() => {
       setRetrying(false);
       if (useChatStore.getState().conversations[convId]) focusComposerAfterPageChange();
     });
-  }, [convId]);
+  }, [convId, retryServer]);
   return (
     <div ref={pageRef} className="flex h-full flex-col">
       {/* No header row here either: the same 44px drag band as the welcome page. */}
@@ -224,6 +286,172 @@ function ConversationLoadError({ convId }: { convId: string }) {
       </div>
     </div>
   );
+}
+
+/** What a cloud task runs with: the message it reads, and the model and permission mode of its conversation. */
+function cloudTaskRequest(message: string, conversation: Conversation | undefined): CloudTaskRequest {
+  const settings = useSettingsStore.getState();
+  const model = conversation?.model ?? settings.activeModel;
+  return {
+    message,
+    permissionMode: conversation?.permissionMode ?? settings.permissionMode,
+    model: { providerId: model.providerId, modelId: model.modelId },
+  };
+}
+
+/** `deletedHere`: this computer had the server delete it (`deletedByThisComputer`), so nobody needs telling. */
+function leaveDeletedConversation(id: string, deletedHere: boolean) {
+  const chat = useChatStore.getState();
+  const copy = chat.conversations[id];
+  if (chat.activeConversationId !== id || chat.conversationIndex[id] || (copy && (!copy.readOnly || copy.importedFrom))) return;
+  chat.startNewConversation();
+  focusComposerAfterPageChange();
+  if (!deletedHere) useToastStore.getState().addToast({ type: 'info', title: getI18n().cloud.conversationDeletedElsewhere });
+}
+
+function mirrorInputReason(mirror: CloudConversationState | undefined, snapshot: CloudSnapshot, t: TranslationDict) {
+  if (!mirror) return;
+  if (snapshot.status !== 'connected') return t.cloud.serverOffline;
+  if (mirror.listRevision !== snapshot.revision) return t.cloud.connecting;
+  if (mirror.remoteControl === 'allowed') return;
+  const reason = mirror.remoteControl === 'offline' ? t.cloud.otherDeviceOffline
+    : mirror.remoteControl === 'disabled' ? t.cloud.otherDeviceDisabled : t.cloud.otherDeviceUnknown;
+  return format(reason, { name: mirror.deviceName ?? t.cloud.otherComputer });
+}
+
+/** The selected conversation may have no file or index entry on this computer. */
+function useServerConversation(item: CloudConversationState | undefined, snapshot: CloudSnapshot, localId?: string) {
+  const id = item?.id;
+  const serverId = item?.serverId;
+  const listRevision = item?.listRevision;
+  // No computer has it, so the server's copy is the conversation.
+  const heldByNone = item?.location === 'cloud' || item?.locationCurrent === false;
+  // A compaction writes no reply to follow.
+  const running = item?.location === 'cloud' && item.compaction?.state !== 'running'
+    && (item.status === 'running' || item.status === 'waiting' || item.status === 'retrying');
+  const runId = item?.runId;
+  const deviceId = snapshot.server?.deviceId;
+  useLayoutEffect(() => {
+    if (!id || localId || (serverId && serverId !== snapshot.server?.serverId) || !deviceId) return;
+    const row = useCloudTaskStore.getState().conversations[id];
+    if (!row || useChatStore.getState().conversationIndex[id]) return;
+    displayCloudConversation(id, { id, title: row.title, teamId: serverTeamId(id), status: 'idle', readOnly: true,
+      createdAt: row.updatedAt, updatedAt: row.updatedAt, messages: [] });
+    return () => displayCloudConversation(id, null);
+  }, [id, localId, serverId, deviceId, snapshot.server?.serverId]);
+  const unread = useCloudTaskStore(s => id && s.runHistory[id]?.unread ? s.runHistory[id] : undefined);
+  const startedFor = useRef<typeof unread>(undefined);
+  const [transcript, setTranscript] = useState<{
+    id: string; serverId: string; revision: number; run: typeof unread; localId?: string;
+  }>();
+  if (transcript && (transcript.id !== id || transcript.localId !== localId || transcript.serverId !== snapshot.server?.serverId)) setTranscript(undefined);
+  const [failure, setFailure] = useState<{ id: string; revision: number }>();
+  const readRef = useRef<() => Promise<boolean>>(null);
+  const retry = useCallback(async () => readRef.current ? readRef.current() : false, []);
+  useEffect(() => {
+    if (!id || !serverId || localId) return;
+    return useCloudTaskStore.subscribe((state, previous) => {
+      const now = cloudConnection.getSnapshot();
+      if (now.status === 'connected' && now.server?.serverId === serverId
+        && previous.conversations[id] && !state.conversations[id]) leaveDeletedConversation(id, deletedByThisComputer(id));
+    });
+  }, [id, serverId, localId]);
+  useEffect(() => {
+    const server = lineOf(snapshot);
+    if (!id || !server || snapshot.status !== 'connected' || (serverId && serverId !== server.serverId)) return;
+    // A task created here can finish before the first list containing it arrives.
+    if (serverId && listRevision !== snapshot.revision && !(localId && listRevision === undefined)) return;
+    let generation = 0;
+    const read = async (): Promise<boolean> => {
+      const request = ++generation;
+      const current = () => request === generation && cloudConnection.getSnapshot() === snapshot;
+      const run = useCloudTaskStore.getState().runHistory[id];
+      startedFor.current = run;
+      if (localId) {
+        const [result] = await Promise.allSettled([refreshCloudCopy(localId)]);
+        if (!current()) return false;
+        const local = useChatStore.getState().conversations[localId];
+        // The copy stays in view, and unread, until a later read succeeds.
+        if (result.status === 'rejected') {
+          console.error('[cloud] Could not refresh the copy in view', result.reason instanceof Error ? result.reason.name : 'Error');
+          return false;
+        }
+        if (result.value || !local?.readOnly || local.importedFrom) return false;
+        setTranscript({ id, serverId: server.serverId, revision: snapshot.revision, run, localId });
+        return true;
+      }
+      const { call } = cloudConnection.on(server);
+      const unread = (error: unknown) => {
+        if (!current()) return;
+        if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) {
+          leaveDeletedConversation(id, deletedByThisComputer(id));
+        } else {
+          setFailure({ id, revision: snapshot.revision });
+        }
+      };
+      let messages: Message[] | undefined;
+      let waiting: ConversationSnapshot | undefined;
+      if (heldByNone) {
+        const copy = await readSnapshot(call, id, current).catch(unread);
+        if (!copy || !current()) return false;
+        // A conversation that has left the cloud is read from the server's copy of the computer that has it.
+        if (copy !== 'gone') {
+          waiting = copy;
+          const files = filesOf(copy, id);
+          messages = projectLedger({ ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']) }).messages;
+        }
+      }
+      messages ??= await readTranscript(fromLine => call('conversations.read', { id, fromLine, limit: 1000 }).catch(unread), current);
+      if (!messages || !current()) return false;
+      await saveBeforeReplacing(id, server, {
+        messages: messages.map(message => message.id), inputs: waiting?.records.map(record => record.messageId) ?? [],
+      });
+      if (!current()) return false;
+      if (waiting) keepCopyState(server, id, waiting);
+      const chat = useChatStore.getState();
+      const copy = chat.conversations[id];
+      const row = useCloudTaskStore.getState().conversations[id];
+      if (!copy?.readOnly || !row || chat.activeConversationId !== id || chat.conversationIndex[id]) return false;
+      if (row.listOrigin && row.listRevision === snapshot.revision) {
+        await acknowledgeInstalled(id, { ...row.listOrigin, conversationId: id }, messages, waiting);
+        if (!current()) return false;
+      }
+      const shown = copy.shownFrom && !sameLine(copy.shownFrom, server) ? [] : copy.messages;
+      displayCloudConversation(id, { ...copy, title: row.title, updatedAt: row.updatedAt, shownFrom: server,
+        messages: mergeCloudMessages(shown, messages, !!run?.unread) });
+      setTranscript({ id, serverId: server.serverId, revision: snapshot.revision, run });
+      setFailure(undefined);
+      return true;
+    };
+    const stop = !localId && cloudConnection.onEvent((event) => {
+      if (event.conversationId === id && (event.type === 'conversation.lines' || event.type === 'conversation.mirrorChanged')) void read();
+    });
+    readRef.current = read;
+    if (!localId || useCloudTaskStore.getState().runHistory[id]?.unread || supportsLiveOutput()) void read();
+    return () => { generation++; readRef.current = null; if (stop) stop(); };
+  }, [id, serverId, listRevision, snapshot, localId, heldByNone]);
+  // A final run.state can arrive without another conversation.lines event.
+  useEffect(() => {
+    if (unread && startedFor.current !== unread) void readRef.current?.();
+  }, [unread]);
+  // What waits to run changes without a new line in the conversation; each change brings a new state of the run or the goal.
+  const goal = useCloudTaskStore(s => id ? s.goals[id] : undefined);
+  const waits = useRef({ id, item, goal });
+  useEffect(() => {
+    const before = waits.current;
+    waits.current = { id, item, goal };
+    if (!id || before.id !== id || (before.item === item && before.goal === goal) || item?.location !== 'cloud') return;
+    const copy = useCloudTaskStore.getState().copies[id];
+    if (item.queuedInputs?.length || item.status === 'queued' || goal?.activation?.retry
+      || copy?.preparation.message || copy?.preparation.goal || (copy && copy.hold !== 'none')) void readRef.current?.();
+  }, [id, item, goal]);
+  const ready = transcript?.revision === snapshot.revision && transcript.id === id && transcript.localId === localId;
+  useEffect(() => {
+    if (ready && running && id && snapshot.status === 'connected') return followLiveOutput(localId ?? id, id, snapshot);
+  }, [ready, running, runId, id, localId, snapshot]);
+  const completed = transcript?.revision === snapshot.revision && transcript.run === unread && snapshot.status === 'connected'
+    ? transcript : undefined;
+  return { completed, retry: failure && failure.id === id && failure.revision === snapshot.revision ? retry : undefined };
 }
 
 interface ChatViewProps {
@@ -236,15 +464,52 @@ export default function ChatView({
   rightPanelToggleVisible = false,
 }: ChatViewProps) {
   const activeConvId = useChatStore((s) => s.activeConversationId);
-  const activeConv = useActiveConversation();
+  const localConv = useActiveConversation();
+  const cloudId = useCloudConversationId(activeConvId);
+  const cloudState = useCloudTaskStore((s) => cloudId ? s.conversations[cloudId] : undefined);
+  const indexed = useChatStore((s) => !!activeConvId && !!s.conversationIndex[activeConvId]);
+  const serverOnly = !indexed && (!localConv || (localConv.readOnly && !localConv.importedFrom));
+  const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
+  const mirror = useCloudTaskStore((s) => {
+    if (!activeConvId || !serverOnly || cloudId || !snapshot.server) return undefined;
+    const item = s.conversations[activeConvId];
+    return item?.location === 'device' && item.serverId === snapshot.server.serverId
+      && item.deviceId && item.deviceId !== snapshot.server.deviceId ? item : undefined;
+  });
+  const copyId = indexed && localConv?.readOnly && !localConv.importedFrom ? localConv.id : undefined;
+  const { completed, retry: retryServer } = useServerConversation(
+    serverOnly ? cloudState ?? mirror : copyId ? cloudState : undefined, snapshot, copyId,
+  );
+  const activeConv = localConv;
+  const remoteConv = serverOnly && (cloudState || mirror);
+  const composerAnswerRef = useRef<ComposerAnswer>(null);
+  const activeConvIsCloud = useIsCloudConversation(activeConvId);
+  // The choice of a folder for results on their way to this computer, also of a conversation moving here.
+  const activeConvNeedsFolder = useCloudTaskStore((s) => Boolean(activeConvId && s.needsFolder[activeConvId]));
+  const activeCloudGoalConversation = useCloudGoalConversation(activeConvId);
+  const activeCloudGoal = useCloudTaskStore((s) => (activeCloudGoalConversation ? s.goals[activeCloudGoalConversation] : undefined));
+  const sendingToCloud = useHandoffStore(s => Boolean(activeConvId && s.handOvers[activeConvId]));
+  const activePlace = useConversationPlace(activeConvId ?? null);
+  const deletion = useConversationDeletion(activeConvId ?? '');
   const imageRequestIds = activeConv?.messages.flatMap(message => message.imageEditRequest ? [message.imageEditRequest.id] : []).join(',') ?? '';
   useEffect(() => {
     if (activeConvId && imageRequestIds) void refreshMediaJobs(activeConvId);
   }, [activeConvId, imageRequestIds]);
   const loadFailed = useChatStore((s) => (s.activeConversationId ? s.loadFailures[s.activeConversationId] === true : false));
+  const localUnread = useChatStore(s => activeConvId && s.unreadResults[activeConvId]);
+  useEffect(() => {
+    if (loadFailed || retryServer || !activeConvId || useChatStore.getState().activeConversationId !== activeConvId) return;
+    if (localConv && localUnread) useChatStore.getState().clearCompletedStatus(activeConvId);
+    // The copy on this computer shows its newest messages, those read after `completed` included.
+    const shown = completed && (completed.localId ?? completed.id) === activeConv?.id;
+    if (cloudId && shown && completed.run?.unread && completed.id === cloudId
+      && cloudConnection.getSnapshot() === snapshot && useCloudTaskStore.getState().runHistory[cloudId] === completed.run) {
+      useCloudTaskStore.getState().markRunRead(cloudId);
+    }
+  }, [loadFailed, retryServer, activeConvId, localConv, localUnread, cloudId, completed, activeConv, snapshot]);
   const pendingSearchJump = useChatStore((s) => s.pendingSearchJump);
   const sidebarCollapsed = useSettingsStore((s) => s.sidebarCollapsed);
-  const renameConversation = useChatStore((s) => s.renameConversation);
+  const renameBlocked = useRenameBlocked(activeConvId);
   // Goal mode: `/goal <new>` while another goal is unfinished asks the user first.
   const confirm = useConfirm();
   const [isRenamingTitle, setIsRenamingTitle] = useState(false);
@@ -265,6 +530,7 @@ export default function ChatView({
   }, [activeConvId]);
   const createConversation = useChatStore((s) => s.createConversation);
   const setConversationTeamId = useChatStore((s) => s.setConversationTeamId);
+  const { change: changeCloudSettings } = useChangeCloudTaskSettings(activeConvId);
   const isEnterprise = useEnterpriseStore((s) => s.mode.kind !== 'personal');
   // Subscribe to messages count so ChatView re-renders when background processes
   // (IM agentLoop) add messages — even if the conversation object reference is stale
@@ -276,6 +542,48 @@ export default function ChatView({
   const messages = activeConv?.messages ?? [];
   void messageCount; // used only to trigger re-render
   const { t, format, locale } = useI18n();
+  const send = useCloudTaskStore(s => activeConvId ? s.sends[activeConvId] : undefined);
+  const cloudMessages = useCloudTaskStore(s => activeConvId ? s.messages[activeConvId] : undefined);
+  const asked = useCloudTaskStore(s => cloudId ? s.asking[cloudId] : undefined);
+  const offeredMessage = useCloudTaskStore(s => activeConvId ? s.offers[activeConvId]?.messageId : undefined);
+  // The message of a new cloud task that is on its way, or that the cloud did not run.
+  const recordedSend = send?.request.messageId ?? offeredMessage;
+  const listedUnder = useCloudTaskStore(s => s.listedUnder);
+  const dataEpoch = cloudConnection.connectionClock()?.hello.dataEpoch ?? snapshot.dataEpoch
+    ?? (listedUnder && listedUnder.serverId === snapshot.server?.serverId && listedUnder.deviceId === snapshot.server.deviceId
+      ? listedUnder.dataEpoch : undefined);
+  const cloudOrigin = snapshot.server && cloudId && dataEpoch ? {
+    serverId: snapshot.server.serverId, deviceId: snapshot.server.deviceId, dataEpoch, conversationId: cloudId,
+  } : undefined;
+  const listed = cloudState?.listOrigin;
+  const matchingList = !!cloudOrigin && !!listed && sameCloudOrigin(cloudOrigin, { ...listed, conversationId: cloudState.id });
+  const queueReady = matchingList && snapshot.status === 'connected' && cloudState.listRevision === snapshot.revision;
+  const currentQueue = () => queueReady && cloudConnection.getSnapshot() === snapshot && !!cloudId
+    && (cloudConnection.connectionClock()?.hello.dataEpoch ?? snapshot.dataEpoch ?? listed?.dataEpoch) === dataEpoch
+    && useCloudTaskStore.getState().conversations[cloudId] === cloudState && useChatStore.getState().activeConversationId === activeConvId;
+  // The server data the conversation in view was read from: a later message goes there, offline as well.
+  const messageLine: DataLine | undefined = matchingList
+    ? { serverId: cloudOrigin.serverId, deviceId: cloudOrigin.deviceId, dataEpoch: cloudOrigin.dataEpoch } : undefined;
+  const lastCopy = useCloudTaskStore(s => cloudId ? s.copies[cloudId] : undefined);
+  const cloudCopy = lastCopy && messageLine && sameLine(lastCopy.line, messageLine) ? lastCopy : undefined;
+  const waitsInCloud = matchingList && cloudState.location === 'cloud' ? cloudState : undefined;
+  // The messages that wait on the server. A move that is being prepared takes no new one.
+  const waiting = useMemo(() => waitsInCloud && waitingRows(waitsInCloud, cloudCopy, cloudCopy?.move?.state !== 'preparing'), [waitsInCloud, cloudCopy]);
+  const sendingPhase = send?.phase;
+  const reconnecting = !!cloudId && snapshot.status !== 'connected' && cloudState?.status !== 'waiting';
+  const handoffUploading = useHandoffStore(s => !!activeConvId && s.conversations[activeConvId] === 'uploading');
+  const preparingFiles = handoffUploading || sendingPhase === 'preparing' || sendingPhase === 'uploading' || cloudState?.status === 'uploading';
+  const compactionUnderWay = cloudState?.compaction?.state === 'running';
+  const cloudCompacting = compactionUnderWay && !reconnecting;
+  const cloudThinking = !compactionUnderWay && (cloudState?.status === 'running' || cloudState?.status === 'retrying');
+  const cloudRunning = preparingFiles || compactionUnderWay || cloudThinking || cloudState?.status === 'queued' || cloudState?.status === 'waiting';
+  // A turn that has ended waits for no connection.
+  const replyLabel = reconnecting && (cloudRunning || !cloudState) ? t.cloud.reconnectingReply
+    : preparingFiles ? t.cloud.preparingFiles
+    : cloudState?.status === 'queued' && !compactionUnderWay && !waiting?.some(row => row.startsAgain) ? t.cloud.waitingToStart : undefined;
+  // A compaction is no turn: the turns above it have ended and keep their actions.
+  const cloudTurnRunning = cloudRunning && !compactionUnderWay;
+  const mirrorDisabledReason = mirrorInputReason(mirror, snapshot, t);
 
   // Pending agent: set when user enters chat from any agent surface
   // (toolbox detail "Start Chat" button, etc.). Drives the welcome banner so
@@ -376,6 +684,7 @@ export default function ChatView({
         defaultPath: request.suggestedPath || undefined,
       });
       if (selected && typeof selected === 'string') {
+        await registerProject(selected);
         // The system picker can stay open past the request it was opened for
         // (60s timeout, abort, or a newer request taking its place). A folder
         // picked for a request that is gone answers nothing and grants nothing.
@@ -395,8 +704,10 @@ export default function ChatView({
   };
 
   // Directly authorize the suggested path without opening file picker
-  const handleWorkspaceAuthorize = () => {
+  const handleWorkspaceAuthorize = async () => {
     if (workspaceRequest?.suggestedPath) {
+      await registerProject(workspaceRequest.suggestedPath);
+      if (getPendingWorkspaceRequest()?.id !== workspaceRequest.id) return;
       useWorkspaceStore.getState().setWorkspace(workspaceRequest.suggestedPath);
       if (activeConv?.id) {
         useChatStore.getState().setConversationWorkspace(activeConv.id, workspaceRequest.suggestedPath);
@@ -871,18 +1182,272 @@ export default function ChatView({
     highlightFadeTimerRef.current = setTimeout(() => setHighlightedMessageId(null), 2600);
   }, [pendingSearchJump, activeConvId, leaveTurnAnchor, messageCount]);
 
+  /** The image service an edit goes to. When it cannot carry the edit out, a notice says so and the draft stays. */
+  const imageServiceFor = (draft: ImageEditDraft): ImageGenBackend | undefined => {
+    if (draft.conversationId !== activeConv?.id) throw new Error('Image draft belongs to another conversation');
+    const backend = getDefaultImageBackend(useSettingsStore.getState());
+    const capability = imageEditCapabilities(backend);
+    if (!capability.whole || !backend?.apiKey) {
+      useToastStore.getState().addToast({ type: 'error', title: t.media.serviceUnavailable });
+      return undefined;
+    }
+    if ((draft.comments.length && !capability.comments) || (draft.markup.length && !capability.markup)) {
+      useToastStore.getState().addToast({ type: 'error', title: t.media.instructionsUnsupported });
+      return undefined;
+    }
+    return backend;
+  };
+
+  /** Whether the message was saved with copies of its files; a notice says why it was not. */
+  const savesMessage = async (save: () => Promise<void>, title = t.cloud.messageNotSent): Promise<boolean> => {
+    try {
+      await save();
+      return true;
+    } catch (error) {
+      useToastStore.getState().addToast({ type: 'error', title, message: cloudSendFailureReason(t, sendFailure(error)) });
+      return false;
+    }
+  };
+
+  const sendToCloud = async (
+    typed: string,
+    images: ImageAttachment[] | undefined,
+    cloudOptions: CloudSendOptions | undefined,
+    onAccepted?: () => void,
+    { goalObjective, imageEditDraft, mentionedTeamId, edited }: {
+      goalObjective?: string;
+      /** The team a new task was addressed to in its text, in place of the one picked for it. */
+      mentionedTeamId?: string;
+      imageEditDraft?: ImageEditDraft;
+      /** The waiting message this one takes the place of. */
+      edited?: LocalOffer;
+    } = {},
+  ): Promise<boolean | void> => {
+    // An edit described by its comments alone is a message of their words.
+    const text = typed.trim() || !imageEditDraft ? typed : imageEditDraft.comments.map(comment => comment.text.trim()).filter(Boolean).join('\n');
+    if (!cloudOptions || cloudOptions.followUp) {
+      if (!activeConv) throw new Error('A cloud message needs its conversation');
+      // The task is still being sent: the message stays in the composer until the task exists.
+      const conversationId = mirror?.id ?? cloudId;
+      if (!conversationId) return false;
+      const current = useCloudTaskStore.getState().conversations[conversationId];
+      if (mirror && (mirrorDisabledReason || current !== mirror || cloudConnection.getSnapshot() !== snapshot)) return false;
+      const answering = !mirror && (answersCloudQuestion(current, text) || answersCloudQuestion(cloudState, text));
+      const attachedFiles = cloudOptions?.files ?? [];
+      const hasAttachments = (images?.length ?? 0) > 0 || attachedFiles.length > 0 || !!imageEditDraft;
+      // An answer to the task's question and a message to a conversation on another computer
+      // (`remote.task.send`) carry words only.
+      if ((mirror || answering) && (hasAttachments || extractFileReferences(text).length > 0)) {
+        useToastStore.getState().addToast({ type: 'info', title: t.cloud.wordsOnlyMessage });
+        return false;
+      }
+      if (answering) {
+        if (current !== cloudState || cloudConnection.getSnapshot() !== snapshot || !await composerAnswerRef.current?.(text)) return false;
+        onAccepted?.();
+        return;
+      }
+      const messageId = crypto.randomUUID();
+      const taskMessage = cloudOptions?.taskMessage ?? text;
+      if (mirror) {
+        try {
+          const line = lineOf(snapshot);
+          if (!line) throw new CloudDisconnectedError();
+          await cloudConnection.on(line).call('remote.task.send', { conversationId, message: taskMessage, clientRequestId: messageId });
+        } catch (error) {
+          if (!isConnectionLoss(error)) throw error;
+          useToastStore.getState().addToast({ type: 'error', title: t.cloud.serverOffline, message: t.cloud.serverOfflineHint });
+          return false;
+        }
+        onAccepted?.();
+        return;
+      }
+      if (!messageLine) {
+        useToastStore.getState().addToast({ type: 'error', title: cloudChangeBlocked(t, cloudState, snapshot) ?? t.cloud.connecting });
+        return false;
+      }
+      const hello = cloudConnection.connectionClock()?.hello;
+      if (imageEditDraft && hello && !hello.capabilities?.includes('images')) {
+        useToastStore.getState().addToast({ type: 'error', title: t.cloud.serverTooOld, message: t.cloud.imageEditNeedsUpdate });
+        return false;
+      }
+      const backend = imageEditDraft && imageServiceFor(imageEditDraft);
+      if (imageEditDraft && !backend) return false;
+      const edit = imageEditDraft && await invokeElectronMedia<{ request: ImageEditRequest; files: string[] }>('prepare-cloud-edit', {
+        draft: { ...imageEditDraft, id: messageId, messageId }, backend,
+      });
+      const content = hasAttachments ? await buildUserMessageContent(activeConv.id, text, images) : text;
+      const saved = await savesMessage(() => sendFollowUp({
+        cloudId: conversationId, line: messageLine, messageId,
+        local: {
+          conversationId: activeConv.id, content: content as unknown as LocalTask['content'], timestamp: Date.now(), text: taskMessage,
+          imagePaths: savedImagePaths(content), filePaths: [...attachedFiles, ...(edit?.files ?? [])], folderPath: null,
+          ...(edit && { imageEdit: edit.request as unknown as LocalTask['imageEdit'] }),
+          ...(edited?.task.record && { record: edited.task.record }),
+        },
+        ...(edited && { replaces: edited.opId }),
+      }));
+      if (!saved) {
+        if (edit) await discardCloudImageEdit(activeConv.id, edit.request);
+        return false;
+      }
+      onAccepted?.();
+      return;
+    }
+    const { localFolderPath } = cloudOptions;
+    const destination = currentDestination();
+    const { pendingTeamId: pickedTeamId } = useChatStore.getState();
+    let teamId = mentionedTeamId ?? pickedTeamId;
+    if (teamId) {
+      await teamsRead();
+      const latest = useChatStore.getState();
+      if (latest.activeConversationId || latest.pendingTeamId !== pickedTeamId) return false;
+      const refusal = cloudTeamRefusal(cloudConnection, teamId);
+      // A picked team that was deleted meanwhile leaves the task to Abu, as on this computer.
+      if (refusal === 'missing' && !mentionedTeamId) teamId = undefined;
+      else if (refusal) {
+        useToastStore.getState().addToast({ type: 'error', title: cloudTeamRefusalText(t, refusal) });
+        return false;
+      }
+    }
+    const convId = createConversation(localFolderPath, teamId ? { teamId } : undefined);
+    firstMessageOfRef.current = convId;
+    const conversation = useChatStore.getState().conversations[convId];
+    const settings = useSettingsStore.getState();
+    const messageId = crypto.randomUUID();
+    const task = {
+      ...cloudTaskRequest(cloudOptions.taskMessage, conversation),
+      ...(goalObjective ? { goal: { objective: goalObjective } } : {}),
+      ...(teamId ? { teamId } : {}),
+    };
+    const cloudFolder = cloudOptions.cloudFolderId ? { cloudFolderId: cloudOptions.cloudFolderId } : {};
+    // The conversation is a cloud task from its first moment: the server's conversation is the
+    // task, so this computer never syncs it as a conversation of its own.
+    useCloudTaskStore.getState().setSend(convId, {
+      phase: 'preparing', sentBytes: 0, totalBytes: 0,
+      request: { task, localFolderPath, ...cloudFolder, attachments: cloudOptions.files, messageId, ...(goalObjective ? { goalObjective } : {}) },
+    });
+    // The images show in the message as in any conversation, from the files they are saved to;
+    // those files go to the server with the attached ones.
+    const content = await buildUserMessageContent(convId, text, images);
+    const imagePaths = savedImagePaths(content);
+    const timestamp = Date.now();
+    useChatStore.getState().addMessage(convId, { id: messageId, role: 'user', content, timestamp });
+    // The message leaves the composer once this computer has it on disk.
+    await waitForConversationPersistence(convId);
+    onAccepted?.();
+    if (!settings.sidebarCollapsed) settings.toggleSidebar();
+    scrollToLatest('auto');
+    void sendNewTask({
+      messageId, task, ...cloudFolder,
+      local: {
+        conversationId: convId, content: content as unknown as LocalTask['content'], timestamp, text: cloudOptions.taskMessage, imagePaths, filePaths: cloudOptions.files,
+        folderPath: localFolderPath, ...(goalObjective ? { goalObjective } : {}),
+      },
+    }, destination);
+  };
+
+  /** Sends the message as the one that sets the goal; an unfinished goal is replaced only when the person agrees. */
+  const sendGoalToCloud = async (cloudId: string, line: DataLine, message: Omit<LaterMessage, 'cloudId' | 'line'>): Promise<boolean> => {
+    const current = useCloudTaskStore.getState().goals[cloudId]?.state;
+    const unfinished = current && current.phase !== 'complete' ? current : undefined;
+    if (unfinished && !await confirm({
+      title: t.chat.goal.replaceConfirmTitle,
+      message: format(t.chat.goal.replaceConfirmBody, { objective: unfinished.objective }),
+      confirmLabel: t.chat.goal.actionReplace,
+    })) return false;
+    return savesMessage(() => sendGoal({ ...message, cloudId, line }, unfinished?.id));
+  };
+
+  const sendGoalCommandToCloud = async (localId: string, command: GoalCommand, onAccepted?: () => void, edited?: LocalOffer): Promise<boolean | void> => {
+    // The task is still being sent: the command stays in the composer until the task exists.
+    if (!activeCloudGoalConversation) return false;
+    const cloudId = activeCloudGoalConversation;
+    const { addToast } = useToastStore.getState();
+    const { goals, conversations, listedUnder } = useCloudTaskStore.getState();
+    const goal = goals[cloudId]?.state;
+    // The goal in view may be an old one until the current connection has read the conversation.
+    const blocked = command.kind === 'status' ? undefined : cloudChangeBlocked(t, conversations[cloudId], cloudConnection.getSnapshot());
+    const line = lineOf(cloudConnection.getSnapshot());
+    if (command.kind === 'status' || command.kind === 'edit' || command.kind === 'clear') {
+      const outcome = blocked ? { ok: false, message: blocked } : await applyCloudGoalCommand(cloudId, command, listedUnder);
+      addToast({ type: outcome.ok ? 'success' : 'error', title: outcome.message, ...(outcome.detail ? { message: outcome.detail } : {}) });
+      if (!outcome.ok) return false;
+    } else if (blocked || !line) {
+      addToast({ type: 'error', title: blocked ?? t.cloud.connecting });
+      return false;
+    } else if (command.kind === 'create') {
+      const objective = normalizeObjective(command.objective);
+      if (!objective) {
+        addToast({ type: 'error', title: t.chat.goal.emptyObjective });
+        return false;
+      }
+      const sent = await sendGoalToCloud(cloudId, line, {
+        messageId: crypto.randomUUID(),
+        local: {
+          conversationId: localId, content: objective, timestamp: Date.now(), text: objective, imagePaths: [], filePaths: [], folderPath: null, goalObjective: objective,
+          ...(edited?.task.record && { record: edited.task.record }),
+        },
+        ...(edited && { replaces: edited.opId }),
+      });
+      if (!sent) return false;
+    } else if (!goal) {
+      addToast({ type: 'error', title: t.chat.goal.noGoal });
+      return false;
+    } else if (command.kind === 'pause') await pauseCloudGoal(cloudId, line, goal.id, true);
+    else await resumeCloudGoal(cloudId, line, goal.id, command.extraRounds, true);
+    onAccepted?.();
+  };
+
+  /** 「发送」 of a message the cloud did not run: under a new id to the cloud, or on this computer when the conversation is here. */
+  const sendOffered = async (message: CloudMessage): Promise<void> => {
+    if (!activeConvIsCloud) return runMessageHere(message);
+    if (!cloudId || !messageLine) return;
+    const messageId = crypto.randomUUID();
+    const { imageEdit } = message.task;
+    const again = {
+      messageId, replaces: message.opId,
+      local: { ...message.task, timestamp: Date.now(), ...(imageEdit && { imageEdit: { ...imageEdit, id: messageId, messageId } }) },
+    };
+    if (message.task.goalObjective !== undefined) await sendGoalToCloud(cloudId, messageLine, again);
+    else await savesMessage(() => sendFollowUp({ ...again, cloudId, line: messageLine }));
+  };
+
+  /** Whether a message addressed to a team stays in the composer; a notice says why. */
+  const refusesMention = (mention: TeamMentionMatch): boolean => {
+    const shownTeamName = (teamId: string) => {
+      const team = getVisibleTeamById(teamId);
+      return team ? localizedTeam(team, locale).name : useCloudTaskStore.getState().teams[teamId]?.name ?? '';
+    };
+    // A conversation already pinned to another team is not silently re-pinned:
+    // say so (the chip is the way to switch).
+    if (activeConv?.teamId && activeConv.teamId !== mention.teamId) {
+      useToastStore.getState().addToast({ type: 'info', title: format(t.team.chatReceiptOtherTeam, { current: shownTeamName(activeConv.teamId), other: shownTeamName(mention.teamId) }) });
+      return true;
+    }
+    if (!mention.rest) {
+      useToastStore.getState().addToast({ type: 'info', title: format(t.team.chatReceiptEmptyGoal, { team: shownTeamName(mention.teamId) }) });
+      return true;
+    }
+    return false;
+  };
+
   const handleSend = async (
     text: string,
     images?: ImageAttachment[],
     workspacePath?: string | null,
     onAccepted?: () => void,
     imageEditDraft?: ImageEditDraft,
+    cloudOptions?: CloudSendOptions,
+    edited?: LocalOffer,
   ) => {
+    if (mirror || answersCloudQuestion(cloudState, text)) return sendToCloud(text, images, cloudOptions?.followUp ? cloudOptions : undefined, onAccepted, { imageEditDraft });
     // Goal mode: /goal is handled here, before any dispatch — never sent to the
     // model. Every form but `/goal <objective>` ends here and needs no model;
     // that one creates the goal below and sends the objective as the first
     // message.
     const goalCommand = imageEditDraft ? null : parseGoalCommand(text);
+    // In a cloud conversation the server keeps and drives the goal: every form goes there.
+    if (goalCommand && activeConv && (activeConvIsCloud || activeCloudGoalConversation)) return sendGoalCommandToCloud(activeConv.id, goalCommand, onAccepted, edited);
     if (goalCommand && goalCommand.kind !== 'create') {
       const outcome = applyGoalCommand(activeConv?.id, goalCommand);
       useToastStore.getState().addToast({ type: outcome.ok ? 'success' : 'error', title: outcome.message });
@@ -893,26 +1458,50 @@ export default function ChatView({
     // default). Returning false hands the text back to the composer — opening
     // settings used to swallow whatever the user had typed.
     if (!ensureConversationModelUsable(activeConv ?? undefined, t.chat)) return false;
+    // `/goal <objective>` for a new cloud task: the objective is both the task's message and its goal.
+    if (cloudOptions && goalCommand?.kind === 'create') {
+      const taskMessage = goalCommand.objective.trim();
+      const objective = normalizeObjective(taskMessage);
+      if (!objective) {
+        useToastStore.getState().addToast({ type: 'error', title: t.chat.goal.emptyObjective });
+        return false;
+      }
+      return sendToCloud(taskMessage, images, { ...cloudOptions, taskMessage }, onAccepted, { goalObjective: objective });
+    }
+    const compactCommand = !imageEditDraft && text.trim() === '/compact';
+    // The server compacts a cloud conversation that rests; during a run the words are a message, as on this computer.
+    if (compactCommand && cloudId && activeConvIsCloud && !cloudRunning) {
+      const failure = currentQueue() && cloudOrigin ? await compactCloudTask(cloudId, cloudConnection.on(cloudOrigin).call)
+        : reconnecting ? { message: t.cloud.serverOffline, detail: t.cloud.serverOfflineHint } : { message: t.cloud.connecting };
+      if (!failure) {
+        onAccepted?.();
+        return;
+      }
+      useToastStore.getState().addToast({ type: 'error', title: failure.message, ...(failure.detail && { message: failure.detail }) });
+      return false;
+    }
+    // A cloud task runs on the server: the text goes there as typed, and this conversation
+    // shows its upload, its state and its results.
+    if ((cloudOptions && !(compactCommand && !activeConv)) || (activeConv && activeConvIsCloud)) {
+      const mention = imageEditDraft ? null : matchTeamMention(text);
+      if (!mention) return sendToCloud(text, images, cloudOptions, onAccepted, { imageEditDraft, edited });
+      if (refusesMention(mention)) return false;
+      if (activeConv && !activeConv.teamId && !await changeCloudSettings?.({ teamId: mention.teamId })) return false;
+      const taskMessage = cloudOptions && (matchTeamMention(cloudOptions.taskMessage)?.rest ?? cloudOptions.taskMessage);
+      return sendToCloud(mention.rest, images, cloudOptions && taskMessage !== undefined ? { ...cloudOptions, taskMessage } : undefined,
+        onAccepted, { mentionedTeamId: mention.teamId, edited });
+    }
     let imageEdit: MediaJobRecord | undefined;
     let imageAccepted = false;
     try {
     if (imageEditDraft) {
-      if (imageEditDraft.conversationId !== activeConv?.id) throw new Error('Image draft belongs to another conversation');
-      const backend = getDefaultImageBackend(useSettingsStore.getState());
-      const capability = imageEditCapabilities(backend);
-      if (!capability.whole || !backend?.apiKey) {
-        useToastStore.getState().addToast({ type: 'error', title: t.media.serviceUnavailable });
-        return false;
-      }
-      if ((imageEditDraft.comments.length && !capability.comments) || (imageEditDraft.markup.length && !capability.markup)) {
-        useToastStore.getState().addToast({ type: 'error', title: t.media.instructionsUnsupported });
-        return false;
-      }
+      const backend = imageServiceFor(imageEditDraft);
+      if (!backend) return false;
       const id = crypto.randomUUID();
       imageEdit = await invokeElectronMedia<MediaJobRecord>('prepare-edit', { draft: { ...imageEditDraft, id, messageId: `image-edit:${id}` }, backend });
     }
 
-    if (!imageEditDraft && text.trim() === '/compact') {
+    if (compactCommand) {
       const convId = activeConv?.id;
       const res = await compactConversationManually(convId ?? '');
       useToastStore.getState().addToast(
@@ -951,26 +1540,15 @@ export default function ChatView({
     // (sent before the exact-name detection, pasted, …) still pins the
     // conversation to that team; the mention itself is not sent to the model.
     const teamMention = imageEditDraft ? null : matchTeamMention(text);
-    // A conversation already pinned to another team is not silently re-pinned:
-    // say so and send the text as typed (the chip is the way to switch).
-    const shownTeamName = (teamId: string) => {
-      const team = getVisibleTeamById(teamId);
-      return team ? localizedTeam(team, locale).name : '';
-    };
-    if (teamMention && activeConv?.teamId && activeConv.teamId !== teamMention.teamId) {
-      useToastStore.getState().addToast({ type: 'info', title: format(t.team.chatReceiptOtherTeam, { current: shownTeamName(activeConv.teamId), other: shownTeamName(teamMention.teamId) }) });
-      return false;
-    }
-    if (teamMention && !teamMention.rest) {
-      useToastStore.getState().addToast({ type: 'info', title: format(t.team.chatReceiptEmptyGoal, { team: shownTeamName(teamMention.teamId) }) });
-      return false; // hand the text back to the composer
-    }
+    if (teamMention && refusesMention(teamMention)) return false;
     const sendText = goalCommand?.kind === 'create'
       ? goalCommand.objective.trim()
       : teamMention ? teamMention.rest : text;
 
     // Capture the selected identity before any asynchronous identity setup.
     const pendingBeforeSend = useChatStore.getState();
+    // The new conversation is saved with this folder.
+    if (!activeConv && workspacePath) await registerProject(workspacePath);
     let contact: ExpertContact | undefined;
     if (!activeConv?.messages.some((m) => m.role === 'user' && !m.isSystem)) {
       const addressedName = !teamMention ? /^@([^\s]+)/.exec(text)?.[1] : undefined;
@@ -1034,6 +1612,7 @@ export default function ChatView({
       dispatch = await runAgentLoopDispatched(convId, sendText, {
         images,
         ...(imageEdit ? { imageEditRequest: imageEdit.request } : {}),
+        ...(edited && { handoffMessageId: edited.messageId }),
         onMessageTaken: () => { imageAccepted = true; onAccepted?.(); },
         // A human typed this — attended, even inside a scheduled/trigger
         // conversation (the browser gate offers dialogs on that basis).
@@ -1137,7 +1716,9 @@ export default function ChatView({
   // field that was typed in leaves with it. The chat page's field takes the focus on the next
   // frame, from no control and from no layer. Only for a message sent from this page: one that
   // arrives by another way moves no focus.
-  const onNewTaskPage = !activeConv || activeConv.messages.length === 0;
+  const pendingAtStart = useSyncExternalStore(subscribeToInputQueue, () =>
+    !!activeConvId && getQueuedInputs(activeConvId).some(item => !!item.cloudOrigin));
+  const onNewTaskPage = !activeConv || (!remoteConv && !activeConvIsCloud && !activeConv.goal && !pendingAtStart && activeConv.messages.length === 0);
   useLayoutEffect(() => {
     if (onNewTaskPage || firstMessageOfRef.current === null) return;
     const sentIn = firstMessageOfRef.current;
@@ -1147,8 +1728,38 @@ export default function ChatView({
 
   // Message projection for the list. Computed above the early returns below
   // so the hooks that depend on it stay unconditional (rules-of-hooks).
-  const visibleMessages = messages.filter(isShownMessage);
+  // A message that waits on the server shows above the composer, with the reason its run failed.
+  const waitingOnServer = new Set(waiting?.map(({ id }) => id));
+  const waitingFailure = !cloudCopy?.preparation.message && cloudState?.status === 'failed' && !!cloudState.inputId && waitingOnServer.has(cloudState.inputId);
+  const visibleMessages = messages.filter(message => isShownMessage(message) && !waitingOnServer.has(message.id));
+  const newest = visibleMessages.at(-1);
+  // A reply of the current run that has begun says itself what its cloud task is doing.
+  const turnActivity = cloudState?.runId && newest?.loopId === cloudState.runId ? replyLabel : undefined;
+  const showsTyping = (!!replyLabel && !(turnActivity && newest?.role === 'assistant'))
+    || (cloudState?.status !== 'waiting' && shouldShowTypingIndicator(cloudThinking ? 'running' : activeConv?.status, visibleMessages));
+  // Messages of this computer that the server's conversation does not show yet follow the last turn.
+  // An offer of a conversation that is back on this computer stays, whichever server it came from.
+  // Until the first connection after a start, the paired server is known and its `dataEpoch` is not.
+  const ofThisServer = ({ conversationId, line }: NonNullable<CloudMessage['origin']>) => conversationId === cloudId
+    && line.serverId === snapshot.server?.serverId && line.deviceId === snapshot.server.deviceId && (!dataEpoch || line.dataEpoch === dataEpoch);
+  const unseen = (cloudMessages ?? []).filter(({ messageId, origin, state }) => !waitingOnServer.has(messageId)
+    && !visibleMessages.some(({ id }) => id === messageId)
+    && (cloudId ? !origin || ofThisServer(origin) : state === 'offered' && !activeConvIsCloud));
+  visibleMessages.push(...unseen.map(shownMessage));
   const messageGroups = groupMessagesByLoop(visibleMessages);
+  const lastTurn = messageGroups.length - 1 - unseen.length;
+  const failureFor = (failedUser: Message) => {
+    if (!activeConv || failedUser.role !== 'user') return;
+    if (recordedSend === failedUser.id) return <CloudSendNotice key={failedUser.id} conversationId={activeConv.id} />;
+    const onItsWay = unseen.find(({ messageId }) => messageId === failedUser.id);
+    if (onItsWay) {
+      const sendable = activeConvIsCloud ? !!messageLine : activeConv.status !== 'running';
+      return <CloudMessageNotice key={failedUser.id} conversationId={activeConv.id} message={onItsWay} onSend={sendable ? () => sendOffered(onItsWay) : undefined} />;
+    }
+  };
+  // The state of the run comes before the messages that say the same.
+  const failedRunOf = ({ id, loopId }: Message) => (activeConvIsCloud && cloudState?.status === 'failed' && cloudState.inputId === id
+    && cloudState.runId && (!loopId || loopId === cloudState.runId) ? { reason: cloudState.reason } : undefined);
   const branchBoundaryId = visibleMessages.filter(message => message.inheritedFromBranch).at(-1)?.id;
   useEffect(() => {
     if (!activeConvId || !scrollParentEl) return;
@@ -1434,8 +2045,8 @@ export default function ChatView({
 
   // The record could not be read: say so, with a retry. Keyed, so a retry in flight for one
   // conversation shows no busy button on another.
-  if (activeConvId && !activeConv && loadFailed) {
-    return <ConversationLoadError key={activeConvId} convId={activeConvId} />;
+  if (activeConvId && (retryServer || (!activeConv && loadFailed))) {
+    return <ConversationLoadError key={activeConvId} convId={activeConvId} retryServer={retryServer} />;
   }
 
   // Conversation loading from disk (LRU cache miss) — show a loading line instead of the welcome page
@@ -1453,7 +2064,7 @@ export default function ChatView({
   // want it to feel the same as top-level "+" by showing welcome until the
   // user actually types. Downstream handleSend already reuses the existing
   // activeConv.id when present, so no createConversation churn happens.
-  if (!activeConv || activeConv.messages.length === 0) {
+  if (!activeConv || onNewTaskPage) {
     return (
       <div className="flex flex-col h-full">
         {/* The welcome screen has no header row, so it gets the same 44px drag
@@ -1595,7 +2206,7 @@ export default function ChatView({
             onChange={(e) => setTitleDraft(e.target.value)}
             onBlur={() => {
               const next = titleDraft.trim();
-              if (next && next !== activeConv.title) renameConversation(activeConv.id, next);
+              if (next && next !== activeConv.title) void renameConversation(activeConv.id, next);
               setIsRenamingTitle(false);
             }}
             onKeyDown={(e) => {
@@ -1607,13 +2218,17 @@ export default function ChatView({
         ) : (
           <span
             className="cursor-default truncate text-ui font-medium text-label"
-            onDoubleClick={() => { setTitleDraft(activeConv.title); setIsRenamingTitle(true); }}
+            onDoubleClick={remoteConv || renameBlocked ? undefined
+              : () => { setTitleDraft(activeConv.title); setIsRenamingTitle(true); }}
             title={activeConv.title}
           >
             {activeConv.title}
           </span>
         )}
         {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && !isRenamingTitle && <ConversationAppBadge binding={activeConv.appBinding} />}
+        {!isRenamingTitle && (mirror
+          ? <ConversationLocationBadge location="local" deviceName={mirror.deviceName ?? t.cloud.otherComputer} />
+          : <ConversationLocationMenu conversationId={activeConv.id} />)}
         {titleTeamLeader && !isRenamingTitle && (
           <span
             data-testid="chat-title-team-badge"
@@ -1635,53 +2250,6 @@ export default function ChatView({
           )}
         </div>
       </div>
-
-      {/* One approval at a time, and only one that belongs to this conversation. The others
-          wait in their queues, unanswered. */}
-      {visibleApproval?.kind === 'command' && commandConfirmRequest && (
-        // Keyed by request: the next one in the queue is a new window, which opens with the
-        // focus on its Cancel button like the first.
-        <CommandConfirmDialog
-          key={commandConfirmRequest.id}
-          request={commandConfirmRequest.info}
-          isRequestActive={() => getPendingCommandConfirmation() === commandConfirmRequest}
-          onConfirm={handleCommandConfirm}
-          onCancel={handleCommandCancel}
-          onFocusUnplaced={focusComposerFromWindow}
-        />
-      )}
-
-      {visibleApproval?.kind === 'file' && filePermissionRequest && (
-        // Keyed by request, like the command approval: the next grant in the queue opens from
-        // the default duration with the focus on Deny, also when it asks about the same path.
-        <PermissionDialog
-          key={filePermissionRequest.id}
-          request={{
-            type: filePermissionRequest.capability === 'write' ? 'file-write' : 'file-read',
-            path: filePermissionRequest.path,
-          }}
-          onAllow={handleFilePermissionAllow}
-          onDeny={handleFilePermissionDeny}
-          onFocusUnplaced={focusComposerFromWindow}
-        />
-      )}
-
-      {visibleApproval?.kind === 'workspace' && workspaceRequest && (
-        // Keyed by request: a newer request that takes the place of this one is a new window.
-        <PermissionDialog
-          key={workspaceRequest.id}
-          request={{
-            type: 'folder-select',
-            reason: workspaceRequest.reason,
-            path: workspaceRequest.suggestedPath,
-          }}
-          onAllow={() => {}}
-          onChooseFolder={handleWorkspaceSelect}
-          onAuthorize={handleWorkspaceAuthorize}
-          onDeny={handleWorkspaceDeny}
-          onFocusUnplaced={focusComposerFromWindow}
-        />
-      )}
 
       {/* IM Channel Info Bar — show for IM conversations */}
       {activeConv.imPlatform && <IMInfoBar conversation={activeConv} />}
@@ -1712,6 +2280,7 @@ export default function ChatView({
           data-chat-scroll-content
           className="flex flex-col w-full max-w-4xl mx-auto px-6 md:px-10 pt-5 pb-16 overflow-hidden"
         >
+          {activeConv.savedCopy && <p className="pb-4 text-ui-sm text-label-secondary">{t.chat.savedCopyNote}</p>}
           {activeConv.branchOrigin && messageGroups.length === 0 &&
             <ConversationBranchOrigin origin={activeConv.branchOrigin} />}
           {scrollParentEl && <ChatMessageList
@@ -1748,7 +2317,7 @@ export default function ChatView({
             keepsBottom={keepsBottomPinned}
             footer={(
               <>
-              {activeConv.isCompressing && !activeConv.compressingLoopId && (
+              {((activeConv.isCompressing && !activeConv.compressingLoopId) || cloudCompacting) && (
                 <CompactDivider
                   message={{ id: `compressing-${activeConv.id}`, role: 'system', content: '', timestamp: 0 }}
                   pending
@@ -1760,7 +2329,7 @@ export default function ChatView({
                 // Covers the gap before the next assistant placeholder is created.
                 // This occurs both on a normal send and when a staged queue item
                 // is consumed after earlier assistant turns already exist.
-                showTypingIndicator={shouldShowTypingIndicator(activeConv?.status, visibleMessages)}
+                showTypingIndicator={showsTyping}
                 // AgentStatusStrip above the composer (always mounted for the
                 // active conversation) says 「正在重试」; the list keeps 「思考中」 so
                 // the sentence shows once.
@@ -1770,7 +2339,7 @@ export default function ChatView({
                 // header reduces to (it strips the ellipsis). chat.thinking
                 // ("思考中…") here made the "…" blink out at the footer →
                 // placeholder hand-off, and reads odd before the animated dots.
-                thinkingLabel={t.status.thinking}
+                thinkingLabel={replyLabel ?? t.status.thinking}
               />
               </>
             )}
@@ -1792,7 +2361,7 @@ export default function ChatView({
               ) : group.length === 1 && isIntroductionMessage(group[0]) ? (
                 // The configured first-contact greeting: a plain bubble with
                 // the expert's identity, never a model turn with run actions.
-                <MessageBubble message={group[0]} />
+                <MessageBubble message={group[0]} readOnly={!!mirror} />
               ) : group[0].goalRound ? (
                 // Goal mode: the round's opening row is the driver's prompt,
                 // not user input — a marker, then the run as usual.
@@ -1800,9 +2369,14 @@ export default function ChatView({
                   <GoalRoundMarker message={group[0]} />
                   {group.length > 1 && (
                     <MessageGroup
+                      readOnly={!!mirror}
+                      cloudConversation={activeConvIsCloud}
+                      cloudWaiting={cloudState?.status === 'waiting'}
+                      cloudActivity={turnActivity}
+                      cloudRunning={cloudTurnRunning}
                       conversationId={activeConv.id}
                       messages={group.slice(1)}
-                      isLastGroup={index === messageGroups.length - 1}
+                      isLastGroup={index === lastTurn}
                       isLastGroupOfLoop={lastGroupOfLoop.get(group[0].loopId ?? '') === index}
                       highlightMessageId={highlightedMessageId}
                       expandedCompactIds={expandedCompactIds}
@@ -1818,9 +2392,16 @@ export default function ChatView({
                 <BrowserRunReportCard message={group[0]} />
               ) : (
                 <MessageGroup
+                  failure={failureFor(group[0])}
+                  failedRun={failedRunOf(group[0])}
+                  readOnly={!!mirror}
+                  cloudConversation={activeConvIsCloud}
+                  cloudWaiting={cloudState?.status === 'waiting'}
+                  cloudActivity={turnActivity}
+                  cloudRunning={cloudTurnRunning}
                   conversationId={activeConv.id}
                   messages={group}
-                  isLastGroup={index === messageGroups.length - 1}
+                  isLastGroup={index === lastTurn}
                   isLastGroupOfLoop={lastGroupOfLoop.get(group[0].loopId ?? '') === index}
                   highlightMessageId={highlightedMessageId}
                   expandedCompactIds={expandedCompactIds}
@@ -1856,7 +2437,7 @@ export default function ChatView({
       </div>
 
       {/* Bottom Input */}
-      <div className="shrink-0 px-6 md:px-10 pb-4 pt-2">
+      <div data-chat-input-area className="shrink-0 px-6 md:px-10 pb-4 pt-2">
         <div className="max-w-4xl mx-auto flex flex-col gap-2">
           {/* Docked ask_user_question card — sits flush above the composer,
               same width. Render the first pending question that belongs to the
@@ -1889,6 +2470,39 @@ export default function ChatView({
               />
             );
           })()}
+          {/* One approval at a time, and only one that belongs to this conversation. The others
+              wait in their queues, unanswered. Each is keyed by request, so the next one starts
+              anew, with the focus on its refusing button. */}
+          {visibleApproval?.kind === 'command' && commandConfirmRequest && (
+            <CommandApproval
+              key={commandConfirmRequest.id}
+              request={commandConfirmRequest.info}
+              isRequestActive={() => getPendingCommandConfirmation() === commandConfirmRequest}
+              onConfirm={handleCommandConfirm}
+              onCancel={handleCommandCancel}
+              onArrivedWithoutFocus={setArrivedQuestion}
+            />
+          )}
+          {visibleApproval?.kind === 'file' && filePermissionRequest && (
+            <FileApproval
+              key={filePermissionRequest.id}
+              type={filePermissionRequest.capability === 'write' ? 'file-write' : 'file-read'}
+              path={filePermissionRequest.path}
+              onAllow={handleFilePermissionAllow}
+              onDeny={handleFilePermissionDeny}
+              onArrivedWithoutFocus={setArrivedQuestion}
+            />
+          )}
+          {visibleApproval?.kind === 'workspace' && workspaceRequest && (
+            <FolderApproval
+              key={workspaceRequest.id}
+              path={workspaceRequest.suggestedPath}
+              onAuthorize={handleWorkspaceAuthorize}
+              onChooseFolder={handleWorkspaceSelect}
+              onDeny={handleWorkspaceDeny}
+              onArrivedWithoutFocus={setArrivedQuestion}
+            />
+          )}
           {/* Optimistic "resuming" flash — only in the gap before the loop sets
               a real status, so it never stacks with AgentStatusStrip. */}
           {resuming && agentStatus === 'idle' && (
@@ -1900,16 +2514,65 @@ export default function ChatView({
           {/* Live agent status — compaction / retry, so a slow provider isn't a
               silent dead wait above the composer. */}
           {activeConv.teamId && <TeamMemberBar conversationId={activeConv.id} />}
-          {activeConv.teamId && <TeamConfirmationsStrip conversationId={activeConv.id} />}
-          <AgentStatusStrip conversationId={activeConv.id} />
+          {activeConv.teamId && !activeConvIsCloud && <TeamConfirmationsStrip conversationId={activeConv.id} />}
+          <AgentStatusStrip conversationId={activeConv.id} retrying={!reconnecting && cloudState?.status === 'retrying'} compacting={cloudCompacting} />
           {/* Goal mode: objective, round usage and controls. Keyed by conversation: an inline
               edit or a clearing question opened in one conversation belongs to that one only. */}
-          {activeConv.goal && <GoalBar key={activeConv.id} conversationId={activeConv.id} />}
+          {(activeCloudGoalConversation ? activeCloudGoal : activeConv.goal) && <GoalBar key={`goal-${activeConv.id}`} conversationId={activeConv.id} />}
           {/* Staged mid-task messages — cancellable pills at the composer's
               top-right edge; they enter the transcript when the loop drains them */}
-          <QueuedMessagesStrip conversationId={activeConv.id} />
+          <HandedMessages messages={(mirror ?? cloudState)?.handedInputs} />
+          {!mirror && <QueuedMessagesStrip conversationId={activeConv.id} locked={sendingToCloud || Boolean(deletion)} localReadOnly={activeConvIsCloud || activeConv.readOnly}
+            cloudOrigin={cloudOrigin}
+            remote={waiting}
+            copy={waiting && cloudCopy}
+            failed={waitingFailure}
+            failureReason={waitingFailure && cloudState?.reason ? runFailureText(cloudState.reason) : undefined}
+            offline={!!cloudId && !queueReady}
+            asked={askedOn(asked, messageLine)}
+            onChangeCloud={cloudId ? async (row, action) => {
+              // The decision names what the row said of the message, so the queue may have changed since.
+              if (!queueReady || cloudConnection.getSnapshot() !== snapshot || !messageLine) return false;
+              if (action === 'defer') {
+                await cloudConnection.on(messageLine).call('tasks.queue', { conversationId: cloudId,
+                  clientRequestId: crypto.randomUUID(), change: { action, inputId: row.id } });
+              } else if (action === 'return') {
+                return savesMessage(() => decideInput(cloudId, messageLine, row, action, activeConv.id), t.cloud.messageNotReturned);
+              } else {
+                await decideInput(cloudId, messageLine, row, action, activeConv.id);
+              }
+              return true;
+            } : undefined}
+            onRetryNow={cloudId ? async wait => {
+              if (currentQueue() && messageLine) await retryNow(cloudId, messageLine, wait);
+            } : undefined}
+            onResumeCloud={cloudId ? async rows => {
+              const held = cloudState?.queuedInputs?.filter(item => item.paused) ?? [];
+              if (!currentQueue() || !messageLine || held.length !== rows.length || held.some(({ id }, index) => id !== rows[index].id)) return;
+              await continueCloud(cloudId, messageLine, held.filter(item => item.mayHaveRun).map(item => item.id));
+            } : undefined}
+          />}
           {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && <ConversationAppNotice binding={activeConv.appBinding} />}
-          <ChatInput variant="chat" onSend={handleSend} />
+          <HandoffWaitingBar conversationId={activeConv.id} />
+          {!deletion && <TakeBackBar conversationId={activeConv.id} />}
+          <DeletingBar conversationId={activeConv.id} />
+          {(activeConvIsCloud || activeConvNeedsFolder) && (
+            <CloudTaskStatus
+              key={activeConv.id}
+              composerAnswerRef={composerAnswerRef}
+              conversationId={activeConv.id}
+              onArrivedWithoutFocus={setArrivedQuestion}
+            />
+          )}
+          {/* Server transcripts take follow-ups at the conversation's current location. */}
+          {(sendingToCloud || (activeConv.readOnly && !activeConv.importedFrom && !activeConvIsCloud && !mirror))
+            ? !deletion && activePlace?.move !== 'takeBack'
+              && <p role="status" className="text-ui text-label-secondary">{t.cloudRun.localDispatchUnavailable}</p>
+            : !deletion && <ChatInput
+                variant="chat"
+                onSend={handleSend}
+                disabledReason={mirrorDisabledReason}
+              />}
           <div className="mt-2 flex items-center justify-center gap-3 overflow-hidden whitespace-nowrap">
             <UsageChip conversationId={activeConv.id} />
             <p className="truncate text-caption text-label-tertiary">

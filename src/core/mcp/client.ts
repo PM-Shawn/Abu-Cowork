@@ -7,7 +7,9 @@ import { assertPluginMcpEnabled, assertPluginMcpEpoch, isPluginMcpAllowed, plugi
 // Stdio transport uses Tauri Rust backend for child process management.
 // HTTP transports (StreamableHTTP, SSE) use the MCP SDK directly.
 
-import type { ToolDefinition, ToolExecutionContext, ToolParameter, ToolResult, ToolResultContent } from '../../types';
+import type { ToolDefinition, ToolExecutionContext, ToolExecutionMetadata, ToolResult } from '../../types';
+import type { ListToolsResult } from '@modelcontextprotocol/sdk/types.js';
+import { coerceNumericArgs, describeMcpTool, toToolResult } from './toolDefinition';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { resolvePluginConfiguration } from '@/core/plugin/configuration';
@@ -22,7 +24,6 @@ import {
   isAppOnlyTool,
   isAppResourceUri,
   isMcpAppMimeType,
-  parseToolUiMetadata,
   utf8ByteLength,
   APP_RESOURCE_URI_PREFIX,
   MAX_APP_RESOURCE_BYTES,
@@ -413,69 +414,6 @@ export interface MCPLogEntry {
   message: string;
 }
 
-// ============================================================
-// Schema helpers — shared by connectServer + refreshServerTools
-// ============================================================
-
-/** Extract the primary type string from a JSON Schema property (handles type arrays) */
-function getPropType(prop: Record<string, unknown>): string {
-  const t = prop.type;
-  if (typeof t === 'string') return t;
-  if (Array.isArray(t)) {
-    // e.g. ["number", "null"] — pick first non-null entry
-    const nonNull = (t as string[]).find((x) => x !== 'null');
-    return nonNull ?? 'string';
-  }
-  return 'string';
-}
-
-/** Build ToolParameter map from an MCP inputSchema */
-function buildToolProperties(
-  inputSchema: { properties?: Record<string, Record<string, unknown>>; required?: string[] },
-): Record<string, ToolParameter> {
-  const properties: Record<string, ToolParameter> = {};
-  if (inputSchema.properties) {
-    for (const [key, prop] of Object.entries(inputSchema.properties)) {
-      properties[key] = {
-        ...prop,
-        type: getPropType(prop),
-        description: (prop.description as string) ?? '',
-      } as ToolParameter;
-    }
-  }
-  return properties;
-}
-
-/**
- * Coerce string values → number where the tool schema declares a numeric type.
- * LLMs occasionally pass large integer IDs (e.g. Chrome tabId) as quoted strings.
- * Returns the original object unchanged if no coercion was needed.
- */
-function coerceNumericArgs(
-  tool: ToolDefinition,
-  args: Record<string, unknown>,
-): Record<string, unknown> {
-  const props = tool.inputSchema?.properties;
-  if (!props) return args;
-
-  let changed = false;
-  const result: Record<string, unknown> = { ...args };
-
-  for (const [key, param] of Object.entries(props)) {
-    const type = (param as ToolParameter).type;
-    const isNumeric = type === 'number' || type === 'integer';
-    if (isNumeric && typeof result[key] === 'string') {
-      const coerced = Number(result[key]);
-      if (!isNaN(coerced)) {
-        result[key] = coerced;
-        changed = true;
-      }
-    }
-  }
-
-  return changed ? result : args;
-}
-
 // ---------------------------------------------------------------------------
 // Raw `CallToolResult` stash for MCP App interfaces
 // ---------------------------------------------------------------------------
@@ -560,6 +498,14 @@ export function resetRawAppResults(): void {
 
 export class MCPClientManager {
   private servers: Map<string, ConnectedServer> = new Map();
+
+  private toToolDefinition(serverName: string, tool: ListToolsResult['tools'][number]): ToolDefinition {
+    return {
+      ...describeMcpTool(serverName, tool),
+      execute: async (input, context) => this.callTool(serverName, tool.name, input, toCallToolOpts(context)),
+    };
+  }
+
   private isServerBlocked(name: string): boolean {
     return isEnterpriseServerBlocked(name) || this.servers.get(name)?.config.isAvailable?.() === false;
   }
@@ -690,34 +636,13 @@ export class MCPClientManager {
       const appTools = new Map<string, ToolDefinition>();
 
       for (const tool of toolsResponse.tools) {
-        const inputSchema = tool.inputSchema as {
-          type: 'object';
-          properties?: Record<string, Record<string, unknown>>;
-          required?: string[];
-        };
-
-        const properties = buildToolProperties(inputSchema);
-        const ui = parseToolUiMetadata(tool._meta);
-
-        const toolDef: ToolDefinition = {
-          name: `${config.name}__${tool.name}`,
-          description: tool.description ?? '',
-          inputSchema: {
-            type: 'object',
-            properties,
-            required: inputSchema.required,
-          },
-          execute: async (input, context) => {
-            return this.callTool(config.name, tool.name, input, toCallToolOpts(context));
-          },
-          ...(ui ? { ui } : {}),
-        };
+        const toolDef = this.toToolDefinition(config.name, tool);
 
         // App-only tools stay out of the model's tool table (spec §4.1).
         // `execute` above deliberately takes the model path, so calling an
         // app-only definition that way rejects; the app bridge must call
         // `callTool(server, tool, args, { viaAppBridge: true })` instead.
-        if (isAppOnlyTool(ui)) {
+        if (isAppOnlyTool(toolDef.ui)) {
           appTools.set(tool.name, toolDef);
         } else {
           tools.set(tool.name, toolDef);
@@ -1188,41 +1113,19 @@ export class MCPClientManager {
     if (!server) return -1;
 
     try {
-      const client = server.client as { listTools: () => Promise<{ tools: Array<{ name: string; description?: string; inputSchema: Record<string, unknown>; _meta?: Record<string, unknown> }> }> };
+      const client = server.client as { listTools: () => Promise<ListToolsResult> };
       const toolsResponse = await client.listTools();
       const tools = new Map<string, ToolDefinition>();
       const appTools = new Map<string, ToolDefinition>();
 
       for (const tool of toolsResponse.tools) {
-        const inputSchema = tool.inputSchema as {
-          type: 'object';
-          properties?: Record<string, Record<string, unknown>>;
-          required?: string[];
-        };
-
-        const properties = buildToolProperties(inputSchema);
-        const ui = parseToolUiMetadata(tool._meta);
-
-        const config = server.config;
-        const toolDef: ToolDefinition = {
-          name: `${config.name}__${tool.name}`,
-          description: tool.description ?? '',
-          inputSchema: {
-            type: 'object',
-            properties,
-            required: inputSchema.required,
-          },
-          execute: async (input, context) => {
-            return this.callTool(config.name, tool.name, input, toCallToolOpts(context));
-          },
-          ...(ui ? { ui } : {}),
-        };
+        const toolDef = this.toToolDefinition(server.config.name, tool);
 
         // App-only tools stay out of the model's tool table (spec §4.1).
         // `execute` above deliberately takes the model path, so calling an
         // app-only definition that way rejects; the app bridge must call
         // `callTool(server, tool, args, { viaAppBridge: true })` instead.
-        if (isAppOnlyTool(ui)) {
+        if (isAppOnlyTool(toolDef.ui)) {
           appTools.set(tool.name, toolDef);
         } else {
           tools.set(tool.name, toolDef);
@@ -1325,6 +1228,8 @@ export class MCPClientManager {
         ino?: number | string;
         dev?: number | string;
       }>;
+      /** Receives the server's verdict on the result (`resultIsError`), which the text alone does not carry. */
+      reportMetadata?: (metadata: ToolExecutionMetadata) => void;
     }
   ): Promise<ToolResult> {
     assertPluginMcpEnabled(serverName);
@@ -1462,38 +1367,8 @@ export class MCPClientManager {
         stashRawAppResult(serverName, toolName, args, result as RawCallToolResult);
       }
 
-      if (result.content && Array.isArray(result.content)) {
-        const hasImages = result.content.some((c) => c.type === 'image' && c.data);
-        if (hasImages) {
-          // Return rich content blocks so images are preserved for LLM and UI
-          const blocks: ToolResultContent[] = result.content.map((c) => {
-            if (c.type === 'image' && c.data) {
-              return {
-                type: 'image' as const,
-                source: {
-                  type: 'base64' as const,
-                  media_type: c.mimeType ?? 'image/png',
-                  data: c.data,
-                },
-              };
-            }
-            if (c.type === 'text') {
-              return { type: 'text' as const, text: c.text ?? '' };
-            }
-            return { type: 'text' as const, text: JSON.stringify(c) };
-          });
-          return blocks;
-        }
-        // Text-only results — return as plain string
-        return result.content
-          .map((c) => {
-            if (c.type === 'text') return c.text;
-            return JSON.stringify(c);
-          })
-          .join('\n');
-      }
-
-      return JSON.stringify(result);
+      opts?.reportMetadata?.({ resultIsError: (result as RawCallToolResult).isError === true });
+      return toToolResult(result);
     } catch (err) {
       clearTimeout(timerId!);
       // The conversation run was stopped: the SDK already cancelled the

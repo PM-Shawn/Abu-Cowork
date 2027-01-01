@@ -3,8 +3,9 @@
  * cancellable staging area until the current task finishes; system wake-ups
  * may be consumed inside the current loop.
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, onTestFinished, vi } from 'vitest';
 import type { ImageEditRequest } from '@/types/media';
+import { setQueueOriginReader } from './queuedInputOrigin';
 import {
   enqueueUserInput,
   enqueueUserInputWithId,
@@ -30,6 +31,8 @@ import {
   beginSteeringRun,
   endSteeringRun,
   requeueUserInput,
+  setQueueReadOnly,
+  updateQueuedInput,
 } from './userInputQueue';
 
 const CONV = 'conv-queue-test';
@@ -106,6 +109,24 @@ describe('userInputQueue staging', () => {
     expect(dequeueNextUserInput(CONV)?.id).toBe('user-2');
     expect(dequeueNextUserInput(CONV)).toBeUndefined();
     expect(getQueuedInputs(CONV).map((item) => item.id)).toEqual(['system-1']);
+  });
+
+  it('holds the queue behind a message whose files are not here yet, until it is updated in its place', () => {
+    const cloudOrigin = { serverId: 's', deviceId: 'd', dataEpoch: 'e', conversationId: CONV };
+    setQueueOriginReader(() => cloudOrigin);
+    onTestFinished(() => setQueueOriginReader(() => undefined));
+    restoreDequeuedUserInput(CONV, { id: 'M', text: 'Read it', timestamp: 1, cloudOrigin, missingFiles: true }, true);
+    resumeUserInputQueue(CONV);
+    enqueueUserInput(CONV, 'typed here');
+    expect(dequeueNextUserInput(CONV)).toBeUndefined();
+    const complete = { id: 'M', text: 'Read it', timestamp: 1, cloudOrigin };
+    updateQueuedInput(CONV, { ...complete, cloudOrigin: { ...cloudOrigin, dataEpoch: 'other' } });
+    updateQueuedInput(CONV, { ...complete, id: 'gone' });
+    expect(getQueuedInputs(CONV)).toMatchObject([{ id: 'M', missingFiles: true }, { text: 'typed here' }]);
+    updateQueuedInput(CONV, complete);
+    expect(isUserInputQueuePaused(CONV)).toBe(false);
+    expect(dequeueNextUserInput(CONV)).toEqual(complete);
+    expect(dequeueNextUserInput(CONV)).toMatchObject({ text: 'typed here' });
   });
 
   it('blocks FIFO handoff while paused and resumes without losing order', () => {
@@ -379,6 +400,13 @@ describe('userInputQueue staging', () => {
       enqueueUserInput(CONV, 'b');
       expect((await takeSteeringInputs(CONV, RUN)).map((item) => item.text)).toEqual(['a', 'b']);
       expect(getQueuedInputs(CONV)).toHaveLength(0);
+    });
+
+    it('clears the pause when steering takes the last user input', () => {
+      enqueueUserInput(CONV, 'take me');
+      pauseUserInputQueue(CONV);
+      expect(takeSteeringInputsNow(CONV, RUN)).toHaveLength(1);
+      expect(isUserInputQueuePaused(CONV)).toBe(false);
     });
 
     it('the after-run pause does not hold back what was typed into the run', () => {
@@ -659,5 +687,42 @@ describe('userInputQueue steering — tester cases', () => {
     expect(next.delivery).toBeUndefined();
     beginSteeringRun(CONV, 'run-d');
     expect(takeSteeringInputsNow(CONV, 'run-d')).toEqual([]);
+  });
+
+  it('a message on its way to the cloud joins no step here and starts no turn here', () => {
+    const item = enqueueUserInput(CONV, '只要华东区')!;
+    setQueueReadOnly(CONV, 'moving');
+    try {
+      expect(takeSteeringInputsNow(CONV, 'run-1')).toEqual([]);
+      expect(() => sendQueuedInputAfterRun(CONV, item.id)).toThrow('moving');
+      expect(() => enqueueUserInput(CONV, 'later')).toThrow('moving');
+      endSteeringRun(CONV, 'run-1');
+      expect(dequeueNextUserInput(CONV)).toBeUndefined();
+      expect(getQueuedInputs(CONV).map(entry => entry.id)).toEqual([item.id]);
+    } finally {
+      setQueueReadOnly(CONV);
+    }
+  });
+
+  it('a message a step has taken is no longer among those that travel to the cloud', () => {
+    enqueueUserInput(CONV, 'taken');
+    expect(takeSteeringInputsNow(CONV, 'run-1')).toHaveLength(1);
+    const waiting = enqueueUserInput(CONV, 'waiting')!;
+    setQueueReadOnly(CONV, 'moving');
+    try {
+      expect(getQueuedInputs(CONV).map(entry => entry.id)).toEqual([waiting.id]);
+    } finally {
+      setQueueReadOnly(CONV);
+    }
+  });
+
+  it('a message a cloud stop hands back waits for the user and joins no later run by itself', () => {
+    restoreDequeuedUserInput(CONV, { id: 'cloud-1', text: '按月排序', timestamp: 1 });
+
+    expect(takeSteeringInputsNow(CONV, 'run-1')).toEqual([]);
+    expect(dequeueNextUserInput(CONV)).toBeUndefined();
+    resumeUserInputQueue(CONV);
+    expect(dequeueNextUserInput(CONV)?.id).toBe('cloud-1');
+    expect(getQueuedInputs(CONV)).toEqual([]);
   });
 });

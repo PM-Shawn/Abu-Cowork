@@ -44,9 +44,6 @@ export interface LayerEntry {
   // registry does not count it as gone while this holds, however long its fade runs.
   isPainted: () => boolean;
   confirmDiscard: (onDiscard: () => void, onKeep?: () => void) => () => void;
-  // Among approvals that wait their turn, an urgent one goes to the front of the line. It
-  // never takes the place of the approval on the page.
-  urgent: boolean;
   // Another layer has taken the page from this one as it left: when its fade ends, focus stays
   // where that layer put it.
   focusTaken: () => void;
@@ -164,7 +161,6 @@ export function useLayer(
   open: boolean,
   setOpen: (open: boolean) => void,
   guard?: DialogGuard,
-  urgent = false,
 ): LayerHandle {
   const registry = useLayerRegistry();
   const ancestors = useContext(LayerScopeContext);
@@ -193,7 +189,6 @@ export function useLayer(
       id,
       kind,
       ancestors,
-      urgent,
       returnFocus,
       close: () => {
         closedByRegistry.current = true;
@@ -234,7 +229,7 @@ export function useLayer(
       setAside(false);
       setAdmitted(false);
     };
-  }, [open, kind, id, ancestors, registry, urgent]);
+  }, [open, kind, id, ancestors, registry]);
   const onCloseAutoFocus = useCallback((event: Event) => {
     if (closedByRegistry.current) event.preventDefault();
     closedByRegistry.current = false;

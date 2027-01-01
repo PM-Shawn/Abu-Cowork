@@ -116,6 +116,13 @@ describe('collectPresentedFiles', () => {
       expect(collectPresentedFiles(calls)).toEqual([{ path: '/p/a.png' }]);
     });
 
+    it('lists the picture an edit_image saved', () => {
+      const calls: ToolCall[] = [{
+        id: 'tc1', name: 'edit_image', input: { request_id: 'edit-1' }, result: 'Image saved to: /workspace/abu-image-1.png',
+      }];
+      expect(collectPresentedFiles(calls)).toEqual([{ path: '/workspace/abu-image-1.png' }]);
+    });
+
     it('lists the output of a successful process_image', () => {
       const calls: ToolCall[] = [{
         id: 'tc1', name: 'process_image', input: { action: 'resize', output_path: '/p/ignored.png' },

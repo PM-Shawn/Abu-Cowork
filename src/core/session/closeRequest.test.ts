@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { answerCloseRequest } from './closeRequest';
+import { answerCloseRequest, hasRunningLocalConversation } from './closeRequest';
 
 describe('closeRequest', () => {
+  it('warns on window close only for running writable conversations', () => {
+    const cloud = { id: 'cloud', status: 'running' as const, readOnly: true };
+    expect(hasRunningLocalConversation({ cloud, local: { id: 'local', status: 'idle' } })).toBe(false);
+    expect(hasRunningLocalConversation({ cloud, local: { id: 'local', status: 'running' } })).toBe(true);
+  });
+
   describe('answerCloseRequest', () => {
     it('asks with the background command count the main process sent', () => {
       expect(answerCloseRequest({ backgroundCommandCount: 3 }, 'ask')).toEqual({ kind: 'ask', backgroundCommandCount: 3 });

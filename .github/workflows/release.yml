@@ -68,8 +68,109 @@ jobs:
       target_platform: ${{ github.event_name == 'workflow_dispatch' && inputs.target_platform || 'all' }}
     secrets: inherit
 
+  # The server for people's own machines: its programs, task images and install commands.
+  server-packages:
+    needs: preflight
+    if: ${{ github.repository == 'PM-Shawn/Abu-Cowork' && github.event_name == 'push' }}
+    uses: ./.github/workflows/cloud-environment.yml
+    with:
+      download-base: https://abu-agent.oss-cn-beijing.aliyuncs.com/server
+    secrets:
+      ABU_RELEASE_SIGNING_KEY: ${{ secrets.ABU_RELEASE_SIGNING_KEY }}
+
+  # The app shows the install commands of its version, so the server is there before the app is.
+  publish-server:
+    needs: [electron-transition, server-packages]
+    if: ${{ github.repository == 'PM-Shawn/Abu-Cowork' && github.event_name == 'push' && !contains(github.ref_name, '-') }}
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Make room for the images of both processors
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+
+      - name: Install dependencies
+        run: npm ci
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: abu-server-release
+          path: server-release
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: abu-server-images
+          path: server-images
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: abu-environments-linux-*
+          merge-multiple: true
+          path: server-images
+
+      # The signed manifest names every image by its digest, so the images go first and keep it.
+      - name: Publish the container images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          for kind in task connector server; do
+            for cpu in x64 arm64; do
+              image="$(jq -er --arg cpu "$cpu" --arg kind "$kind" '.containers[$cpu][$kind]' server-release/latest.json)"
+              skopeo copy --retry-times 5 --preserve-digests \
+                "oci-archive:server-images/$kind-$cpu.oci.tar" "docker://${image%@*}:$version-$cpu"
+              test "$(skopeo inspect --format '{{.Digest}}' "docker://${image%@*}:$version-$cpu")" = "${image#*@}"
+            done
+            docker buildx imagetools create -t "${image%@*}:$version" "${image%@*}:$version-x64" "${image%@*}:$version-arm64"
+          done
+
+      - name: Install and configure ossutil
+        run: |
+          OSSUTIL_VERSION="1.7.19"
+          OSSUTIL_ARCHIVE="$RUNNER_TEMP/ossutil-v${OSSUTIL_VERSION}-linux-amd64.zip"
+          OSSUTIL_EXTRACT="$RUNNER_TEMP/ossutil-v${OSSUTIL_VERSION}"
+          OSSUTIL_BIN_DIR="$RUNNER_TEMP/ossutil-bin"
+          curl -fsSLo "$OSSUTIL_ARCHIVE" \
+            "https://gosspublic.alicdn.com/ossutil/${OSSUTIL_VERSION}/ossutil-v${OSSUTIL_VERSION}-linux-amd64.zip"
+          echo "dcc512e4a893e16bbee63bc769339d8e56b21744fd83c8212a9d8baf28767343  $OSSUTIL_ARCHIVE" \
+            | sha256sum -c -
+          mkdir -p "$OSSUTIL_EXTRACT" "$OSSUTIL_BIN_DIR"
+          unzip -q "$OSSUTIL_ARCHIVE" -d "$OSSUTIL_EXTRACT"
+          OSSUTIL_BIN="$(find "$OSSUTIL_EXTRACT" -type f -name ossutil -print -quit)"
+          test -n "$OSSUTIL_BIN"
+          install -m 0755 "$OSSUTIL_BIN" "$OSSUTIL_BIN_DIR/ossutil"
+          echo "$OSSUTIL_BIN_DIR" >> "$GITHUB_PATH"
+          "$OSSUTIL_BIN_DIR/ossutil" config \
+            -e "${{ secrets.OSS_REGION }}.aliyuncs.com" \
+            -i "${{ secrets.ALIYUN_ACCESS_KEY_ID }}" \
+            -k "${{ secrets.ALIYUN_ACCESS_KEY_SECRET }}"
+
+      - name: Publish the server release
+        run: |
+          node scripts/publish-server-release.mjs --release server-release \
+            --target "oss://${{ secrets.OSS_BUCKET }}/server" \
+            --base https://abu-agent.oss-cn-beijing.aliyuncs.com/server
+
+      - name: Remove credential material
+        if: ${{ always() }}
+        run: |
+          rm -f "$HOME/.ossutilconfig"
+          skopeo logout --all
+          docker logout ghcr.io
+
   publish:
-    needs: [preflight, electron-transition]
+    needs: [preflight, electron-transition, publish-server]
     # RC tags exercise the complete native build but never alter production.
     if: ${{ github.repository == 'PM-Shawn/Abu-Cowork' && github.event_name == 'push' && !contains(github.ref_name, '-') }}
     permissions:

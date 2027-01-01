@@ -10,9 +10,13 @@
  *
  * The work runs in the conversation's settle queue, so it never crosses the
  * end of a turn, and it is refused while a turn of the conversation runs.
+ * A cloud task's write-back keeps its copies in the main process, which checks
+ * and writes its files (`@/core/cloud/turnCopies`); the authorization of each
+ * write stays here.
  */
 import { exists, mkdir, readFile, writeFile } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
+import { assessTurnCopies, chooseTurnCopyFolder, restoreTurnCopy } from '@/core/cloud/turnCopies';
 import { exists as fileExists } from '@/core/tools/fsBridge';
 import { writeFileAtomic } from '@/utils/atomicFs';
 import { getParentDir } from '@/utils/pathUtils';
@@ -30,6 +34,7 @@ import {
   turnCopyPath,
   type FileSide,
 } from './turnChanges';
+import { compareDisplay, type TurnUndoSkipReason as JudgedSkipReason } from './turnRules';
 import { sha256Hex, type TurnUndoEntry, type TurnUndoRecord } from './turnUndoRecord';
 
 export type TurnUndoDirection = 'undo' | 'reapply';
@@ -43,12 +48,17 @@ export type TurnUndoDirection = 'undo' | 'reapply';
  */
 export type TurnUndoAction = 'write-before' | 'write-after' | 'trash' | 'put-back';
 
-export type TurnUndoSkipReason = 'by-command' | 'changed-since' | 'too-large' | 'folder-gone' | 'not-authorized';
+/**
+ * Why a file is left as it is. 'not-on-server': the server, which restores its own copy with this one, does not have what the
+ * file held. 'written-together': a write-back brought the changes of several cloud turns at once, and some of these turns stay.
+ */
+export type TurnUndoSkipReason = JudgedSkipReason | 'not-on-server' | 'written-together';
 
 export interface PlannedFile {
   path: string;
   display: string;
-  action: TurnUndoAction;
+  /** `delete`: a file in the cloud, where there is no trash. */
+  action: TurnUndoAction | 'delete';
 }
 
 export interface SkippedFile {
@@ -77,7 +87,9 @@ export interface TurnUndoResult {
 
 export interface TurnUndoOptions {
   /** Whether `path` may be written now. It only checks. A file it refuses is left as it is. */
-  authorize: (path: string) => Promise<boolean>;
+  authorize: (path: string, relocated?: boolean) => Promise<boolean>;
+  /** Whether this explicit request may open the system picker for a moved write-back directory. */
+  chooseMovedFolder?: boolean;
   /** Whether the conversation is still there. Nothing is read or written for one that is gone. */
   isConversationPresent?: () => boolean;
 }
@@ -104,10 +116,12 @@ interface Step {
   fromHash: string | undefined;
   /** The path already holds the content this direction gives it. */
   inPlace: boolean;
+  /** Physical destination for a write-back copy; the entry keeps its original backup key. */
+  destination?: { path: string; relocated: boolean };
 }
 
 /** 'changed': the file no longer holds what this direction starts from, so it is left as it is. */
-type FileOutcome = 'done' | 'changed' | 'not-authorized';
+type FileOutcome = 'done' | 'changed' | 'folderGone' | 'not-authorized';
 
 interface Assessment {
   steps: Step[];
@@ -116,10 +130,6 @@ interface Assessment {
 
 const EMPTY_PLAN: TurnUndoPlan = { willRestore: [], wontRestore: [] };
 const EMPTY_RESULT: TurnUndoResult = { done: 0, notDone: [] };
-
-export function compareDisplay(a: { display: string }, b: { display: string }): number {
-  return a.display < b.display ? -1 : a.display > b.display ? 1 : 0;
-}
 
 /** Whether `current` is `kind`, and for a file, whether its content has the SHA-256 `contentHash`. */
 export async function holds(current: FileSide, kind: 'file' | 'absent', contentHash: string | undefined): Promise<boolean> {
@@ -146,6 +156,7 @@ function targetSide(direction: TurnUndoDirection): 'before' | 'after' {
  * whose copy is not on disk, is skipped as changed since.
  */
 async function assess(
+  conversationId: string,
   dir: string,
   record: TurnUndoRecord,
   displays: ReadonlyMap<string, string>,
@@ -155,7 +166,24 @@ async function assess(
   const skipped: SkippedFile[] = [];
   const side = targetSide(direction);
   const entries = direction === 'undo' ? record.entries : record.entries.filter((entry) => entry.last === 'done');
+  const copies = record.copies === 'writeBack' && entries.length > 0
+    ? await assessTurnCopies(conversationId, record.loopId, direction, entries.map((entry) => entry.path))
+    : null;
   for (const entry of entries) {
+    if (copies) {
+      const display = displays.get(entry.path) ?? entry.path;
+      const [from, fromHash, to] = direction === 'undo'
+        ? [entry.after, entry.afterSha256, entry.before] as const
+        : [entry.before, entry.beforeSha256, entry.after] as const;
+      const assessment = copies[entry.path];
+      if (assessment?.status === 'folderGone') skipped.push({ path: entry.path, display, reason: 'folder-gone' });
+      else if (assessment?.status === 'changed') skipped.push({ path: entry.path, display, reason: 'changed-since' });
+      else if (assessment?.status === 'inPlace' || assessment?.status === 'ready') {
+        const destination = { path: assessment.path, relocated: assessment.relocated };
+        steps.push({ entry, display, action: actionOf(direction, from, to), from, fromHash, destination, inPlace: assessment.status === 'inPlace' });
+      } else throw new Error('The write-back copies did not assess a file of the turn');
+      continue;
+    }
     const display = displays.get(entry.path) ?? entry.path;
     const [from, fromHash, to, toHash] = direction === 'undo'
       ? [entry.after, entry.afterSha256, entry.before, entry.beforeSha256] as const
@@ -212,13 +240,20 @@ export async function planTurnUndo(
     if (!record) return EMPTY_PLAN;
     assertState(record, direction);
     const files = (await readTurnChanges(conversationId, loopId))?.files ?? [];
-    const { steps, skipped } = await assess(dir, record, new Map(files.map((file) => [file.path, file.display])), direction);
+    const displays = new Map(files.map((file) => [file.path, file.display]));
+    let assessment = await assess(conversationId, dir, record, displays, direction);
+    if (options.chooseMovedFolder && record.copies === 'writeBack' && assessment.skipped.some((file) => file.reason === 'folder-gone')
+      && await chooseTurnCopyFolder(conversationId, loopId)) {
+      if (!isPresent()) return EMPTY_PLAN;
+      assessment = await assess(conversationId, dir, record, displays, direction);
+    }
+    const { steps, skipped } = assessment;
     const willRestore: PlannedFile[] = [];
     const wontRestore = [...skipped];
     for (const step of steps) {
-      const file = { path: step.entry.path, display: step.display };
+      const file = { path: step.destination?.path ?? step.entry.path, display: step.display };
       // A file that already holds its content is not written, so its write needs no authorization.
-      if (step.inPlace || (await options.authorize(step.entry.path))) willRestore.push({ ...file, action: step.action });
+      if (step.inPlace || (await authorizeStep(step, options.authorize))) willRestore.push({ ...file, action: step.action });
       else wontRestore.push({ ...file, reason: 'not-authorized' });
     }
     if (direction === 'undo') {
@@ -243,16 +278,23 @@ export async function planTurnUndo(
  * that was absent is written only as a new file, a file that was there only
  * while it still exists.
  */
+function authorizeStep(step: Step, authorize: TurnUndoOptions['authorize']): Promise<boolean> {
+  return step.destination?.relocated ? authorize(step.destination.path, true) : authorize(step.entry.path);
+}
+
 async function restoreFile(
+  conversationId: string,
   dir: string,
-  loopId: string,
+  record: TurnUndoRecord,
   direction: TurnUndoDirection,
   step: Step,
   authorize: TurnUndoOptions['authorize'],
 ): Promise<FileOutcome> {
   if (step.inPlace) return 'done';
   const { entry } = step;
-  if (!(await authorize(entry.path))) return 'not-authorized';
+  const { loopId } = record;
+  if (!(await authorizeStep(step, authorize))) return 'not-authorized';
+  if (step.destination) return restoreTurnCopy(conversationId, loopId, direction, entry.path, step.destination.path);
   const current = await readCurrentSide(entry.path);
   if (!(await holds(current, step.from, step.fromHash))) return 'changed';
   if (direction === 'undo' && current.state === 'file') {
@@ -305,20 +347,20 @@ async function runTurnUndo(
     if (!record) throw new TurnUndoRefusedError('nothing-to-restore');
     assertState(record, direction);
     const files = (await readTurnChanges(conversationId, loopId))?.files ?? [];
-    const { steps, skipped } = await assess(dir, record, new Map(files.map((file) => [file.path, file.display])), direction);
+    const { steps, skipped } = await assess(conversationId, dir, record, new Map(files.map((file) => [file.path, file.display])), direction);
 
     const last = new Map<string, TurnUndoEntry['last']>(skipped.map((file) => [file.path, 'skipped']));
     const notDone: TurnUndoFailure[] = [];
     let done = 0;
     for (const step of steps) {
       // One file at a time; a file that fails leaves the others to run.
-      const [outcome] = await Promise.allSettled([restoreFile(dir, loopId, direction, step, options.authorize)]);
+      const [outcome] = await Promise.allSettled([restoreFile(conversationId, dir, record, direction, step, options.authorize)]);
       if (outcome.status === 'fulfilled' && outcome.value === 'done') {
         done += 1;
         last.set(step.entry.path, 'done');
         continue;
       }
-      if (outcome.status === 'fulfilled' && outcome.value === 'changed') {
+      if (outcome.status === 'fulfilled' && (outcome.value === 'changed' || outcome.value === 'folderGone')) {
         last.set(step.entry.path, 'skipped');
         continue;
       }

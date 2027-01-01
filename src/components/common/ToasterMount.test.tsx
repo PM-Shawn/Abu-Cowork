@@ -70,6 +70,26 @@ describe('ToasterMount', () => {
     expect(useToastStore.getState().toasts).toHaveLength(4);
   });
 
+  it('tells a notification it is on screen once it is drawn, and not one that waits off screen', () => {
+    render(<ToasterMount />, { wrapper: DesignSystemProvider });
+    const drawn: string[] = [];
+    // Four arrive together: the list draws the newest three.
+    act(() => {
+      for (const n of [1, 2, 3, 4]) useToastStore.getState().addToast({ type: 'info', title: `Notice ${n}`, duration: 0, onShown: () => drawn.push(`Notice ${n}`) });
+    });
+    expect(drawn.sort()).toEqual(['Notice 2', 'Notice 3', 'Notice 4']);
+    // The first one comes on screen when another is closed, and is told then.
+    act(() => useToastStore.getState().removeToast(useToastStore.getState().toasts.at(-1)!.id));
+    expect(shownTitles()).toEqual(['Notice 3', 'Notice 2', 'Notice 1']);
+    expect(drawn).toEqual(['Notice 2', 'Notice 3', 'Notice 4', 'Notice 1']);
+    // One place while a question is asked: a notice that arrives then and is pushed out is not told.
+    act(() => setToastPlacesForDecision(true));
+    act(() => {
+      for (const n of [5, 6]) useToastStore.getState().addToast({ type: 'info', title: `Notice ${n}`, duration: 0, onShown: () => drawn.push(`Notice ${n}`) });
+    });
+    expect(drawn.slice(4)).toEqual(['Notice 6']);
+  });
+
   it('runs an action, then closes the notification', async () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     const onAuthorize = vi.fn();

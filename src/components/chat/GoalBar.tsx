@@ -7,10 +7,17 @@ import { Button, IconButton } from '@/components/ds/button';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
+import { InlineMessage } from '@/components/ds/inline-message';
 import { Spinner } from '@/components/ds/spinner';
 import { TextField } from '@/components/ds/text-field';
 import { getGoalActivation, subscribeGoalActivation, type GoalDisarmReason } from '@/core/goal/goalActivation';
 import { applyGoalCommand, type GoalCommand } from '@/core/goal/goalCommand';
+import { applyCloudGoalCommand, useCloudGoalConversation } from '@/core/cloud/cloudGoals';
+import { askedOn, listedLine, pauseCloudGoal, resumeCloudGoal } from '@/core/cloud/cloudFollowUp';
+import { cloudConnection } from '@/core/cloud/connection';
+import { lineOf } from '@/core/cloud/dataLine';
+import { cloudChangeBlocked } from '@/hooks/useCloudRun';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { GoalBlockedReason, GoalPhase, GoalState } from '@/core/goal/goalTypes';
 import type { TranslationDict } from '@/i18n/types';
 
@@ -97,13 +104,19 @@ function goalStatus(
 function GoalBar({ conversationId }: { conversationId: string }) {
   const { t } = useI18n();
   const confirm = useConfirm();
-  const goal = useChatStore((s) => s.conversations[conversationId]?.goal);
-  const running = useChatStore((s) => s.conversations[conversationId]?.status === 'running');
+  // In the cloud the server keeps and drives the goal; the bar shows the goal it last told.
+  const cloudId = useCloudGoalConversation(conversationId);
+  const cloudGoal = useCloudTaskStore((s) => (cloudId ? s.goals[cloudId] : undefined));
+  const cloudRunning = useCloudTaskStore((s) => (cloudId ? s.conversations[cloudId]?.status === 'running' : false));
+  const localGoal = useChatStore((s) => s.conversations[conversationId]?.goal);
+  const localRunning = useChatStore((s) => s.conversations[conversationId]?.status === 'running');
+  const goal = cloudId ? cloudGoal?.state : localGoal;
+  const running = cloudId ? cloudRunning : localRunning;
   const snapshot = useSyncExternalStore(
     subscribeGoalActivation,
     () => activationSnapshot(conversationId, goal?.id),
   );
-  const activation = readActivation(snapshot);
+  const activation: ActivationView = cloudId ? cloudGoal?.activation ?? { armed: false } : readActivation(snapshot);
   const ticking = goal?.phase === 'active' && activation.armed;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -113,6 +126,9 @@ function GoalBar({ conversationId }: { conversationId: string }) {
   }, [ticking]);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const savingEditRef = useRef(false);
   // False once this bar has unmounted. ChatView mounts one bar per conversation (keyed by its
   // id), so that happens when the conversation leaves the view or its goal goes away; a yes to
   // the clearing question that arrives afterwards clears nothing.
@@ -130,11 +146,32 @@ function GoalBar({ conversationId }: { conversationId: string }) {
     editButtonRef.current?.focus();
   }, [editing]);
 
+  // The server data the goal in view was read from: a question answered later acts on that data only.
+  const listedUnder = useCloudTaskStore((s) => s.listedUnder);
+  const connection = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
+  const listed = useCloudTaskStore((s) => (cloudId ? s.conversations[cloudId] : undefined));
+  const asking = useCloudTaskStore((s) => Boolean(cloudId && askedOn(s.asking[cloudId], lineOf(connection)).some(({ kind }) => kind === 'pause' || kind === 'continue')));
+  // The goal in view may be an old one until the current connection has read the conversation.
+  const blocked = cloudId ? cloudChangeBlocked(t, listed, connection) : undefined;
   const run = useCallback((command: Exclude<GoalCommand, { kind: 'create' }>) => {
+    if (cloudId) {
+      if (blocked) return false;
+      if (command.kind === 'pause' || command.kind === 'resume') {
+        const line = listedLine(cloudId);
+        const goalId = useCloudTaskStore.getState().goals[cloudId]?.state.id;
+        if (!line || !goalId) return false;
+        void (command.kind === 'pause' ? pauseCloudGoal(cloudId, line, goalId) : resumeCloudGoal(cloudId, line, goalId));
+        return true;
+      }
+      void applyCloudGoalCommand(cloudId, command, listedUnder).then((outcome) => {
+        if (!outcome.ok) useToastStore.getState().addToast({ type: 'error', title: outcome.message, ...(outcome.detail ? { message: outcome.detail } : {}) });
+      });
+      return true;
+    }
     const outcome = applyGoalCommand(conversationId, command);
     if (!outcome.ok) useToastStore.getState().addToast({ type: 'error', title: outcome.message });
     return outcome.ok;
-  }, [conversationId]);
+  }, [cloudId, conversationId, listedUnder, blocked]);
 
   const phase = goal?.phase;
   if (!goal || !phase || phase === 'complete') return null;
@@ -143,17 +180,39 @@ function GoalBar({ conversationId }: { conversationId: string }) {
   const status = goalStatus(phase, goal, activation, now, g);
   const canPause = phase === 'active' && activation.armed;
   const canResume = phase === 'paused' || phase === 'blocked' || (phase === 'active' && !activation.armed);
+  const showReason = canResume && status.detail !== undefined;
 
   const startEdit = () => {
     setDraft(goal.objective);
+    setEditError(null);
     setEditing(true);
   };
   const closeEdit = () => {
+    setEditError(null);
     returnFocusToEditRef.current = true;
     setEditing(false);
   };
-  const saveEdit = () => {
-    if (run({ kind: 'edit', objective: draft })) closeEdit();
+  const saveEdit = async () => {
+    if (!cloudId) {
+      if (run({ kind: 'edit', objective: draft })) closeEdit();
+      return;
+    }
+    if (savingEditRef.current || blocked) return;
+    savingEditRef.current = true;
+    setSavingEdit(true);
+    setEditError(null);
+    try {
+      const outcome = await applyCloudGoalCommand(cloudId, { kind: 'edit', objective: draft }, listedUnder);
+      if (!mountedRef.current) return;
+      if (outcome.ok) {
+        closeEdit();
+        return;
+      }
+      setEditError(format(g.editSaveFailed, { reason: outcome.message }));
+    } finally {
+      savingEditRef.current = false;
+      if (mountedRef.current) setSavingEdit(false);
+    }
   };
   const askClear = async () => {
     const askedGoalId = goal.id;
@@ -165,7 +224,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
     });
     if (!confirmed || !mountedRef.current) return;
     // The question named one goal. One that was set, or finished, while it was open stays.
-    const current = useChatStore.getState().conversations[conversationId]?.goal;
+    const current = cloudId ? useCloudTaskStore.getState().goals[cloudId]?.state : useChatStore.getState().conversations[conversationId]?.goal;
     if (!current || current.id !== askedGoalId || current.phase === 'complete') return;
     run({ kind: 'clear' });
   };
@@ -188,7 +247,10 @@ function GoalBar({ conversationId }: { conversationId: string }) {
             autoFocus
             aria-label={g.actionEdit}
             placeholder={g.editPlaceholder}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              if (editError) setEditError(null);
+            }}
             onKeyDown={(e) => {
               const save = e.key === 'Enter' && !e.nativeEvent.isComposing;
               const cancel = e.key === 'Escape';
@@ -196,7 +258,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
               // The focus moves to the edit button while this key is still down: without this,
               // the rest of the same Enter press would land on that button and open the edit again.
               e.preventDefault();
-              if (save) saveEdit();
+              if (save) void saveEdit();
               else closeEdit();
             }}
             // As tall as the bar's buttons, so the bar keeps its height when the edit opens.
@@ -218,24 +280,39 @@ function GoalBar({ conversationId }: { conversationId: string }) {
         {editing ? (
           <>
             <Button size="sm" variant="plain" onClick={closeEdit}>{g.actionCancel}</Button>
-            <Button size="sm" variant="secondary" onClick={saveEdit}>{g.actionSave}</Button>
+            <Button size="sm" variant="secondary" busy={savingEdit || !!blocked} title={blocked} onClick={() => void saveEdit()}>{g.actionSave}</Button>
           </>
         ) : (
-          <>
+          <span className="flex shrink-0 items-center gap-2" title={blocked}>
             {/* Pause and resume take turns in one button, so the focus stays on it after a press. */}
-            {(canPause || canResume) && (
+            {!showReason && (canPause || canResume) && (
               <IconButton
                 size="sm"
                 icon={canPause ? AppIcons.pause : AppIcons.continue}
                 label={canPause ? g.actionPause : g.actionResume}
+                busy={!!blocked || asking}
                 onClick={() => run({ kind: canPause ? 'pause' : 'resume' })}
               />
             )}
-            <IconButton ref={editButtonRef} size="sm" icon={AppIcons.rename} label={g.actionEdit} onClick={startEdit} />
-            <IconButton size="sm" icon={AppIcons.close} label={g.actionClear} onClick={() => void askClear()} />
-          </>
+            <IconButton ref={editButtonRef} size="sm" icon={AppIcons.rename} label={g.actionEdit} busy={!!blocked} onClick={startEdit} />
+            <IconButton size="sm" icon={AppIcons.close} label={g.actionClear} busy={!!blocked} onClick={() => void askClear()} />
+          </span>
         )}
       </div>
+      {!editing && showReason && (
+        <div className="mt-1 flex items-center justify-between gap-2 text-ui-sm text-warning">
+          <span className="min-w-0 break-words">{status.detail}</span>
+          <Button size="sm" variant="secondary" icon={AppIcons.continue} busy={!!blocked || asking} title={blocked} onClick={() => {
+            editButtonRef.current?.focus();
+            run({ kind: 'resume' });
+          }}>{g.actionResume}</Button>
+        </div>
+      )}
+      {editing && editError && (
+        <div className="mt-1.5">
+          <InlineMessage tone="danger">{editError}</InlineMessage>
+        </div>
+      )}
     </div>
   );
 }

@@ -4,6 +4,7 @@ import type { LLMAdapter } from '../llm/adapter';
 import type { SummaryRequest } from './contextCompressor';
 import { compactHistory, readFileThroughTool, RETAINED_TAIL_RATIO } from './compaction';
 import { buildContextFromBoundary } from './compactBoundary';
+import { normalizeMessages } from '@/core/llm/messageNormalizer';
 import { computeInputBudget, enforceContextBudget } from './contextManager';
 import { estimateMessageTokens, estimateTokens, estimateToolSchemaTokens } from './tokenEstimator';
 
@@ -37,6 +38,19 @@ beforeEach(() => {
 });
 
 describe('compactHistory', () => {
+  it('keeps each retained cloud result paired by id and still normalizes local provider ids', async () => {
+    const calls = ['a', 'b'].map(value => ({ id: 'abu_' + value.repeat(36), name: 'read_file', input: { path: value }, result: value }));
+    const cloud = msg('assistant', { cloudToolIds: true, toolCallsForContext: calls, toolCalls: calls });
+    const history = [msg('user'), step(), step(), cloud];
+    const marker = await compactHistory({ history, inputBudget: 100_000, retainTokens: 0, source: 'auto',
+      summary: summaryRequest, readFile: vi.fn(), now: () => 100 });
+    const view = buildContextFromBoundary([...history, marker!]);
+    expect(normalizeMessages(view).at(-1)).toMatchObject({ toolCalls: calls });
+    const local = msg('assistant', { toolCallsForContext: [calls[0], calls[0]] });
+    const [turn] = normalizeMessages([local]);
+    expect(turn).toMatchObject({ toolCalls: [{ id: expect.stringMatching(/^toolu_/) }, { id: expect.stringMatching(/^toolu_/) }] });
+  });
+
   it('returns null and asks nothing when there is nothing before the newest step', async () => {
     const marker = await compactHistory({
       history: [msg('user'), step()],

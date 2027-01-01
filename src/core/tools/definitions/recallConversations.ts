@@ -34,6 +34,11 @@ export function cleanSnippet(snippet: string): string {
   return cutText(plain, SNIPPET_CHAR_LIMIT).text;
 }
 
+/** What is searched for a query: the query as it is, then its first words. */
+export function searchPhrases(query: string, tokens: readonly string[]): string[] {
+  return [query, ...(tokens.length > 1 ? tokens.slice(0, 4) : [])];
+}
+
 /**
  * Catalog hits of one phrase, one per conversation, in rank order, for
  * conversations that are in the index (a catalog row whose conversation is
@@ -127,6 +132,23 @@ function toSegments(messages: readonly Message[]): Segment[] {
   return segments;
 }
 
+/** The segment a page starts at: a whole number from 0, whatever the model gave. */
+export function pageOffset(value: unknown): number {
+  const offset = Number(value ?? 0);
+  return Number.isFinite(offset) ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(offset))) : 0;
+}
+
+/** The segments one page can hold, from `offset`, and how many the conversation has. */
+export interface ConversationSegments {
+  total: number;
+  segments: Segment[];
+}
+
+export function segmentsFrom(messages: readonly Message[], offset: number): ConversationSegments {
+  const all = toSegments(messages);
+  return { total: all.length, segments: all.slice(offset, offset + READ_PAGE_MAX_MESSAGES) };
+}
+
 /**
  * One page of a conversation: segments from `offset` (0-based) until the page
  * budget is used. Always makes progress (a page holds at least one segment).
@@ -135,13 +157,19 @@ export function renderConversationPage(
   input: { id: string; title: string; messages: readonly Message[]; offset: number },
   t: RecallText,
 ): ConversationPage {
-  const all = toSegments(input.messages);
-  const total = all.length;
-  const { id, title } = input;
+  const { id, title, messages } = input;
+  const offset = pageOffset(input.offset);
+  return renderSegments({ id, title, offset, ...segmentsFrom(messages, offset) }, t);
+}
+
+/** The page that starts at `offset`, whose segments a host read (`segmentsFrom`). */
+export function renderSegments(
+  { id, title, offset, total, segments }: ConversationSegments & { id: string; title: string; offset: number },
+  t: RecallText,
+): ConversationPage {
   if (total === 0) {
     return { text: format(t.convReadEmpty, { title }), nextOffset: null };
   }
-  const offset = Number.isFinite(input.offset) ? Math.max(0, Math.floor(input.offset)) : 0;
   if (offset >= total) {
     return { text: format(t.convReadOffsetBeyond, { offset, total }), nextOffset: null };
   }
@@ -149,8 +177,7 @@ export function renderConversationPage(
   const lines: string[] = [];
   let used = 0;
   let index = offset;
-  while (index < total && index - offset < READ_PAGE_MAX_MESSAGES) {
-    const segment = all[index];
+  for (const segment of segments) {
     const role = segment.role === 'user' ? t.convReadUser : t.convReadAssistant;
     const label = segment.part === 0 ? role : format(t.convReadContinued, { role });
     const note = segment.rest > 0 ? ` ${format(t.convReadTruncated, { count: segment.rest })}` : '';

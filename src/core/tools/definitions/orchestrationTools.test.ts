@@ -22,9 +22,9 @@ import {
   aggregateStructuredResults,
   aggregateSubagentTextResults,
   resolveBatchStopReason,
-  runAgentBatchTool,
   SUBAGENT_WALLCLOCK_TIMEOUT_MS,
-} from './orchestrationTools';
+} from '../../agent/agentBatch';
+import { runAgentBatchTool } from './orchestrationTools';
 import { SubagentResult } from '../../agent/subagentLoop';
 import { getLanguageSetting, setLanguage } from '@/i18n';
 import * as subagentRunner from '../../agent/subagentRunner';
@@ -33,6 +33,7 @@ import { useChatStore } from '../../../stores/chatStore';
 import { makeBatchKey, type BatchIdentity } from '../../../types';
 import { clearLoopContext, setLoopContext } from '../../agent/permissionBridge';
 import { agentRegistry } from '../../agent/registry';
+import { clearRunBounds } from '../../team/teamRunBounds';
 import { useSettingsStore } from '../../../stores/settingsStore';
 
 const TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLkwwAAAABJRU5ErkJggg==';
@@ -307,6 +308,20 @@ describe('runAgentBatchTool progress wiring', () => {
     } finally {
       useSettingsStore.setState({ disabledAgents: previousDisabledAgents });
       clearLoopContext('loop-off-pool');
+    }
+  });
+
+  it('gives a team task to the member it names, whatever preset it carries as well', async () => {
+    vi.spyOn(agentRegistry, 'getAgent').mockReturnValue({ name: 'reviewer', description: 'test', systemPrompt: 'test' } as never);
+    vi.spyOn(subagentRunner, 'runSubagent').mockResolvedValue(subagentResult('done', 'completed'));
+    installTrustedLoop('conv-team', 'loop-team');
+    try {
+      const context = { conversationId: 'conv-team', loopId: 'loop-team', toolCallId: 'batch-team', teamRoster: ['reviewer'] };
+      await runAgentBatchTool.execute({ tasks: [{ agent_name: 'reviewer', type: 'executor', task: 'review this' }] }, context);
+      expect(vi.mocked(subagentRunner.runSubagent).mock.calls.map(([options]) => options.agent.name)).toEqual(['reviewer']);
+    } finally {
+      clearLoopContext('loop-team');
+      clearRunBounds('loop-team');
     }
   });
 

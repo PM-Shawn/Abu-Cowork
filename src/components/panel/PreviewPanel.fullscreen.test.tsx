@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { exists, readTextFile } from '@tauri-apps/plugin-fs';
@@ -7,6 +7,7 @@ import { useState } from 'react';
 import { Button } from '@/components/ds/button';
 import { Dialog } from '@/components/ds/dialog';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { usePreviewStore } from '@/stores/previewStore';
 import PreviewPanel from './PreviewPanel';
 
 const testPlatform = vi.hoisted(() => ({ current: 'windows' }));
@@ -112,6 +113,27 @@ describe('PreviewPanel fullscreen layout', () => {
     expect(surface).not.toHaveClass('fixed');
     expect(surface).toHaveClass('contents');
     expect(screen.getByRole('button', { name: FULLSCREEN })).toBeInTheDocument();
+  });
+
+  it('says that it covers the window only while it is fullscreen in the tab in view', () => {
+    const covers = () => usePreviewStore.getState().previewFullscreen;
+    act(() => { usePreviewStore.setState({ activeTabId: 'preview-test' }); });
+    const view = renderImagePreview();
+    expect(covers()).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: FULLSCREEN }));
+    expect(covers()).toBe(true);
+
+    act(() => { usePreviewStore.setState({ activeTabId: 'another-tab' }); });
+    expect(covers()).toBe(false);
+    act(() => { usePreviewStore.setState({ activeTabId: 'preview-test' }); });
+    expect(covers()).toBe(true);
+
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    expect(covers()).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: FULLSCREEN }));
+    view.unmount();
+    expect(covers()).toBe(false);
+    act(() => { usePreviewStore.setState({ activeTabId: null }); });
   });
 
   it('leaves an Escape pressed inside a window to that window', async () => {

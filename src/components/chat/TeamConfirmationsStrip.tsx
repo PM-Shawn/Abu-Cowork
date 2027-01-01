@@ -50,11 +50,13 @@ function TeamConfirmationsStrip({ conversationId }: { conversationId: string }) 
   const stoppedItems = Object.values(stopped)
     .filter((entry) => entry.conversationId === conversationId)
     .sort((a, b) => a.createdAt - b.createdAt);
-  if (items.length === 0 && rules.length === 0 && stoppedItems.length === 0) return null;
+  const readOnly = useChatStore(s => s.conversations[conversationId]?.readOnly);
+  if (readOnly || (items.length === 0 && rules.length === 0 && stoppedItems.length === 0)) return null;
 
   const followUp = (text: string, teamConfirmationRetryId?: string) => {
-    const running = useChatStore.getState().conversations[conversationId]?.status === 'running';
-    if (running) {
+    const conversation = useChatStore.getState().conversations[conversationId];
+    if (conversation?.readOnly) return;
+    if (conversation?.status === 'running') {
       enqueueUserInput(conversationId, text, false, teamConfirmationRetryId, true);
       return;
     }

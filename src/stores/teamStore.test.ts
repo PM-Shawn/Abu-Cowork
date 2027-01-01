@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { BUILTIN_TEAMS, isBuiltinTeam } from '@/core/team/builtinTeams';
 import { isPluginTeam } from '@/core/team/pluginTeams';
-import { getVisibleTeamById, getVisibleTeams, mergeTeamState, migrateTeamState, partializeTeamState, useTeamStore } from './teamStore';
+import { freeTeamName, getVisibleTeamById, getVisibleTeams, mergeTeamState, migrateTeamState, partializeTeamState, useTeamStore } from './teamStore';
 import type { Team } from './teamStore';
 
 // Looked up by id, not by position: the shelf order is product copy, not a contract.
@@ -39,6 +39,15 @@ describe('teamStore', () => {
       expect(() => s.createTeam({ name: 't', leaderRoleId: '', memberRoleIds: [] })).toThrow();
       s.createTeam({ name: 't', leaderRoleId: 'r', memberRoleIds: [] });
       expect(() => useTeamStore.getState().createTeam({ name: 't', leaderRoleId: 'r2', memberRoleIds: [] })).toThrow();
+    });
+
+    it('takes the id a team already has elsewhere, and finds it a free name', () => {
+      const create = (name: string, id?: string) => useTeamStore.getState().createTeam({ id, name, leaderRoleId: 'r', memberRoleIds: [] });
+      expect(create('Reports', 'reports').id).toBe('reports');
+      expect(freeTeamName('Sales')).toBe('Sales');
+      expect(freeTeamName('Reports')).toBe('Reports 2');
+      create('Reports 2');
+      expect(freeTeamName('Reports')).toBe('Reports 3');
     });
 
     it('frees the name once the team is deleted', () => {

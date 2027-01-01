@@ -30,7 +30,9 @@ import { skillLoader } from '../../skill/loader';
 import { TOOL_NAMES } from '../toolNames';
 import { format, getI18n } from '../../../i18n';
 
-export const skillViewTool: ToolDefinition = {
+export function createSkillViewTool(source: () => Pick<typeof skillLoader, 'getSkill' | 'getAvailableSkills' |
+  'isBlockedByPolicy' | 'loadSupportingFile' | 'listSupportingFiles'>): ToolDefinition {
+return {
   name: TOOL_NAMES.SKILL_VIEW,
   description:
     'View the full SKILL.md content of a skill without activating routing.' +
@@ -52,6 +54,8 @@ export const skillViewTool: ToolDefinition = {
     required: ['name'],
   },
   execute: async (input) => {
+    const skillLoader = source();
+    const t = getI18n().toolResult.agent;
     const name = input.name as string;
     const filePath = input.file_path as string | undefined;
 
@@ -65,29 +69,26 @@ export const skillViewTool: ToolDefinition = {
         .map((s) => s.name)
         .slice(0, 10);
       const hint = available.length > 0
-        ? ` Available (sample): ${available.join(', ')}`
+        ? format(t.skillSample, { list: available.join(', ') })
         : '';
-      return `Error: skill "${name}" not found.${hint}`;
+      return format(t.skillUnavailable, { name }) + hint;
     }
 
     // ── Mode B: supporting file lookup ─────────────────────────────────
     if (filePath) {
       // Path-traversal defense is handled inside loader.loadSupportingFile
       // (rejects paths containing ".."). Keep this as a second layer.
-      if (filePath.includes('..')) {
-        return `Error: file_path must not contain "..". Use a path relative to the skill directory.`;
+      if (filePath.includes('..') || /^([/\\]|[A-Za-z]:)/.test(filePath)) {
+        return t.skillInvalidViewPath;
       }
 
       const content = await skillLoader.loadSupportingFile(name, filePath);
       if (content === null) {
         const files = await skillLoader.listSupportingFiles(name);
         if (files.length === 0) {
-          return `Error: file "${filePath}" not found in skill "${name}" (skill has no supporting files).`;
+          return format(t.skillViewEmpty, { name, path: filePath });
         }
-        return (
-          `Error: file "${filePath}" not found in skill "${name}".\n` +
-          `Available supporting files:\n${files.map((f) => `- ${f}`).join('\n')}`
-        );
+        return format(t.skillViewMissing, { name, path: filePath, list: files.map(f => `- ${f}`).join('\n') });
       }
       return content;
     }
@@ -110,3 +111,6 @@ export const skillViewTool: ToolDefinition = {
   },
   isConcurrencySafe: true,
 };
+}
+
+export const skillViewTool = createSkillViewTool(() => skillLoader);

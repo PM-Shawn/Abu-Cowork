@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"cloudFolders.files.get","params":{"folderId":"folder-1","path":"sources/notes.txt"}}

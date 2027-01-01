@@ -95,8 +95,8 @@ async function encode(image: Sharp, format: ImageFormat, space: SourceImage['spa
 
 /**
  * Runs one operation on an image and returns the encoded result: `fit-width` scales to `width` in
- * proportion and writes PNG, `resize` and `crop` keep the format, `convert` writes `format` (PNG when
- * none is named), and `compress` writes JPEG at `quality`.
+ * proportion and writes PNG, or JPEG at `quality` when `format` asks for it, `resize` and `crop` keep
+ * the format, `convert` writes `format` (PNG when none is named), and `compress` writes JPEG at `quality`.
  */
 export async function processImage(bytes: Uint8Array, operation: string, params: Record<string, unknown>): Promise<Uint8Array> {
   const quality = params.quality === undefined ? DEFAULT_QUALITY : whole(params.quality, 1, 100);
@@ -108,7 +108,7 @@ export async function processImage(bytes: Uint8Array, operation: string, params:
     case 'fit-width':
       width = dimension(params.width);
       height = dimension(Math.max(1, Math.floor(source.height * width / source.width)));
-      format = 'png';
+      format = params.format === undefined || params.format === 'png' ? 'png' : params.format === 'jpeg' ? 'jpeg' : refused();
       break;
     case 'resize':
       width = dimension(params.width);

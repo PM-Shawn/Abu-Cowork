@@ -14,6 +14,8 @@ import { gzipSync, strToU8, zipSync } from 'fflate';
 import { chromium } from 'playwright-core';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { createConversationPaths } from '@/core/session/conversationPaths';
+import { admissionRawBytes } from '@/core/llm/imageFit';
+import { admissionMaxDimension } from '@/core/llm/imagePolicy';
 import { projectLedger } from '@/core/session/ledgerReader';
 import { latestRunRow } from '@/core/session/loadedMessageSanitizer';
 import { createBrowserPermissionConfig, emptyBrowserSiteRule, type BrowserPermissionConfig } from '@/core/permissions/browserPermissionConfig';
@@ -4302,18 +4304,22 @@ document.getElementById('user').addEventListener('input', () => {
     expect(toolResults(run.model.calls[1]).read_file).toContain(`Image: ${attachment}`);
   }, 20_000);
 
-  it('scales a phone photo over 2 MB attached to a later message to 1280 wide before the model sees it', async () => {
+  it('scales a phone photo attached to a later message to the admission limit, still a JPEG, before the model sees it', async () => {
     const attachment = '/workspace/.abu-attachments/00000000-0000-4000-8000-000000000602/IMG_0001.jpg';
     const jpeg = await noisePhoto(2400, 1800);
     expect(jpeg.byteLength).toBeGreaterThan(3 * 1024 * 1024);
     const { run, images } = await readAttachedImage(attachment, jpeg);
     expect(images).toHaveLength(1);
     const url = (images[0].image_url as { url: string }).url;
-    expect(url.startsWith('data:image/png;base64,')).toBe(true);
-    const scaled = await sharp(Buffer.from(url.slice('data:image/png;base64,'.length), 'base64')).metadata();
-    expect({ format: scaled.format, width: scaled.width, height: scaled.height }).toEqual({ format: 'png', width: 1280, height: 960 });
+    expect(url.startsWith('data:image/jpeg;base64,')).toBe(true);
+    const bytes = Buffer.from(url.slice('data:image/jpeg;base64,'.length), 'base64');
+    expect(bytes.byteLength).toBeLessThanOrEqual(admissionRawBytes());
+    const limit = admissionMaxDimension();
+    const scaled = await sharp(bytes).metadata();
+    // The JPEG the fit asked for, not a PNG of the same pixels, which is larger than the photo.
+    expect({ format: scaled.format, width: scaled.width, height: scaled.height }).toEqual({ format: 'jpeg', width: limit, height: limit * 3 / 4 });
     expect(toolResults(run.model.calls[1]).read_file).toContain(`Image: ${attachment}`);
-    expect(toolResults(run.model.calls[1]).read_file).toContain('auto-resized to 1280px width');
+    expect(toolResults(run.model.calls[1]).read_file).toContain(`auto-resized to ${limit}px on its long side`);
   }, 30_000);
 
   it('preloads user and bundled manifests from the task copy even after the library changes', async () => {

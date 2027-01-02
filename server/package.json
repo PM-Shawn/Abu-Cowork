@@ -18,7 +18,7 @@
     "@scure/base": "2.5.1",
     "acme-client": "5.4.0",
     "jsonc-parser": "3.3.1",
-    "playwright-core": "1.61.1",
+    "playwright-core": "1.66.1",
     "qrcode": "1.5.4",
     "split2": "4.2.0",
     "tldts": "7.6.6"

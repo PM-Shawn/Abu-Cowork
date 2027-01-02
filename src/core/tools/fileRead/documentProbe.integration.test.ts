@@ -313,7 +313,7 @@ describe.skipIf(!hasLibraries)('the probe program on generated files', () => {
       expect(manifestOf(await readWith(file))).toMatchObject({ images: 2, text: expect.stringContaining('Attached below, in this order: Image 1, Image 2.') });
       const program = DOCUMENT_PROBE_SCRIPT.replace(/\ntry:\n(?= +\{'pdf-read')/, "\ndef rulers(*a):\n    raise OSError('planted in the renderer, past the opening')\ntry:\n");
       expect(program).not.toBe(DOCUMENT_PROBE_SCRIPT);
-      await expect(readWith(file, program)).rejects.toThrow('The document reader (the bundled Python) failed: OSError: planted in the renderer, past the opening');
+      await expect(readWith(file, program)).rejects.toThrow('The document reader (the bundled Python) failed (OSError: planted in the renderer, past the opening)');
     });
 
     it.each([
@@ -353,7 +353,7 @@ describe.skipIf(!hasLibraries)('the probe program on generated files', () => {
       const program = DOCUMENT_PROBE_SCRIPT.replace(/\ntry:\n(?= +\{'pdf-read')/, "\ndef rulers(*a):\n    raise OSError('planted in the viewer, past the opening')\ntry:\n");
       expect(program).not.toBe(DOCUMENT_PROBE_SCRIPT);
       await expect(viewWith(join(dir, 'input.png'), program))
-        .rejects.toThrow('The document reader (the bundled Python) failed: OSError: planted in the viewer, past the opening');
+        .rejects.toThrow('The document reader (the bundled Python) failed (OSError: planted in the viewer, past the opening)');
       // The same picture with the program as it is: a view.
       expect(await viewWith(join(dir, 'input.png'))).toMatchObject({ kind: 'done', result: expect.arrayContaining([expect.objectContaining({ type: 'image' })]) });
     });

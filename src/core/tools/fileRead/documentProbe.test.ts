@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import type { ToolExecutionContext } from '@/types';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { TaskCommandAbortedError } from '../helpers/scopedCommand';
-import { cleanProbeDetail, DOCUMENT_PROBE_SCRIPT, isDocumentProbeCommand, PROCESSOR_MAX_INPUT_BYTES, runDocumentProbe, tooLargeError } from './documentProbe';
+import { getLanguageSetting, setLanguage } from '@/i18n';
+import { cleanProbeDetail, DOCUMENT_PROBE_SCRIPT, isDocumentProbeCommand, PROCESSOR_MAX_INPUT_BYTES, readerDefect, runDocumentProbe, tooLargeError } from './documentProbe';
 
 /** Electron's file processor validates every argument at this many characters. */
 const PROCESSOR_ARGUMENT_LIMIT = 32_768;
@@ -79,14 +80,14 @@ describe('runDocumentProbe', () => {
   ])('throws when the exit code is not 0: %s', async (_label, output, detail) => {
     vi.mocked(invoke).mockResolvedValueOnce(output);
     const failure = await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined).then(() => null, (err: Error) => err);
-    expect(failure?.message).toContain('The document reader (the bundled Python) did not run to its end: ');
+    expect(failure?.message).toMatch(/^The document reader \(the bundled Python\) failed \(.+\)\. This is a fault in the reader, not a sign that the file is damaged\.$/s);
     expect(failure?.message).toContain(detail);
   });
 
   it('throws when the program reports that a library could not be imported', async () => {
     vi.mocked(invoke).mockResolvedValueOnce(answer('{"ok":false,"error":"ModuleNotFoundError","message":"No module named \'pypdfium2\'"}'));
     await expect(runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined))
-      .rejects.toThrow('The document reader (the bundled Python) did not run to its end: the Python library "pypdfium2" is missing');
+      .rejects.toThrow('The document reader (the bundled Python) failed (the Python library "pypdfium2" is missing). This is a fault in the reader, not a sign that the file is damaged.');
   });
 
   it.each([
@@ -160,6 +161,46 @@ describe('runDocumentProbe', () => {
     });
     expect(await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, { abortSignal: controller.signal }))
       .toEqual({ status: 'aborted' });
+  });
+});
+
+describe('runDocumentProbe in the user\'s language', () => {
+  const answer = (stdout: string, code = 0, stderr = '') => ({ code, stdout, stderr });
+  let previous: ReturnType<typeof getLanguageSetting>;
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    previous = getLanguageSetting();
+    setLanguage('zh-CN');
+  });
+  afterEach(() => setLanguage(previous));
+
+  it.each([
+    ['Python is not there', answer('', 127, 'python3: command not found'), '找不到 Python'],
+    ['a library is not there', answer('', 1, "ModuleNotFoundError: No module named 'pypdfium2'"), '缺少 Python 库“pypdfium2”'],
+    ['the program was killed, with nothing on stderr', answer('', -1, ''), '退出码 -1'],
+    ['text that is not JSON', answer('Read 3 pages'), '返回的内容不是 JSON'],
+    ['JSON that is no object', answer('7'), '返回的内容格式无法识别'],
+    ['no output record', null, '没有返回结果'],
+    // What the program printed itself stays as it printed it.
+    ['the program crashed', answer('', -11, 'Segmentation fault'), 'Segmentation fault'],
+  ])('says the fixed note of a fault in Chinese: %s', async (_label, output, detail) => {
+    vi.mocked(invoke).mockResolvedValueOnce(output);
+    await expect(runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined))
+      .rejects.toThrow(`文档读取器（内置 Python）出错了（${detail}）。这是读取器自身的故障，不代表文件已损坏。`);
+  });
+
+  it('says an exception the program reported in the same sentence, the exception as it printed it', () => {
+    expect(readerDefect({ error: 'TypeError', message: "'>' not supported" }).message)
+      .toBe("文档读取器（内置 Python）出错了（TypeError: '>' not supported）。这是读取器自身的故障，不代表文件已损坏。");
+    expect(readerDefect({ error: 'UnidentifiedImageError', message: '' }).message)
+      .toBe('文档读取器（内置 Python）出错了（UnidentifiedImageError）。这是读取器自身的故障，不代表文件已损坏。');
+  });
+
+  it('says the two limits in Chinese', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(answer('', -1, 'partial\n[Command timed out after 30s and was killed]'));
+    expect(await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined)).toEqual({ status: 'limit', detail: '运行超过了 30 秒' });
+    vi.mocked(invoke).mockResolvedValueOnce(answer('{"ok":true,"list":[\n[truncated: output too large]'));
+    expect(await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined)).toEqual({ status: 'limit', detail: '返回的内容超过了一条命令能输出的上限' });
   });
 });
 

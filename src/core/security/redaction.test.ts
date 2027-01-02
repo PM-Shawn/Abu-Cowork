@@ -378,6 +378,20 @@ describe('redactSensitiveMediaText', () => {
   });
 
   describe('long input', () => {
+    /**
+     * The fastest of three runs, in ms. The first run also warms the code up and
+     * takes about twice as long, over the limit on a busy CI machine with coverage
+     * on. A quadratic scan is over it in all three.
+     */
+    function fastestRun(text: string): number {
+      const runs = [1, 2, 3].map(() => {
+        const start = performance.now();
+        redactSensitiveMediaText(text);
+        return performance.now() - start;
+      });
+      return Math.min(...runs);
+    }
+
     // Every case reads its text once: a quadratic scan takes seconds on these.
     it.each([
       ['a path followed by 10,000 `)`', '见 /tmp/a' + ')'.repeat(10_000)],
@@ -390,10 +404,7 @@ describe('redactSensitiveMediaText', () => {
       ['`e.g./x` 8,000 times', 'e.g./x'.repeat(8_000)],
       ['`\\/` 25,000 times', '\\/'.repeat(25_000)],
     ])('finishes %s in under 100 ms', (_, text) => {
-      redactSensitiveMediaText('见 /tmp/a)');
-      const start = performance.now();
-      redactSensitiveMediaText(text);
-      expect(performance.now() - start).toBeLessThan(100);
+      expect(fastestRun(text)).toBeLessThan(100);
     });
   });
 });

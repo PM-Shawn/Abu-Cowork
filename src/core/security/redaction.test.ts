@@ -377,6 +377,63 @@ describe('redactSensitiveMediaText', () => {
     });
   });
 
+  describe('tool error text', () => {
+    it.each([
+      ['Error: spawn C:\\Users\\Some Name\\AppData\\Local\\Programs\\soffice\\soffice.exe ENOENT', 'Error: spawn [REDACTED:path] ENOENT'],
+      ["ENOENT: no such file or directory, open 'C:\\Users\\Some Name\\AppData\\Roaming\\Abu\\cache\\a b.docx'", "ENOENT: no such file or directory, open '[REDACTED:path]'"],
+      ['failed reading C:\\Users\\Some Name\\Documents\\My Folder\\a.pdf: boom', 'failed reading [REDACTED:path]: boom'],
+      ['Error: spawn /Users/some name/Library/Application Support/Abu/bin/pdftotext ENOENT', 'Error: spawn [REDACTED:path] ENOENT'],
+      ['spawn /Users/zhang/Library/Application Support/Abu/bin/x EACCES', 'spawn [REDACTED:path] EACCES'],
+    ])('leaves no part of the path of: %s', (text, expected) => {
+      expect(redactSensitiveMediaText(text)).toBe(expected);
+    });
+
+    it('does not run on past a path into the next word', () => {
+      expect(redactSensitiveMediaText('open C:\\Users\\bob\\a.txt and then stop')).toBe('open [REDACTED:path] and then stop');
+    });
+  });
+
+  describe('names with several spaces under a user folder', () => {
+    it.each([
+      ['C:\\Users\\Alice\\Documents\\My Great Folder\\contract.pdf', '[REDACTED:path]'],
+      ['c:\\users\\alice\\Documents\\My Great Folder\\Q3 final budget draft.xlsx', '[REDACTED:path]'],
+      ['C:\\Users\\Alice Smith\\Desktop\\Client Files 2026\\Signed Contract v2.docx', '[REDACTED:path]'],
+      ['/Users/alice/Documents/My Great Folder/contract.pdf', '[REDACTED:path]'],
+      ['/Users/alice/Library/Application Support/My Great App/cache/a.db', '[REDACTED:path]'],
+      ['/home/bob/Documents/Q3 final report v2.docx', '[REDACTED:path]'],
+      ['/Users/some name/My Great Folder/x', '[REDACTED:path]'],
+      ['C:\\Users\\张三\\我的 资料 文件夹\\合同.pdf', '[REDACTED:path]'],
+      ['~/Library/Application Support/Abu/x.db', '[REDACTED:path]'],
+      ['~/Documents/My Great Folder/x.pdf', '[REDACTED:path]'],
+      ['~/我的 文件/x.png', '[REDACTED:path]'],
+      ['~\\Documents\\My Great Folder\\x.pdf', '[REDACTED:path]'],
+    ])('removes the whole path: %s', (text, expected) => {
+      expect(redactSensitiveMediaText(text)).toBe(expected);
+    });
+
+    it.each([
+      ['Saved to C:\\Users\\Alice\\Documents\\My Great Folder\\contract.pdf and then closed the file.', 'Saved to [REDACTED:path] and then closed the file.'],
+      ['Saved to /Users/alice/Documents/My Great Folder/contract.pdf. Next step is review.', 'Saved to [REDACTED:path]. Next step is review.'],
+      ['Saved to /Users/alice/Documents/My Great Folder/contract.pdf, then see the other copy.', 'Saved to [REDACTED:path], then see the other copy.'],
+      ['已保存到 C:\\Users\\张三\\我的 资料 文件夹\\合同.pdf，请查看。', '已保存到 [REDACTED:path]，请查看。'],
+      ['Opened "/Users/alice/My Great Folder/a.pdf" for review', 'Opened "[REDACTED:path]" for review'],
+      ['read /Users/alice/Documents/a.pdf and/or the notes', 'read [REDACTED:path] and/or the notes'],
+      ['C:\\Users\\Alice\\a.pdf and C:\\Users\\Bob\\My Great Folder\\b.pdf', '[REDACTED:path] and [REDACTED:path]'],
+      ['/Users/alice/Desktop and /Users/bob/My Great Folder/x.png ok', '[REDACTED:path] and [REDACTED:path] ok'],
+      ['Error: spawn /Users/alice/bin/tool failed to start the process', 'Error: spawn [REDACTED:path] failed to start the process'],
+      ['see /Users/alice/Documents for the files', 'see [REDACTED:path] for the files'],
+      // A relative path after a path under a user folder is a path of its own, whether it starts with ./ or ../.
+      ['cp /Users/alice/Documents/report ./out/report.txt', 'cp [REDACTED:path] ./out/report.txt'],
+      ['cp /Users/alice/Documents/report ../out/report.txt', 'cp [REDACTED:path] ../out/report.txt'],
+      ['see ~/Documents/a.pdf and the rest', 'see [REDACTED:path] and the rest'],
+      ['saved to ~/Documents/My Great Folder/a.pdf。请查看', 'saved to [REDACTED:path]。请查看'],
+      ['saved to ~/Documents/My Great Folder/a.pdf, then close it', 'saved to [REDACTED:path], then close it'],
+      ['line one /Users/alice/Documents\nMy Great Folder holds it', 'line one [REDACTED:path]\nMy Great Folder holds it'],
+    ])('keeps the prose after a path: %s', (text, expected) => {
+      expect(redactSensitiveMediaText(text)).toBe(expected);
+    });
+  });
+
   describe('long input', () => {
     // Every case reads its text once: a quadratic scan takes seconds on these.
     it.each([
@@ -389,6 +446,12 @@ describe('redactSensitiveMediaText', () => {
       ['`客/` 25,000 times', '客/'.repeat(25_000)],
       ['`e.g./x` 8,000 times', 'e.g./x'.repeat(8_000)],
       ['`\\/` 25,000 times', '\\/'.repeat(25_000)],
+      // Names under a user's folder hold spaces: the words after each space are looked at once.
+      ['`~/a` and ` b/c` 20,000 times, one path', '~/a' + ' b/c'.repeat(20_000)],
+      ['`/Users/a/b` and 25,000 plain words', '/Users/a/b ' + 'w '.repeat(25_000)],
+      ['`/Users/a/b w w w w ` 5,000 times', '/Users/a/b w w w w '.repeat(5_000)],
+      ['`C:\\Users\\a\\My Folder ` 5,000 times', 'C:\\Users\\a\\My Folder '.repeat(5_000)],
+      ['`/home/u/a b.txt ` 5,000 times', '/home/u/a b.txt '.repeat(5_000)],
     ])('finishes %s in under 100 ms', (_, text) => {
       redactSensitiveMediaText('见 /tmp/a)');
       const start = performance.now();

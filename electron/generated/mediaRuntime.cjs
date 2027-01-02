@@ -59837,15 +59837,18 @@ function sanitizeMemoryText(input2) {
   return { text, redactions };
 }
 
+// src/utils/secretPatterns.ts
+var SK_KEY_PATTERN = /\bsk-[a-zA-Z0-9_-]{12,}/g;
+var JWT_PATTERN = /\beyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{8,}/g;
+var BEARER_PATTERN = /\bBearer\s+[a-zA-Z0-9._\-+/=]{8,}/gi;
+
 // src/core/diagnostic/scrub.ts
 var REDACTED = "[REDACTED]";
 var SECRET_VALUE_PATTERNS = [
-  // OpenAI / Anthropic style: sk-... or sk-ant-...
-  /\bsk-[a-zA-Z0-9_-]{20,}/g,
-  // JWT (3 base64-url segments separated by dots, total 30+ chars)
-  /\beyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{8,}/g,
-  // Bearer header
-  /\bBearer\s+[a-zA-Z0-9._\-+/=]{16,}/gi,
+  // sk- keys, JWTs and Bearer tokens: the shapes every redactor shares
+  SK_KEY_PATTERN,
+  JWT_PATTERN,
+  BEARER_PATTERN,
   // GitHub PAT
   /\bghp_[a-zA-Z0-9]{30,}/g,
   // Google API key
